@@ -1,0 +1,850 @@
+Description: Build the PIE shader tools and Vulkan drivers from one tree
+ Both builds read the Vulkan headers and registry from the vulkan-headers package.
+ In these builds glheader.h defines the external sampler enum, and the enum
+ generator includes the Android native buffer header only on Android.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- a/bin/meson.build
++++ b/bin/meson.build
+@@ -1,8 +1,9 @@
+ # Copyright © 2017 Eric Engestrom
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Resolve the module helper when used.
+
+ git_sha1_gen_py = files('git_sha1_gen.py')
+-gen_vs_module_defs_py = files('gen_vs_module_defs.py')
++gen_vs_module_defs_py = [meson.current_source_dir() / 'gen_vs_module_defs.py']
+ gen_vs_module_defs_normal_command = [
+   prog_python, gen_vs_module_defs_py,
+   '--in_file', '@INPUT@', '--out_file', '@OUTPUT@',
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -1,8 +1,9 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Limit the PIE build to the selected API headers.
+
+ inc_include = [include_directories('.')]
+-inc_winddk = include_directories('winddk')
++inc_winddk = with_pie_build ? [] : include_directories('winddk')
+
+ # Most things assume that Android headers are in the default include
+ # path when compiling for Android so add the stub headers to
+@@ -82,23 +83,26 @@
+   install_headers('GL/internal/dri_interface.h', subdir : 'GL/internal')
+ endif
+
+-opencl_headers = files(
+-  'CL/cl.h',
+-  'CL/cl_d3d10.h',
+-  'CL/cl_d3d11.h',
+-  'CL/cl_dx9_media_sharing.h',
+-  'CL/cl_dx9_media_sharing_intel.h',
+-  'CL/cl_egl.h',
+-  'CL/cl_ext.h',
+-  'CL/cl_ext_intel.h',
+-  'CL/cl_function_types.h',
+-  'CL/cl_gl.h',
+-  'CL/cl_gl_ext.h',
+-  'CL/cl_half.h',
+-  'CL/cl_icd.h',
+-  'CL/cl_layer.h',
+-  'CL/cl_platform.h',
+-  'CL/cl_va_api_media_sharing_intel.h',
+-  'CL/cl_version.h',
+-  'CL/opencl.h',
+-)
++opencl_headers = []
++if not with_pie_build or with_gallium_rusticl
++  opencl_headers = files(
++    'CL/cl.h',
++    'CL/cl_d3d10.h',
++    'CL/cl_d3d11.h',
++    'CL/cl_dx9_media_sharing.h',
++    'CL/cl_dx9_media_sharing_intel.h',
++    'CL/cl_egl.h',
++    'CL/cl_ext.h',
++    'CL/cl_ext_intel.h',
++    'CL/cl_function_types.h',
++    'CL/cl_gl.h',
++    'CL/cl_gl_ext.h',
++    'CL/cl_half.h',
++    'CL/cl_icd.h',
++    'CL/cl_layer.h',
++    'CL/cl_platform.h',
++    'CL/cl_va_api_media_sharing_intel.h',
++    'CL/cl_version.h',
++    'CL/opencl.h',
++  )
++endif
+--- a/meson.build
++++ b/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017-2020 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select the host helpers or the native drivers for PIE, and the PIE header search order.
+
+ project(
+   'mesa',
+@@ -18,9 +19,23 @@
+ )
+
+ project_version = meson.project_version()
++with_pie_gpu = get_option('pie-native')
++with_pie_shader_tools = get_option('pie-shader-tools')
++with_pie_build = with_pie_gpu or with_pie_shader_tools
++if with_pie_gpu and with_pie_shader_tools
++  error('Select one PIE build profile')
++endif
++if with_pie_gpu and host_machine.system() != 'darwin'
++  error('PIE native GPU transport requires the Darwin target')
++endif
++if with_pie_build
++  add_project_arguments('-DHAVE_PIE_BUILD', '-Iinclude', language : ['c', 'cpp'])
++endif
+
+ if host_machine.system() == 'darwin'
+-  add_languages('objc', native : false)
++  if not with_pie_gpu
++    add_languages('objc', native : false)
++  endif
+   libname_prefix = 'lib'
+   libname_suffix = 'dylib'
+ elif host_machine.system() == 'windows'
+@@ -159,7 +174,7 @@
+
+ with_any_opengl = with_opengl or with_gles1 or with_gles2
+
+-system_has_kms_drm = ['openbsd', 'netbsd', 'freebsd', 'gnu/kfreebsd', 'dragonfly', 'linux', 'sunos', 'android', 'managarm'].contains(host_machine.system())
++system_has_kms_drm = ['openbsd', 'netbsd', 'freebsd', 'gnu/kfreebsd', 'dragonfly', 'linux', 'sunos', 'android', 'managarm'].contains(host_machine.system()) or with_pie_gpu
+
+ gallium_drivers = get_option('gallium-drivers')
+ if gallium_drivers.contains('auto')
+@@ -415,7 +430,10 @@
+ with_microsoft_clc = get_option('microsoft-clc').enabled()
+ with_spirv_to_dxil = get_option('spirv-to-dxil')
+
+-if host_machine.system() == 'darwin'
++if with_pie_gpu
++  with_dri_platform = 'drm'
++  pre_args += ['-DBUILDING_MESA', '-DHAVE_PIE_GPU']
++elif host_machine.system() == 'darwin'
+   with_dri_platform = 'apple'
+   pre_args += '-DBUILDING_MESA'
+ elif ['windows', 'cygwin'].contains(host_machine.system())
+@@ -432,7 +450,7 @@
+ endif
+
+ with_vulkan_beta = get_option('vulkan-beta')
+-if host_machine.system() == 'darwin'
++if host_machine.system() == 'darwin' and not with_pie_gpu
+   #macOS seems to need beta extensions to build for now:
+   with_vulkan_beta = true
+ endif
+@@ -1917,7 +1935,13 @@
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++if with_pie_gpu
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/pie', 'src/pie/libdrm', 'include/drm-uapi'),
++    link_args : ['-framework', 'IOSurface', '-framework', 'CoreFoundation'],
++    version : '2.4.134',
++  )
++elif system_has_kms_drm
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm,
+--- a/meson.options
++++ b/meson.options
+@@ -1,5 +1,10 @@
+ # Copyright © 2017-2019 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Add the PIE build and Vulkan registry options.
++
++option('pie-native', type : 'boolean', value : false, description : 'Use native PIE GPU services')
++option('pie-shader-tools', type : 'boolean', value : false, description : 'Build the PIE shader helpers')
++option('pie-vk-xml', type : 'string', value : '', description : 'Vulkan registry file for PIE')
+
+ option(
+   'split-debug',
+--- a/src/broadcom/qpu/meson.build
++++ b/src/broadcom/qpu/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Broadcom
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Build the disassembler test when selected.
+
+ libbroadcom_qpu_files = files(
+   'qpu_disasm.c',
+@@ -19,13 +20,15 @@
+
+ v3d_libs += libbroadcom_qpu
+
+-test(
+-  'qpu_disasm',
+-  executable(
+-    'qpu_disasm', 'tests/qpu_disasm.c',
+-    link_with: libbroadcom_qpu,
+-    dependencies : idep_mesautil,
+-    include_directories: [inc_include, inc_src]
+-  ),
+-  suite : ['broadcom'],
+-)
++if not with_pie_gpu or with_tests
++  test(
++    'qpu_disasm',
++    executable(
++      'qpu_disasm', 'tests/qpu_disasm.c',
++      link_with: libbroadcom_qpu,
++      dependencies : idep_mesautil,
++      include_directories: [inc_include, inc_src]
++    ),
++    suite : ['broadcom'],
++  )
++endif
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -1,8 +1,9 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Resolve compiler inputs for the PIE builds.
+
+ inc_compiler = include_directories('.')
+-inc_glsl = include_directories('glsl')
++inc_glsl = with_pie_build ? [] : include_directories('glsl')
+ inc_spirv = include_directories('spirv')
+
+ builtin_types_h = custom_target(
+@@ -22,10 +23,10 @@
+   depend_files : files('builtin_types.py'),
+ )
+
+-float64_glsl_file = files('glsl/float64.glsl')
++float64_glsl_file = meson.current_source_dir() / 'glsl/float64.glsl'
+
+-astc_decoder_glsl_file = files('glsl/astc_decoder.glsl')
+-float32_glsl_file = files('glsl/float32.glsl')
++astc_decoder_glsl_file = meson.current_source_dir() / 'glsl/astc_decoder.glsl'
++float32_glsl_file = meson.current_source_dir() / 'glsl/float32.glsl'
+
+ files_libcompiler = files(
+   'glsl_types.c',
+@@ -71,7 +72,9 @@
+ if with_gallium
+   subdir('glsl')
+ endif
+-subdir('isaspec')
++if not with_pie_build or with_gallium_etnaviv or with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
++  subdir('isaspec')
++endif
+
+ if with_nouveau_vk or with_tools.contains('etnaviv') or with_panfrost_rust
+   subdir('rust')
+--- a/src/compiler/spirv/meson.build
++++ b/src/compiler/spirv/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Build the standalone NIR tool when selected.
+
+ vtn_gather_types_c = custom_target(
+   'vtn_gather_types.c',
+@@ -65,18 +66,20 @@
+   sources : [spirv_info_h],
+ )
+
+-spirv2nir = executable(
+-  'spirv2nir',
+-  files('spirv2nir.c') + [
+-   vtn_generator_ids_h,
+-  ],
+-  dependencies : [dep_m, idep_vtn, idep_mesautil],
+-  include_directories : [inc_include, inc_src],
+-  c_args : [c_msvc_compat_args, no_override_init_args],
+-  gnu_symbol_visibility : 'hidden',
+-  build_by_default : with_tools.contains('nir'),
+-  install : with_tools.contains('nir'),
+-)
++if not with_pie_build or with_tools.contains('nir')
++  spirv2nir = executable(
++    'spirv2nir',
++    files('spirv2nir.c') + [
++     vtn_generator_ids_h,
++    ],
++    dependencies : [dep_m, idep_vtn, idep_mesautil],
++    include_directories : [inc_include, inc_src],
++    c_args : [c_msvc_compat_args, no_override_init_args],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : with_tools.contains('nir'),
++    install : with_tools.contains('nir'),
++  )
++endif
+
+ if get_option('mesa-clc') != 'system' and (with_driver_using_cl or \
+                                            get_option('install-mesa-clc'))
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,46 +1,55 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select the GPU transport and source directories for PIE.
+
+ mesa_python_path = [
+   join_paths(dir_source_root, 'src/util/perf/'),
+   join_paths(dir_source_root, 'src/vulkan/util/'),
+ ]
+
+-subdir('gtest')
++if with_pie_gpu
++  subdir('pie')
++endif
++
++if not with_pie_build or with_tests
++  subdir('gtest')
++endif
+ subdir('c11/impl')
+ subdir('android_stub')
+ subdir('util')
+
+-inc_mesa = include_directories('mesa')
++inc_mesa = with_pie_build ? [] : include_directories('mesa')
+ inc_src = include_directories('.')
+ inc_gallium = include_directories('gallium/include')
+ inc_gallium_aux = include_directories('gallium/auxiliary')
+-inc_amd_common = include_directories('amd/common', 'amd/common/nir')
++inc_amd_common = with_pie_build ? [] : include_directories('amd/common', 'amd/common/nir')
+ inc_tool = include_directories('tool')
+-inc_virtio = include_directories('virtio')
+-inc_virtio_gpu = include_directories('virtio/virtio-gpu')
+-inc_frontends = include_directories('gallium/frontends')
++inc_virtio = with_pie_build ? [] : include_directories('virtio')
++inc_virtio_gpu = with_pie_build ? [] : include_directories('virtio/virtio-gpu')
++inc_frontends = with_pie_build ? [] : include_directories('gallium/frontends')
+ pps_datasources = []
+ pps_includes = []
+
+-inc_llvmpipe = include_directories('gallium/drivers/llvmpipe')
++inc_llvmpipe = with_pie_build ? [] : include_directories('gallium/drivers/llvmpipe')
+
+-if dep_llvm.found()
++if dep_llvm.found() and not with_pie_build
+   inc_amd_common_llvm = include_directories('amd/llvm')
+ else
+   inc_amd_common_llvm = []
+ endif
+
+-inc_radv_bvh = include_directories('amd/vulkan/bvh')
+-inc_radv_tools = include_directories('amd/vulkan/tools')
+-inc_vulkan_bvh = include_directories('vulkan/runtime/bvh')
+-
+-glsl_util_files = files(
+-    'mesa/main/extensions_table.c',
+-    'mesa/program/prog_parameter.c',
+-    'mesa/program/symbol_table.c',
+-    'mesa/program/dummy_errors.c',
+-)
++inc_radv_bvh = with_pie_build ? [] : include_directories('amd/vulkan/bvh')
++inc_radv_tools = with_pie_build ? [] : include_directories('amd/vulkan/tools')
++inc_vulkan_bvh = with_pie_build ? [] : include_directories('vulkan/runtime/bvh')
++
++if not with_pie_build or with_gallium
++  glsl_util_files = files(
++      'mesa/main/extensions_table.c',
++      'mesa/program/prog_parameter.c',
++      'mesa/program/symbol_table.c',
++      'mesa/program/dummy_errors.c',
++  )
++endif
+
+ sha1_h = custom_target(
+   'git_sha1.h',
+@@ -58,7 +67,7 @@
+ if with_platform_x11
+   subdir('x11')
+ endif
+-if with_gallium_or_lvp or with_gbm or with_platform_wayland or with_platform_x11
++if with_gallium_or_lvp or with_gbm or (with_platform_wayland and not with_pie_gpu) or with_platform_x11
+   subdir('loader')
+ endif
+ subdir('compiler')
+--- a/src/panfrost/clc/meson.build
++++ b/src/panfrost/clc/meson.build
+@@ -1,11 +1,17 @@
+ # Copyright 2017 Intel Corporation
+ # Copyright 2024 Collabora
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Link the host shader helper to the Panfrost model and packers.
+
+
+ if get_option('precomp-compiler') == 'system'
+   prog_panfrost_compile = find_program('panfrost_compile', native : true)
+ else
++  if with_pie_shader_tools
++    pan_compile_deps = [libpanfrost_model_dep, idep_pan_packers]
++  else
++    pan_compile_deps = [libpanfrost_dep]
++  endif
+   prog_panfrost_compile = executable(
+     'panfrost_compile',
+     ['pan_compile.c'],
+@@ -13,7 +19,7 @@
+     include_directories : [inc_include, inc_src],
+     c_args : [c_msvc_compat_args, no_override_init_args, soong_compat_c_args],
+     link_args : [ld_args_build_id],
+-    dependencies : [idep_vtn, idep_nir, idep_mesautil, libpanfrost_dep],
++    dependencies : [idep_vtn, idep_nir, idep_mesautil] + pan_compile_deps,
+     # If we can run host binaries directly, just build panfrost_compile for the host.
+     # Most commonly this happens when doing a cross compile from an x86_64 build
+     # machine to an x86 host
+--- a/src/panfrost/libpan/meson.build
++++ b/src/panfrost/libpan/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2024 Collabora
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Search the PIE build headers first for Panfrost shaders.
+
+
+ libpan_shader_files = files(
+@@ -19,6 +20,7 @@
+         prog_mesa_clc, '-o', '@OUTPUT@',  '--depfile', '@DEPFILE@',
+         libpan_shader_files, '--',
+         '-DPAN_ARCH=@0@'.format(ver),
++        with_pie_build ? ['-I' + join_paths(meson.project_build_root(), 'include')] : [],
+         '-I' + join_paths(meson.project_source_root(), 'include'),
+         '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+         '-I' + join_paths(meson.current_source_dir(), '.'),
+--- a/src/panfrost/meson.build
++++ b/src/panfrost/meson.build
+@@ -1,6 +1,11 @@
+ # Copyright © 2018 Rob Clark
+ # Copyright © 2019 Collabora
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select Panfrost components for the host and target.
++
++if with_pie_shader_tools and (with_gallium_panfrost or with_panfrost_vk)
++   error('The PIE shader tools require a separate driver build')
++endif
+
+ inc_panfrost = include_directories([
+    '.', 'shared', 'compiler', 'lib', 'libpan', 'model',
+@@ -36,7 +41,9 @@
+
+ if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')
+    subdir('genxml')
+-   subdir('lib')
++   if not with_pie_shader_tools
++      subdir('lib')
++   endif
+ endif
+
+ subdir('compiler')
+@@ -47,33 +54,37 @@
+
+ if with_gallium_panfrost or with_panfrost_vk
+    subdir('libpan')
+-   subdir('perf')
++   if not with_pie_gpu or with_tools.contains('panfrost') or (with_perfetto and (with_datasources.contains('panfrost') or with_datasources.contains('auto')))
++      subdir('perf')
++   endif
++endif
++
++if not with_pie_build or (with_pie_gpu and with_tools.contains('panfrost'))
++  files_bifrost = files(
++    'compiler/bifrost/cmdline.c',
++  )
++
++  bifrost_compiler = executable(
++    'bifrost_compiler',
++    [files_bifrost],
++    include_directories : [
++      inc_include,
++      inc_src,
++      inc_panfrost,
++    ],
++    dependencies : [
++      idep_nir,
++      idep_mesautil,
++      idep_bi_opcodes_h,
++      dep_libdrm,
++    ],
++    link_with : [
++      libpanfrost_compiler,
++    ],
++    build_by_default : with_tools.contains('panfrost')
++  )
+ endif
+
+-files_bifrost = files(
+-  'compiler/bifrost/cmdline.c',
+-)
+-
+-bifrost_compiler = executable(
+-  'bifrost_compiler',
+-  [files_bifrost],
+-  include_directories : [
+-    inc_include,
+-    inc_src,
+-    inc_panfrost,
+- ],
+-  dependencies : [
+-    idep_nir,
+-    idep_mesautil,
+-    idep_bi_opcodes_h,
+-    dep_libdrm,
+-  ],
+-  link_with : [
+-    libpanfrost_compiler,
+-  ],
+-  build_by_default : with_tools.contains('panfrost')
+-)
+-
+ if with_panfrost_vk
+   subdir('vulkan')
+ endif
+@@ -86,6 +97,6 @@
+   subdir('drm-shim')
+ endif
+
+-if with_tools.contains('panfrost')
++if with_tools.contains('panfrost') and not with_pie_shader_tools
+    subdir('tools')
+ endif
+--- a/src/util/glheader.h
++++ b/src/util/glheader.h
+@@ -22,6 +22,7 @@
+  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use the external sampler enum in the PIE builds. */
+
+
+ /**
+@@ -49,6 +50,11 @@
+ #include "GL/glext.h"
+ #endif /* defined(_WIN32) && !defined(__CYGWIN__) */
+
++#ifdef HAVE_PIE_BUILD
++#ifndef GL_SAMPLER_EXTERNAL_OES
++#define GL_SAMPLER_EXTERNAL_OES                                  0x8D66
++#endif
++#else
+ /**
+  * Define GL_API, GL_APICALL and GL_APIENTRY to avoid MSVC/MinGW warnings
+  * about different dllimport attributes for prototypes between
+@@ -77,6 +83,7 @@
+ #include "GLES2/gl2ext.h"
+ #include "GLES/gl.h"
+ #include "GLES/glext.h"
++#endif
+
+ #ifdef __cplusplus
+ extern "C" {
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select utility sources for the PIE builds.
+
+ # inc_util only depends inc_include, this folder and nothing else under src
+ # so we use include_directories('..') instead of inc_src to tell the fact
+@@ -71,7 +72,6 @@
+   'memstream.h',
+   'mesa-blake3.c',
+   'mesa-blake3.h',
+-  'os_drm.h',
+   'os_time.c',
+   'os_time.h',
+   'os_file.c',
+@@ -83,7 +83,6 @@
+   'os_socket.h',
+   'pb_slab.c',
+   'pb_slab.h',
+-  'ptralloc.h',
+   'perf/u_trace.h',
+   'perf/u_trace.c',
+   'perf/u_trace_priv.h',
+@@ -156,7 +155,6 @@
+   'u_vector.h',
+   'u_math.c',
+   'u_math.h',
+-  'u_memset.h',
+   'u_mm.c',
+   'u_mm.h',
+   'u_pack_color.h',
+@@ -184,6 +182,10 @@
+   'mesa_cache_db_multipart.h',
+ )
+
++if not with_pie_build
++  files_mesa_util += files('os_drm.h', 'ptralloc.h', 'u_memset.h')
++endif
++
+ libmesa_util_links = []
+
+ if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc'
+@@ -286,8 +288,13 @@
+   capture : true,
+ )
+
++shader_stats_inputs = ['process_shader_stats.py']
++if not with_pie_build
++  shader_stats_inputs += ['shader_stats.rnc']
++endif
++
+ shader_stats_h = custom_target(
+-  input : ['process_shader_stats.py', 'shader_stats.rnc', 'shader_stats.xml'],
++  input : shader_stats_inputs + ['shader_stats.xml'],
+   output : 'shader_stats.h',
+   command : [prog_python, '@INPUT@'],
+   capture : true,
+@@ -431,19 +438,21 @@
+   link_with : _libxmlconfig,
+ )
+
+-files_xxd = files('xxd.py')
+-glsl2spirv = files('glsl2spirv.py')
++files_xxd = meson.current_source_dir() / 'xxd.py'
++glsl2spirv = meson.current_source_dir() / 'glsl2spirv.py'
+
+-_libparson = static_library(
+-  'parson',
+-  ['parson.c', 'parson.h'],
+-  gnu_symbol_visibility : 'hidden',
+-  build_by_default : false,
+-)
++if not with_pie_build or with_intel_tools or (with_freedreno_vk and with_perfetto)
++  _libparson = static_library(
++    'parson',
++    ['parson.c', 'parson.h'],
++    gnu_symbol_visibility : 'hidden',
++    build_by_default : false,
++  )
+
+-idep_parson = declare_dependency(
+-  link_with :  _libparson,
+-)
++  idep_parson = declare_dependency(
++    link_with :  _libparson,
++  )
++endif
+
+ if with_tests
+   # DRI_CONF macros use designated initializers (required for union
+--- a/src/util/process_shader_stats.py
++++ b/src/util/process_shader_stats.py
+@@ -1,23 +1,26 @@
+ # Copyright 2025 Valve Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Validate statistics when given a schema.
+
+ from mako.template import Template
+ import xml.etree.ElementTree as ET
+ import sys
+ import textwrap
+
+-schema_filename, xml_filename = sys.argv[1:]
++*schemas, xml_filename = sys.argv[1:]
+
+ try:
+-    from lxml import etree
+-    import rnc2rng
++    if schemas:
++        from lxml import etree
++        import rnc2rng
+
+-    rng = rnc2rng.dumps(rnc2rng.load(schema_filename))
+-    schema = etree.RelaxNG(etree.fromstring(rng.encode()))
+-    valid = schema.validate(etree.parse(xml_filename))
+-    if not valid:
+-        print(schema.error_log, file=sys.stderr)
+-        sys.exit(1)
++        schema_filename, = schemas
++        rng = rnc2rng.dumps(rnc2rng.load(schema_filename))
++        schema = etree.RelaxNG(etree.fromstring(rng.encode()))
++        valid = schema.validate(etree.parse(xml_filename))
++        if not valid:
++            print(schema.error_log, file=sys.stderr)
++            sys.exit(1)
+ except ImportError:
+     # meson/ninja only displays stderr if the script fails, so this warning is
+     # only visible when someone changes the XML in a way that causes the below
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -1,36 +1,47 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select the PIE registry, driver link flags and window systems.
+
+-vk_api_xml = files('registry/vk.xml')
++vk_api_xml = files(with_pie_build ? get_option('pie-vk-xml') : 'registry/vk.xml')
+
+ vulkan_icd_link_args = []
+ vulkan_icd_link_depends = []
+
+ if with_platform_android
+-  vulkan_icd_symbols = files('vulkan-icd-android-symbols.txt')
++  if not with_pie_gpu or with_symbols_check
++    vulkan_icd_symbols = files('vulkan-icd-android-symbols.txt')
++  endif
+   if with_ld_version_script
+     vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan-android.sym')]
+     vulkan_icd_link_depends += files('vulkan-android.sym')
+   endif
+ else
+-  vulkan_icd_symbols = files('vulkan-icd-symbols.txt')
++  if not with_pie_gpu or with_symbols_check
++    vulkan_icd_symbols = files('vulkan-icd-symbols.txt')
++  endif
+   if with_ld_version_script
+     vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan.sym')]
+     vulkan_icd_link_depends += files('vulkan.sym')
+   endif
+ endif
+
++if with_pie_gpu
++  vulkan_icd_link_args += '-Wl,-undefined,dynamic_lookup'
++endif
++
+ inc_vulkan_util = include_directories('util')
+
+ vulkan_wsi_deps = []
+ vulkan_wsi_list = []
+
+-vulkan_api_def = custom_target(
+-  'vulkan_api.def',
+-  input: 'vulkan_api.def.in',
+-  output : 'vulkan_api.def',
+-  command : gen_vs_module_defs_normal_command,
+-)
++if not with_pie_gpu or with_platform_windows
++  vulkan_api_def = custom_target(
++    'vulkan_api.def',
++    input: 'vulkan_api.def.in',
++    output : 'vulkan_api.def',
++    command : gen_vs_module_defs_normal_command,
++  )
++endif
+
+ if with_platform_x11
+   vulkan_wsi_deps += [
+@@ -54,7 +65,7 @@
+   vulkan_wsi_deps += dep_wayland_client
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_WAYLAND_KHR'
+ endif
+-if system_has_kms_drm and not with_platform_android
++if system_has_kms_drm and not with_platform_android and not with_pie_gpu
+   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Select Vulkan include paths and shader generators for PIE.
+
+ # Mesa-local imports in the Python files must be declared here for correct
+ # dependency tracking.
+@@ -276,7 +277,7 @@
+   idep_vtn,
+ ]
+
+-if prog_glslang.found()
++if prog_glslang.found() and not with_pie_build
+   if with_bvh
+     subdir('radix_sort')
+     vulkan_runtime_files += radix_sort_files
+@@ -330,7 +331,7 @@
+
+ idep_vulkan_runtime_headers = [idep_vulkan_lite_runtime_headers]
+ idep_vulkan_runtime_headers += declare_dependency(
+-  include_directories : include_directories('bvh'),
++  include_directories : inc_vulkan_bvh,
+ )
+
+ idep_vulkan_runtime = declare_dependency(
+--- a/src/vulkan/util/gen_enum_to_str.py
++++ b/src/vulkan/util/gen_enum_to_str.py
+@@ -17,6 +17,7 @@
+ # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
++# Modified 2026-12-13: Include native buffer types on Android.
+
+ """Create enum to string functions for vulkan using vk.xml."""
+
+@@ -60,7 +61,9 @@
+
+     #include <string.h>
+     #include <vulkan/vulkan_core.h>
++    #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     #include <vulkan/vk_android_native_buffer.h>
++    #endif
+     #include <vulkan/vk_layer.h>
+     #include "util/macros.h"
+     #include "vk_enum_to_str.h"
+@@ -156,7 +159,9 @@
+     #define MESA_VK_ENUM_TO_STR_H
+
+     #include <vulkan/vulkan.h>
++    #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     #include <vulkan/vk_android_native_buffer.h>
++    #endif
+
+     #ifdef __cplusplus
+     extern "C" {
+@@ -205,7 +210,9 @@
+     #define MESA_VK_ENUM_DEFINES_H
+
+     #include <vulkan/vulkan_core.h>
++    #ifdef VK_USE_PLATFORM_ANDROID_KHR
+     #include <vulkan/vk_android_native_buffer.h>
++    #endif
+
+     #ifdef __cplusplus
+     extern "C" {
+--- a/src/vulkan/util/vk_physical_device_spirv_caps_gen.py
++++ b/src/vulkan/util/vk_physical_device_spirv_caps_gen.py
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ """
++# Modified 2026-12-13: Match Vulkan capabilities to the Mesa SPIR-V grammar.
+
+ import argparse
+ from vk_physical_device_features_gen import get_renamed_feature
+@@ -64,8 +65,20 @@
+     'ImageGatherLinearQCOM',
+     'ImageGatherExtendedModesQCOM',
+     'MultipleWaitQueuesQCOM',
++    'Float4EXT',
++    'Float6EXT',
++    'Float8UnsignedE8M0EXT',
++    'MXInt8EXT',
++    'BitcastExtractEXT',
++    'CooperativeMatrixConversionsEXT',
++    'CooperativeMatrixGetCoordinateEXT',
+ ]
+
++CAP_ALIASES = {
++    'CooperativeMatrixReductionsEXT': 'CooperativeMatrixReductionsNV',
++    'CooperativeMatrixPerElementOperationsEXT': 'CooperativeMatrixPerElementOperationsNV',
++}
++
+ def process_enable(enab):
+     attrib = enab.attrib
+
+@@ -92,7 +105,7 @@
+             continue
+
+         enables = cap.findall('enable')
+-        lst = caps.setdefault(name, [])
++        lst = caps.setdefault(CAP_ALIASES.get(name, name), [])
+         lst += [process_enable(x) for x in enables]
+
+     # Remove duplicates

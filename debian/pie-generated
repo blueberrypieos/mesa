@@ -1,0 +1,2 @@
+debian/build/obj/target/src/broadcom/vulkan/broadcom_icd.aarch64.json
+debian/build/obj/target/src/panfrost/vulkan/panfrost_icd.aarch64.json

@@ -1,0 +1,3228 @@
+Description: Add the PIE GPU transport and Wayland swapchains
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- /dev/null
++++ b/src/pie/meson.build
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: MIT
++# Copyright 2026 The Blueberry Pie OS Authors
++pie_gpu_library = static_library('mesa_pie_gpu',
++  files('pie_gpu.c', 'pie_sync.c', 'pie_drm.c', 'pie_sync_observe.c'),
++  include_directories : include_directories('.', '../../include'),
++  dependencies : [dep_libdrm, dependency('threads')],
++  gnu_symbol_visibility : 'hidden',
++  build_by_default : false)
++dep_libdrm = declare_dependency(link_with : pie_gpu_library,
++  dependencies : dep_libdrm, version : '2.4.134')
+--- /dev/null
++++ b/src/pie/pie_drm.c
+@@ -0,0 +1,747 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#include "pie_drm.h"
++#include "pie_gpu.h"
++#include "pie_sync.h"
++#include "pie_sync_observe.h"
++#include "pie_protocol.h"
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++#include "drm-uapi/v3d_drm.h"
++#include "drm-uapi/panfrost_drm.h"
++#include <errno.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++
++extern bool util_cache_ops_init(void);
++#ifndef ETIME
++#define ETIME ETIMEDOUT
++#endif
++#define CONTEXT_TOKEN 0x50494501
++#define MAX_SYNC_HANDLES 4096U
++struct bo_record {struct pie_gpu_bo bo;unsigned refs,maps;bool locked,private_heap,imported;uint32_t create_flags;uint64_t last_job,pending_jobs;};
++struct query_record { uint32_t local, native; unsigned slot; };
++struct context {
++   unsigned refs;
++   uint64_t retired_jobs;
++   struct pie_gpu *gpu;
++   struct pie_sync_pool *sync;
++   struct bo_record bos[GPUD_GPU_MAX_BOS];
++   struct query_record queries[GPUD_GPU_MAX_QUERIES];
++};
++static struct context device;
++static struct pie_gpu_point bo_jobs[GPUD_GPU_MAX_JOBS];
++_Static_assert(GPUD_GPU_MAX_JOBS==64,"BO job mask capacity");
++static struct {uint32_t id,count;} perfmons[256];
++static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
++static int result(int error){if(error){errno=error;return -1;}return 0;}
++static struct bo_record *find_bo(uint32_t handle)
++{
++   if(!handle)return NULL;
++   for(unsigned i=0;i<GPUD_GPU_MAX_BOS;i++)if(device.bos[i].refs&&device.bos[i].bo.handle==handle)return &device.bos[i];
++   return NULL;
++}
++static struct bo_record *free_bo(void)
++{
++   for(unsigned i=0;i<GPUD_GPU_MAX_BOS;i++)if(!device.bos[i].refs)return &device.bos[i];
++   return NULL;
++}
++static int release_queries(unsigned slot)
++{
++   for (unsigned i = 0; i < GPUD_GPU_MAX_QUERIES; i++) {
++      struct query_record *query = &device.queries[i];
++      if (!query->native || query->slot != slot) continue;
++      struct gpud_gpu_call call = {.opcode = GPUD_GPU_QUERY_DESTROY};
++      call.args.wait.handle = query->native;
++      int error = pie_gpu_call(device.gpu, &call, NULL);
++      if (error) return error;
++      *query = (struct query_record){0};
++   }
++   return 0;
++}
++static int retire_bo_jobs(void)
++{
++   int error=pie_gpu_error(device.gpu);if(error)return error;
++   for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++){
++      struct pie_gpu_point *point=&bo_jobs[i];if(!point->timeline)continue;
++      int status=pie_gpu_job_status(device.gpu,point->job);
++      if(status&&status!=EAGAIN)return status;
++      if (status) continue;
++      status = pie_gpu_point_status(device.gpu, point, false);
++      if (status == EAGAIN) continue;
++      if (status) return status;
++      error = release_queries(i);
++      if (error) return error;
++      for(unsigned j=0;j<GPUD_GPU_MAX_BOS;j++)device.bos[j].pending_jobs&=~(1ULL<<i);
++      device.retired_jobs++;
++      CFRelease(point->timeline);memset(point,0,sizeof(*point));
++   }
++   return 0;
++}
++static int reserve_bo_job(unsigned *slot)
++{
++   int error=retire_bo_jobs();if(error)return error;
++   for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(!bo_jobs[i].timeline){*slot=i;return 0;}
++   return EBUSY;
++}
++static void track_bo_job(uint32_t handle,unsigned slot,uint64_t job)
++{
++   struct bo_record *bo=find_bo(handle);
++   if(bo){bo->pending_jobs|=1ULL<<slot;bo->last_job=job;}
++}
++int pie_drm_open(uint32_t driver)
++{
++   if (driver == GPUD_GPU_DRIVER_PANFROST && !util_cache_ops_init()) {
++      errno = EIO;
++      return -1;
++   }
++   pthread_mutex_lock(&lock);
++   if(device.refs){
++      if(pie_gpu_backend(device.gpu)->driver!=driver){pthread_mutex_unlock(&lock);errno=ENODEV;return -1;}
++      ++device.refs;pthread_mutex_unlock(&lock);return CONTEXT_TOKEN;
++   }
++   int error=pie_gpu_open(driver,&device.gpu);
++   if(!error)error=pie_sync_pool_create(device.gpu,&device.sync);
++   if(error){if(device.gpu)pie_gpu_close(device.gpu);memset(&device,0,sizeof(device));pthread_mutex_unlock(&lock);errno=error;return -1;}
++   device.refs=1;pthread_mutex_unlock(&lock);return CONTEXT_TOKEN;
++}
++static void drop_bo_resources(struct pie_gpu_bo *bo)
++{
++   if (bo->port) mach_port_deallocate(mach_task_self(), bo->port);
++   if (bo->surface) CFRelease(bo->surface);
++   *bo = (struct pie_gpu_bo){0};
++}
++int pie_drm_close(int context)
++{
++   pthread_mutex_lock(&lock);
++   if(context!=CONTEXT_TOKEN||!device.refs){pthread_mutex_unlock(&lock);return result(EBADF);}
++   if(--device.refs){pthread_mutex_unlock(&lock);return 0;}
++   for(unsigned i=0;i<GPUD_GPU_MAX_BOS;i++)if(device.bos[i].refs){
++      if(device.bos[i].locked)pie_gpu_bo_cpu_end(&device.bos[i].bo);
++      drop_bo_resources(&device.bos[i].bo);
++   }
++   for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(bo_jobs[i].timeline)CFRelease(bo_jobs[i].timeline);
++   memset(bo_jobs,0,sizeof(bo_jobs));
++   pie_sync_pool_destroy(device.sync);pie_gpu_close(device.gpu);memset(&device,0,sizeof(device));memset(perfmons,0,sizeof(perfmons));
++   pthread_mutex_unlock(&lock);pie_sync_observe_dump();return 0;
++}
++static int create_bo(uint64_t size, uint32_t flags, bool panfrost,
++                     struct pie_gpu_bo **created)
++{
++   struct bo_record *record = free_bo();
++   if (!record) return ENOSPC;
++   if (flags && (!panfrost || (flags & ~(PANFROST_BO_HEAP | PANFROST_BO_NOEXEC))))
++      return ENOTSUP;
++   bool private_heap = panfrost && (flags & PANFROST_BO_HEAP);
++   if (private_heap && !(flags & PANFROST_BO_NOEXEC)) return ENOTSUP;
++   int error = private_heap ?
++      pie_gpu_bo_create_heap(device.gpu, size, &record->bo) :
++      pie_gpu_bo_create_flags(device.gpu, size, &record->bo,
++                              panfrost && !(flags & PANFROST_BO_NOEXEC));
++   if (error) return error;
++   if ((panfrost ? record->bo.size : record->bo.address) > UINT32_MAX) {
++      error = pie_gpu_bo_release(device.gpu, &record->bo);
++      if (error) drop_bo_resources(&record->bo);
++      return error ? error : ERANGE;
++   }
++   record->refs = 1;
++   record->create_flags = flags;
++   record->private_heap = private_heap;
++   *created = &record->bo;
++   return 0;
++}
++static int release_bo(uint32_t handle)
++{
++   struct bo_record *record=find_bo(handle);if(!record)return ENOENT;
++   if(record->refs>1){--record->refs;return 0;}
++   if(record->maps)return EBUSY;
++   if(record->locked){int error=pie_gpu_bo_cpu_end(&record->bo);if(error)return error;record->locked=false;}
++   int error=pie_gpu_bo_release(device.gpu,&record->bo);if(!error)memset(record,0,sizeof(*record));return error;
++}
++int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uint64_t *address,uint64_t *size)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs||!surface||!handle||!address||!size)return result(EINVAL);
++   pthread_mutex_lock(&lock);struct pie_gpu_bo imported={0};int error=pie_gpu_bo_import(device.gpu,surface,&imported);
++   if(!error){
++      struct bo_record *record=find_bo(imported.handle);
++      if(record){++record->refs;drop_bo_resources(&imported);}
++      else{record=free_bo();if(!record){pie_gpu_bo_release(device.gpu,&imported);error=ENOSPC;}else{record->bo=imported;record->refs=1;record->imported=true;}}
++      if(!error){*handle=record->bo.handle;*address=record->bo.address;*size=record->bo.size;}
++   }
++   pthread_mutex_unlock(&lock);return result(error);
++}
++void *pie_drm_map(int context,uint32_t handle,uint64_t length)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs){errno=EBADF;return MAP_FAILED;}
++   pthread_mutex_lock(&lock);struct bo_record *record=find_bo(handle);int error=0;void *map=MAP_FAILED;
++   if(!record||!length||length>record->bo.size)error=EINVAL;
++   else if(record->private_heap||record->imported)error=ENOTSUP;
++   else{
++      if(!record->locked){error=pie_gpu_bo_cpu_begin(&record->bo);if(!error)record->locked=true;}
++      if(!error){map=pie_gpu_bo_map(&record->bo);if(!map)error=EIO;else ++record->maps;}
++   }
++   pthread_mutex_unlock(&lock);if(error){errno=error;return MAP_FAILED;}return map;
++}
++int pie_drm_unmap(void *address,size_t length)
++{
++   pthread_mutex_lock(&lock);struct bo_record *record=NULL;
++   for(unsigned i=0;i<GPUD_GPU_MAX_BOS;i++)if(device.bos[i].maps&&pie_gpu_bo_map(&device.bos[i].bo)==address){record=&device.bos[i];break;}
++   int error=0;if(!record||!record->maps||!length||length>record->bo.size)error=EINVAL;
++   else if (--record->maps) {
++      pie_gpu_cpu_barrier();
++   } else if (record->locked) {
++      error = pie_gpu_bo_cpu_end(&record->bo);
++      if (!error) record->locked = false;
++   }
++   pthread_mutex_unlock(&lock);return result(error);
++}
++static int validate_bos(const uint32_t *handles, unsigned count)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (handles[i] && !find_bo(handles[i]))
++         return ENOENT;
++   return 0;
++}
++struct submission {
++   struct gpud_gpu_call call;
++   uint32_t inputs[MAX_SYNC_HANDLES], outputs[MAX_SYNC_HANDLES];
++   uint32_t query_signals[GPUD_GPU_MAX_QUERIES], query_resets[GPUD_GPU_MAX_QUERIES];
++   unsigned input_count,output_count,signal_count,reset_count;
++   uint64_t query_offset;
++   uint32_t access_bos[GPUD_GPU_MAX_BOS];
++   unsigned access_count;
++};
++static int access_bo(struct submission *submission,uint32_t handle)
++{
++   if(!find_bo(handle))return ENOENT;
++   for(unsigned i=0;i<submission->access_count;i++)if(submission->access_bos[i]==handle)return 0;
++   if(submission->access_count==GPUD_GPU_MAX_BOS)return E2BIG;
++   submission->access_bos[submission->access_count++]=handle;return 0;
++}
++static int add_sync(uint32_t *handles,unsigned *count,uint32_t handle)
++{
++   if(!handle)return 0;
++   for(unsigned i=0;i<*count;i++)if(handles[i]==handle)return 0;
++   if(*count==MAX_SYNC_HANDLES)return E2BIG;
++   handles[(*count)++]=handle;return 0;
++}
++static int blob_copy(struct submission *submission,const void *data,size_t size,uint64_t *offset)
++{
++   uint32_t at=(submission->call.blob_size+7)&~7U;if(at<8)at=8;
++   if(!data||!size||at>GPUD_GPU_MAX_BLOB||size>GPUD_GPU_MAX_BLOB-at)return E2BIG;
++   memcpy(submission->call.blob+at,data,size);submission->call.blob_size=at+(uint32_t)size;*offset=at;return 0;
++}
++static int query_array(struct submission *submission, uint64_t pointer, unsigned count,
++                       uint64_t *offset, bool signal)
++{
++   if (!pointer || !count || count > GPUD_GPU_MAX_QUERIES || submission->query_offset)
++      return EINVAL;
++   const uint32_t *local = (const void *)(uintptr_t)pointer;
++   for (unsigned i = 0; i < count; i++)
++      if (!local[i]) return EINVAL;
++   uint32_t *handles = signal ? submission->query_signals : submission->query_resets;
++   memcpy(handles, local, count * sizeof(*local));
++   if (signal) submission->signal_count = count;
++   else submission->reset_count = count;
++   int error = blob_copy(submission, handles, count * sizeof(*handles), offset);
++   if (!error) submission->query_offset = *offset;
++   return error;
++}
++static int reserve_queries(struct submission *submission, unsigned slot)
++{
++   if (!submission->query_offset) return 0;
++   unsigned count = submission->signal_count + submission->reset_count;
++   unsigned available = 0;
++   for (unsigned i = 0; i < GPUD_GPU_MAX_QUERIES; i++)
++      available += !device.queries[i].native;
++   if (available < count) return EBUSY;
++
++   const uint32_t *local = submission->signal_count ?
++      submission->query_signals : submission->query_resets;
++   unsigned n = 0;
++   for (unsigned i = 0; n < count; i++) {
++      struct query_record *query = &device.queries[i];
++      if (query->native) continue;
++      struct gpud_gpu_call call = {.opcode = GPUD_GPU_QUERY_CREATE};
++      struct gpud_gpu_result_data reply = {0};
++      int error = pie_gpu_call(device.gpu, &call, &reply);
++      if (error) return error;
++      if (PIE_PROTOCOL_CHECK(reply.handle, !=, 0)) return EPROTO;
++      *query = (struct query_record){local[n], reply.handle, slot};
++      memcpy(submission->call.blob + submission->query_offset + n * sizeof(uint32_t),
++             &query->native, sizeof(uint32_t));
++      n++;
++   }
++   return 0;
++}
++static int extensions(struct submission *submission,uint64_t pointer,uint64_t *first);
++static int submit_job(struct submission *submission, const uint32_t *bos, unsigned count,
++                      const struct pie_gpu_point *inputs, unsigned input_count,
++                      const struct pie_gpu_point *output, unsigned *slot, uint64_t *job)
++{
++   struct timespec start = {0};
++   uint64_t retired = device.retired_jobs;
++   bool stalled = false, waiting_for_job = false;
++   for (;;) {
++      int error = validate_bos(bos, count);
++      if (!error && submission->call.opcode == GPUD_GPU_SUBMIT_TFU)
++         error = validate_bos(submission->call.args.tfu.bo_handles, 4);
++      if (error) return error;
++
++      error = reserve_bo_job(slot);
++      if (!error && waiting_for_job && retired == device.retired_jobs)
++         error = EBUSY;
++      if (!error) {
++         error = reserve_queries(submission, *slot);
++         if (!error) {
++            pie_gpu_cpu_barrier();
++            error = pie_gpu_submit(device.gpu, &submission->call, inputs, input_count, output, 1, job);
++         }
++         if (error && submission->query_offset) {
++            int cleanup = release_queries(*slot);
++            if (cleanup) return cleanup;
++         }
++      }
++      if (error != EBUSY && error != ENOSPC) return error;
++      error = pie_gpu_error(device.gpu);
++      if (error) return error;
++      waiting_for_job = false;
++      for (unsigned i = 0; i < GPUD_GPU_MAX_JOBS; i++) {
++         if (bo_jobs[i].timeline) {
++            waiting_for_job = true;
++            break;
++         }
++      }
++
++      struct timespec now;
++      if (clock_gettime(CLOCK_MONOTONIC, &now)) return EIO;
++      if (!stalled || retired != device.retired_jobs) {
++         retired = device.retired_jobs;
++         start = now;
++         stalled = true;
++      } else if (now.tv_sec - start.tv_sec > 20 ||
++                 (now.tv_sec - start.tv_sec == 20 && now.tv_nsec >= start.tv_nsec)) {
++         return EIO;
++      }
++      const struct timespec delay = {0, 1000000};
++      pthread_mutex_unlock(&lock);
++      nanosleep(&delay, NULL);
++      pthread_mutex_lock(&lock);
++   }
++}
++static int submit(struct submission *submission)
++{
++   struct pie_gpu_point inputs[GPUD_GPU_MAX_FENCES]={0};uint32_t input_count=0;
++   pthread_mutex_unlock(&lock);
++   int error=pie_sync_get_inputs(device.sync,submission->inputs,submission->input_count,inputs,GPUD_GPU_MAX_FENCES,&input_count);
++   pthread_mutex_lock(&lock);
++   if(error)return error;
++   unsigned job_slot=0;
++   IOSurfaceTimelineRef timeline=IOSurfaceTimelineCreate(0);if(!timeline){pie_sync_points_release(inputs,input_count);return ENOMEM;}
++   struct pie_gpu_point output={timeline,1,0};
++   const uint32_t *bos=submission->access_count?submission->access_bos:submission->call.bos;
++   unsigned count=submission->access_count?submission->access_count:submission->call.bo_count;
++   uint64_t job=0;
++   error = submit_job(submission, bos, count, inputs, input_count, &output, &job_slot, &job);
++   if(!error){
++      bo_jobs[job_slot]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(timeline),1,job};
++      for(unsigned i=0;i<count;i++)track_bo_job(bos[i],job_slot,job);
++      if(submission->call.opcode==GPUD_GPU_SUBMIT_TFU)for(unsigned i=0;i<4;i++)track_bo_job(submission->call.args.tfu.bo_handles[i],job_slot,job);
++      for(unsigned i=0;i<submission->output_count&&!error;i++)error=pie_sync_set_point(device.sync,submission->outputs[i],timeline,1,job);
++      for(unsigned i=0;i<submission->signal_count&&!error;i++)error=pie_sync_set_point(device.sync,submission->query_signals[i],timeline,1,job);
++      if(!error&&submission->reset_count)error=pie_sync_reset(device.sync,submission->query_resets,submission->reset_count);
++   }
++   CFRelease(timeline);pie_sync_points_release(inputs,input_count);return error;
++}
++static int bo_array(struct submission *submission,uint64_t pointer,unsigned count)
++{
++   if(count>GPUD_GPU_MAX_BOS||(count&&!pointer))return E2BIG;
++   const uint32_t *handles=(const uint32_t *)(uintptr_t)pointer;
++   for(unsigned i=0;i<count;i++){
++      if(!find_bo(handles[i]))return ENOENT;
++      bool found=false;for(unsigned j=0;j<submission->call.bo_count;j++)if(submission->call.bos[j]==handles[i]){found=true;break;}
++      if(found)continue;
++      if(submission->call.bo_count==GPUD_GPU_MAX_BOS)return E2BIG;
++      submission->call.bos[submission->call.bo_count++]=handles[i];
++   }
++   return 0;
++}
++static int perfmon_array(struct submission *submission,uint64_t pointer,unsigned count,unsigned nperfmons,uint64_t *offset)
++{
++   if(!pointer||!count||count>GPUD_GPU_MAX_QUERIES||!nperfmons||nperfmons>32)return EINVAL;
++   const uint64_t *arrays=(const uint64_t *)(uintptr_t)pointer;uint64_t offsets[GPUD_GPU_MAX_QUERIES];
++   for(unsigned i=0;i<count;i++){
++      int error=blob_copy(submission,(const void *)(uintptr_t)arrays[i],nperfmons*sizeof(uint32_t),&offsets[i]);if(error)return error;
++   }
++   return blob_copy(submission,offsets,count*sizeof(offsets[0]),offset);
++}
++#define BODY_COPY(local,wire) do { _Static_assert(sizeof(local)==sizeof(wire),"native GPU payload layout");memcpy(&(wire),&(local),sizeof(wire)); } while(0)
++static int extensions(struct submission *submission,uint64_t pointer,uint64_t *first)
++{
++   *first=0;uint64_t previous=0;
++   for(unsigned level=0;pointer;level++){
++      if(level==32)return E2BIG;
++      const struct drm_v3d_extension *base=(const struct drm_v3d_extension *)(uintptr_t)pointer;
++      if(base->flags)return EINVAL;
++      union {struct gpud_gpu_indirect_csd indirect;struct gpud_gpu_timestamp_query timestamp;
++         struct gpud_gpu_reset_timestamp_query reset_timestamp;
++         struct gpud_gpu_reset_performance_query reset_performance;} wire={0};
++      size_t size=0;int error=0;
++      switch(base->id){
++      case DRM_V3D_EXT_ID_MULTI_SYNC:{
++         const struct drm_v3d_multi_sync *multi=(const void *)base;
++         if(multi->pad||multi->in_sync_count>MAX_SYNC_HANDLES||multi->out_sync_count>MAX_SYNC_HANDLES||
++            (multi->in_sync_count&&!multi->in_syncs)||(multi->out_sync_count&&!multi->out_syncs))return EINVAL;
++         const struct drm_v3d_sem *inputs=(const void *)(uintptr_t)multi->in_syncs,*outputs=(const void *)(uintptr_t)multi->out_syncs;
++         for(unsigned i=0;i<multi->in_sync_count;i++){
++            if(inputs[i].flags||inputs[i].point||inputs[i].mbz[0]||inputs[i].mbz[1])return ENOTSUP;
++            error=add_sync(submission->inputs,&submission->input_count,inputs[i].handle);if(error)return error;
++         }
++         for(unsigned i=0;i<multi->out_sync_count;i++){
++            if(outputs[i].flags||outputs[i].point||outputs[i].mbz[0]||outputs[i].mbz[1])return ENOTSUP;
++            error=add_sync(submission->outputs,&submission->output_count,outputs[i].handle);if(error)return error;
++         }
++         break;
++      }
++      case DRM_V3D_EXT_ID_CPU_INDIRECT_CSD:{
++         const struct drm_v3d_indirect_csd *source=(const void *)base;BODY_COPY(*source,wire.indirect);
++         if(source->submit.extensions)return ENOTSUP;
++         unsigned count=source->submit.bo_handle_count;
++         const uint32_t *handles=(const void *)(uintptr_t)source->submit.bo_handles;
++         if(!count)return EINVAL;
++         if(count>GPUD_GPU_MAX_BOS||!handles)return E2BIG;
++         for(unsigned i=0;i<submission->call.bo_count;i++){error=access_bo(submission,submission->call.bos[i]);if(error)return error;}
++         for(unsigned i=0;i<count;i++){error=access_bo(submission,handles[i]);if(error)return error;}
++         error=access_bo(submission,source->indirect);if(error)return error;
++         error=blob_copy(submission,handles,count*sizeof(handles[0]),&wire.indirect.submit.bo_handles);if(error)return error;
++         error=add_sync(submission->inputs,&submission->input_count,source->submit.in_sync);if(error)return error;
++         error=add_sync(submission->outputs,&submission->output_count,source->submit.out_sync);if(error)return error;
++         wire.indirect.submit.in_sync=wire.indirect.submit.out_sync=0;
++         size=sizeof(wire.indirect);break;
++      }
++      case DRM_V3D_EXT_ID_CPU_TIMESTAMP_QUERY:{
++         const struct drm_v3d_timestamp_query *source=(const void *)base;BODY_COPY(*source,wire.timestamp);
++         error=query_array(submission,source->syncs,source->count,&wire.timestamp.syncs,true);if(error)return error;
++         error=blob_copy(submission,(const void *)(uintptr_t)source->offsets,source->count*sizeof(uint32_t),&wire.timestamp.offsets);if(error)return error;
++         size=sizeof(wire.timestamp);break;
++      }
++      case DRM_V3D_EXT_ID_CPU_RESET_TIMESTAMP_QUERY:{
++         const struct drm_v3d_reset_timestamp_query *source=(const void *)base;BODY_COPY(*source,wire.reset_timestamp);
++         error=query_array(submission,source->syncs,source->count,&wire.reset_timestamp.syncs,false);if(error)return error;
++         size=sizeof(wire.reset_timestamp);break;
++      }
++      case DRM_V3D_EXT_ID_CPU_RESET_PERFORMANCE_QUERY:{
++         const struct drm_v3d_reset_performance_query *source=(const void *)base;BODY_COPY(*source,wire.reset_performance);
++         error=query_array(submission,source->syncs,source->count,&wire.reset_performance.syncs,false);if(error)return error;
++         error=perfmon_array(submission,source->kperfmon_ids,source->count,source->nperfmons,&wire.reset_performance.kperfmon_ids);if(error)return error;
++         size=sizeof(wire.reset_performance);break;
++      }
++      default:return ENOTSUP;
++      }
++      if(size){
++         struct gpud_gpu_extension *extension=(void *)&wire;extension->next=0;
++         uint64_t offset=0;error=blob_copy(submission,&wire,size,&offset);if(error)return error;
++         if(previous)((struct gpud_gpu_extension *)(submission->call.blob+previous))->next=offset;
++         else *first=offset;
++         previous=offset;
++      }
++      pointer=base->next;
++   }
++   return 0;
++}
++static int v3d_submit(unsigned long command,void *argument)
++{
++   struct submission submission={0};uint64_t pointer=0;int error=0;
++   if(command==DRM_IOCTL_V3D_SUBMIT_CL){
++      struct drm_v3d_submit_cl *source=argument;submission.call.opcode=GPUD_GPU_SUBMIT_CL;BODY_COPY(*source,submission.call.args.cl);
++      error=bo_array(&submission,source->bo_handles,source->bo_handle_count);if(error)return error;
++      error=add_sync(submission.inputs,&submission.input_count,source->in_sync_bcl);if(error)return error;
++      error=add_sync(submission.inputs,&submission.input_count,source->in_sync_rcl);if(error)return error;
++      error=add_sync(submission.outputs,&submission.output_count,source->out_sync);if(error)return error;
++      submission.call.args.cl.bo_handles=0;submission.call.args.cl.in_sync_bcl=submission.call.args.cl.in_sync_rcl=submission.call.args.cl.out_sync=0;
++      pointer=source->extensions;error=extensions(&submission,pointer,&submission.call.args.cl.extensions);
++      submission.call.args.cl.bo_handle_count=submission.call.bo_count;
++      if(!submission.call.args.cl.extensions)submission.call.args.cl.flags&=~DRM_V3D_SUBMIT_EXTENSION;
++   }else if(command==DRM_IOCTL_V3D_SUBMIT_CSD){
++      struct drm_v3d_submit_csd *source=argument;submission.call.opcode=GPUD_GPU_SUBMIT_CSD;BODY_COPY(*source,submission.call.args.csd);
++      error=bo_array(&submission,source->bo_handles,source->bo_handle_count);if(error)return error;
++      error=add_sync(submission.inputs,&submission.input_count,source->in_sync);if(error)return error;
++      error=add_sync(submission.outputs,&submission.output_count,source->out_sync);if(error)return error;
++      submission.call.args.csd.bo_handles=0;submission.call.args.csd.in_sync=submission.call.args.csd.out_sync=0;
++      pointer=source->extensions;error=extensions(&submission,pointer,&submission.call.args.csd.extensions);
++      submission.call.args.csd.bo_handle_count=submission.call.bo_count;
++      if(!submission.call.args.csd.extensions)submission.call.args.csd.flags&=~DRM_V3D_SUBMIT_EXTENSION;
++   }else if(command==DRM_IOCTL_V3D_SUBMIT_TFU){
++      struct drm_v3d_submit_tfu *source=argument;submission.call.opcode=GPUD_GPU_SUBMIT_TFU;BODY_COPY(*source,submission.call.args.tfu);
++      error=add_sync(submission.inputs,&submission.input_count,source->in_sync);if(error)return error;
++      error=add_sync(submission.outputs,&submission.output_count,source->out_sync);if(error)return error;
++      submission.call.args.tfu.in_sync=submission.call.args.tfu.out_sync=0;
++      pointer=source->extensions;error=extensions(&submission,pointer,&submission.call.args.tfu.extensions);
++      if(!submission.call.args.tfu.extensions)submission.call.args.tfu.flags&=~DRM_V3D_SUBMIT_EXTENSION;
++   }else{
++      struct drm_v3d_submit_cpu *source=argument;submission.call.opcode=GPUD_GPU_SUBMIT_CPU;BODY_COPY(*source,submission.call.args.cpu);
++      error=bo_array(&submission,source->bo_handles,source->bo_handle_count);if(error)return error;
++      pointer=source->extensions;error=extensions(&submission,pointer,&submission.call.args.cpu.extensions);
++      submission.call.args.cpu.bo_handles=0;submission.call.args.cpu.bo_handle_count=submission.call.bo_count;
++      if(!submission.call.args.cpu.extensions)submission.call.args.cpu.flags&=~DRM_V3D_SUBMIT_EXTENSION;
++   }
++   if(error)return error;
++   return submit(&submission);
++}
++static int panfrost_submit(void *argument)
++{
++   const struct drm_panfrost_submit *source=argument;struct submission submission={0};submission.call.opcode=GPUD_GPU_PANFROST_SUBMIT;
++   int error=bo_array(&submission,source->bo_handles,source->bo_handle_count);if(error)return error;
++   if(source->in_sync_count>MAX_SYNC_HANDLES||(source->in_sync_count&&!source->in_syncs))return E2BIG;
++   const uint32_t *inputs=(const uint32_t *)(uintptr_t)source->in_syncs;
++   for(unsigned i=0;i<source->in_sync_count;i++){error=add_sync(submission.inputs,&submission.input_count,inputs[i]);if(error)return error;}
++   error=add_sync(submission.outputs,&submission.output_count,source->out_sync);if(error)return error;
++   submission.call.args.panfrost_submit.jc=source->jc;
++   submission.call.args.panfrost_submit.requirements=source->requirements;
++   submission.call.args.panfrost_submit.bo_handle_count=submission.call.bo_count;
++   return submit(&submission);
++}
++static int wait_bo(uint32_t handle,uint64_t timeout)
++{
++   struct bo_record *record=find_bo(handle);if(!record)return ENOENT;
++   int error=retire_bo_jobs();if(error)return error;
++   if(record->pending_jobs){
++      if(!timeout)return ETIMEDOUT;
++      struct timespec start;
++      if(clock_gettime(CLOCK_MONOTONIC,&start))return EIO;
++      error=pie_gpu_bo_wait(device.gpu,handle,timeout);if(error)return error;
++      while(record->pending_jobs){
++         error=retire_bo_jobs();if(error)return error;
++         if(!record->pending_jobs)break;
++         struct timespec now;
++         if(clock_gettime(CLOCK_MONOTONIC,&now))return EIO;
++         uint64_t elapsed=(uint64_t)(now.tv_sec-start.tv_sec)*1000000000+now.tv_nsec-start.tv_nsec;
++         if(elapsed>=timeout)return ETIMEDOUT;
++         uint64_t delay=timeout-elapsed;if(delay>1000000)delay=1000000;
++         struct timespec pause={0,(long)delay};nanosleep(&pause,NULL);
++      }
++   }
++   if (record->maps) pie_gpu_cpu_barrier();
++   return error;
++}
++static int panfrost_wait_bo(const struct drm_panfrost_wait_bo *wait)
++{
++   if(wait->pad)return EINVAL;
++   uint64_t timeout=0;
++   if(wait->timeout_ns>0){
++      struct timespec now;
++      if(clock_gettime(CLOCK_MONOTONIC,&now))return errno?errno:EIO;
++      if(now.tv_sec<0||now.tv_nsec<0||now.tv_nsec>=1000000000||
++         (uint64_t)now.tv_sec>(UINT64_MAX-(uint64_t)now.tv_nsec)/1000000000)return EOVERFLOW;
++      uint64_t current=(uint64_t)now.tv_sec*1000000000+(uint64_t)now.tv_nsec;
++      uint64_t deadline=(uint64_t)wait->timeout_ns;
++      if(deadline>current)timeout=deadline-current;
++   }
++   int error=wait_bo(wait->handle,timeout);
++   return !timeout&&error==ETIMEDOUT?EBUSY:error;
++}
++static int ioctl_locked(unsigned long command,void *argument)
++{
++   if(command==DRM_IOCTL_GEM_CLOSE)return release_bo(((struct drm_gem_close *)argument)->handle);
++   bool pan=pie_gpu_backend(device.gpu)->driver==GPUD_GPU_DRIVER_PANFROST;
++   if((!pan&&command==DRM_IOCTL_V3D_GET_PARAM)||(pan&&command==DRM_IOCTL_PANFROST_GET_PARAM)){
++      struct gpud_gpu_call call={.opcode=pan?GPUD_GPU_PANFROST_GET_PARAM:GPUD_GPU_GET_PARAM};
++      uint32_t param=pan?((struct drm_panfrost_get_param *)argument)->param:((struct drm_v3d_get_param *)argument)->param;
++      if(!pan&&param==DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT){((struct drm_v3d_get_param *)argument)->value=1;return 0;}
++      call.args.param.param=param;struct gpud_gpu_result_data reply={0};int error=pie_gpu_call(device.gpu,&call,&reply);
++      if(!error){if(pan)((struct drm_panfrost_get_param *)argument)->value=reply.args.param.value;else((struct drm_v3d_get_param *)argument)->value=reply.args.param.value;}
++      return error;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_CREATE_BO){
++      struct drm_v3d_create_bo *create = argument;
++      struct pie_gpu_bo *bo;
++      int error = create_bo(create->size, create->flags, false, &bo);
++      if (error) return error;
++      create->handle = bo->handle;
++      create->offset = (uint32_t)bo->address;
++      return 0;
++   }
++   if(pan&&command==DRM_IOCTL_PANFROST_CREATE_BO){
++      struct drm_panfrost_create_bo *create = argument;
++      struct pie_gpu_bo *bo;
++      int error = create_bo(create->size, create->flags, true, &bo);
++      if (error) return error;
++      create->handle = bo->handle;
++      create->offset = bo->address;
++      create->size = (uint32_t)bo->size;
++      return 0;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_GET_BO_OFFSET){struct drm_v3d_get_bo_offset *query=argument;struct bo_record *bo=find_bo(query->handle);if(!bo)return ENOENT;query->offset=(uint32_t)bo->bo.address;return 0;}
++   if(pan&&command==DRM_IOCTL_PANFROST_GET_BO_OFFSET){struct drm_panfrost_get_bo_offset *query=argument;struct bo_record *bo=find_bo(query->handle);if(!bo)return ENOENT;query->offset=bo->bo.address;return 0;}
++   if ((!pan && command == DRM_IOCTL_V3D_MMAP_BO) ||
++       (pan && command == DRM_IOCTL_PANFROST_MMAP_BO)) {
++      struct drm_v3d_mmap_bo *v3d = argument;
++      struct drm_panfrost_mmap_bo *mali = argument;
++      struct bo_record *bo = find_bo(pan ? mali->handle : v3d->handle);
++      if (!bo) return ENOENT;
++      if (bo->private_heap || bo->imported) return ENOTSUP;
++      if (pan) mali->offset = mali->handle;
++      else v3d->offset = v3d->handle;
++      return 0;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_WAIT_BO){struct drm_v3d_wait_bo *wait=argument;return wait_bo(wait->handle,wait->timeout_ns);}
++   if(pan&&command==DRM_IOCTL_PANFROST_WAIT_BO)return panfrost_wait_bo(argument);
++   if(!pan&&(command==DRM_IOCTL_V3D_SUBMIT_CL||command==DRM_IOCTL_V3D_SUBMIT_TFU||command==DRM_IOCTL_V3D_SUBMIT_CSD||command==DRM_IOCTL_V3D_SUBMIT_CPU))return pie_gpu_submit_result(device.gpu,v3d_submit(command,argument));
++   if(pan&&command==DRM_IOCTL_PANFROST_SUBMIT)return pie_gpu_submit_result(device.gpu,panfrost_submit(argument));
++   if(pan&&command==DRM_IOCTL_PANFROST_SET_LABEL_BO){struct drm_panfrost_set_label_bo *label=argument;return find_bo(label->handle)?0:ENOENT;}
++   if(pan&&command==DRM_IOCTL_PANFROST_MADVISE){struct drm_panfrost_madvise *advice=argument;if(!find_bo(advice->handle))return ENOENT;if(advice->madv>PANFROST_MADV_DONTNEED)return EINVAL;advice->retained=1;return 0;}
++   if(pan&&command==DRM_IOCTL_PANFROST_QUERY_BO_INFO){
++      struct drm_panfrost_query_bo_info *query=argument;struct bo_record *bo=find_bo(query->handle);if(!bo)return ENOENT;
++      query->extra_flags=bo->private_heap?0:DRM_PANFROST_BO_IS_IMPORTED;query->create_flags=bo->create_flags;query->pad=0;return 0;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_PERFMON_CREATE){
++      struct drm_v3d_perfmon_create *request=argument;struct gpud_gpu_call call={.opcode=GPUD_GPU_PERFMON_CREATE};
++      BODY_COPY(*request,call.args.perfmon_create);struct gpud_gpu_result_data reply={0};int error=pie_gpu_call(device.gpu,&call,&reply);if(error)return error;
++      request->id=reply.args.perfmon_create.id?reply.args.perfmon_create.id:reply.handle;
++      for(unsigned i=0;i<256;i++)if(!perfmons[i].id){perfmons[i].id=request->id;perfmons[i].count=request->ncounters;return 0;}return ENOSPC;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_PERFMON_DESTROY){
++      struct drm_v3d_perfmon_destroy *request=argument;struct gpud_gpu_call call={.opcode=GPUD_GPU_PERFMON_DESTROY};call.args.perfmon_destroy.id=request->id;
++      int error=pie_gpu_call(device.gpu,&call,NULL);if(!error)for(unsigned i=0;i<256;i++)if(perfmons[i].id==request->id)memset(&perfmons[i],0,sizeof(perfmons[i]));return error;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_PERFMON_GET_VALUES){
++      struct drm_v3d_perfmon_get_values *request=argument;unsigned count=0;for(unsigned i=0;i<256;i++)if(perfmons[i].id==request->id){count=perfmons[i].count;break;}
++      if(!count||count>32||!request->values_ptr)return EINVAL;
++      struct gpud_gpu_call call={.opcode=GPUD_GPU_PERFMON_GET_VALUES};call.args.perfmon_values.id=request->id;struct gpud_gpu_result_data reply={0};
++      int error=pie_gpu_call(device.gpu,&call,&reply);if(!error)memcpy((void *)(uintptr_t)request->values_ptr,reply.args.values,count*sizeof(uint64_t));return error;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_PERFMON_GET_COUNTER){
++      struct drm_v3d_perfmon_get_counter *request=argument;struct gpud_gpu_call call={.opcode=GPUD_GPU_PERFMON_GET_COUNTER};call.args.perfmon_counter.counter=request->counter;
++      struct gpud_gpu_result_data reply={0};int error=pie_gpu_call(device.gpu,&call,&reply);if(!error)BODY_COPY(reply.args.perfmon_counter,*request);return error;
++   }
++   if(!pan&&command==DRM_IOCTL_V3D_PERFMON_SET_GLOBAL){
++      struct drm_v3d_perfmon_set_global *request=argument;struct gpud_gpu_call call={.opcode=GPUD_GPU_PERFMON_SET_GLOBAL};BODY_COPY(*request,call.args.perfmon_global);return pie_gpu_call(device.gpu,&call,NULL);
++   }
++   return ENOTSUP;
++}
++int drmIoctl(int context,unsigned long command,void *argument)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs||!argument)return result(EBADF);
++   if(command==DRM_IOCTL_SYNCOBJ_WAIT){struct drm_syncobj_wait *wait=argument;return drmSyncobjWait(context,(uint32_t *)(uintptr_t)wait->handles,wait->count_handles,wait->timeout_nsec,wait->flags,&wait->first_signaled);}
++   if(command==DRM_IOCTL_SYNCOBJ_RESET||command==DRM_IOCTL_SYNCOBJ_SIGNAL){struct drm_syncobj_array *array=argument;return command==DRM_IOCTL_SYNCOBJ_RESET?drmSyncobjReset(context,(const uint32_t *)(uintptr_t)array->handles,array->count_handles):drmSyncobjSignal(context,(const uint32_t *)(uintptr_t)array->handles,array->count_handles);}
++   if(command==DRM_IOCTL_SYNCOBJ_CREATE){struct drm_syncobj_create *create=argument;return drmSyncobjCreate(context,create->flags,&create->handle);}
++   if(command==DRM_IOCTL_SYNCOBJ_DESTROY)return drmSyncobjDestroy(context,((struct drm_syncobj_destroy *)argument)->handle);
++   if(command==DRM_IOCTL_SYNCOBJ_TRANSFER){struct drm_syncobj_transfer *transfer=argument;return drmSyncobjTransfer(context,transfer->dst_handle,transfer->dst_point,transfer->src_handle,transfer->src_point,transfer->flags);}
++   pthread_mutex_lock(&lock);int error=ioctl_locked(command,argument);pthread_mutex_unlock(&lock);return result(error);
++}
++int drmCloseBufferHandle(int context,uint32_t handle){struct drm_gem_close request={.handle=handle};return drmIoctl(context,DRM_IOCTL_GEM_CLOSE,&request);}
++drmVersionPtr drmGetVersion(int context)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs){errno=EBADF;return NULL;}
++   const struct gpud_gpu_backend_info *backend=pie_gpu_backend(device.gpu);
++   drmVersionPtr version=calloc(1,sizeof(*version));if(!version)return NULL;
++   version->version_major=backend->major;version->version_minor=backend->minor;version->version_patchlevel=backend->patch;
++   if (backend->driver == GPUD_GPU_DRIVER_PANFROST &&
++       (backend->major > 1 || (backend->major == 1 && backend->minor > 5))) {
++      version->version_major = 1;
++      version->version_minor = 5;
++      version->version_patchlevel = 0;
++   }
++   version->name=strdup((const char *)backend->name);version->desc=strdup("PIE Mach GPU service");version->date=strdup("");
++   if(!version->name||!version->desc||!version->date){drmFreeVersion(version);return NULL;}
++   version->name_len=(int)strlen(version->name);version->desc_len=(int)strlen(version->desc);return version;
++}
++void drmFreeVersion(drmVersionPtr version){if(version){free(version->name);free(version->desc);free(version->date);free(version);}}
++int drmGetCap(int context,uint64_t capability,uint64_t *value)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs||!value)return result(EBADF);
++   if(capability==DRM_CAP_SYNCOBJ){*value=1;return 0;}
++   if(capability==DRM_CAP_SYNCOBJ_TIMELINE||capability==DRM_CAP_PRIME||capability==DRM_CAP_ADDFB2_MODIFIERS||capability==DRM_CAP_DUMB_BUFFER){*value=0;return 0;}
++   return result(ENOTSUP);
++}
++int drmSyncobjCreate(int context,uint32_t flags,uint32_t *handle){if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);return result(pie_sync_create(device.sync,flags,handle));}
++static int retire_query(uint32_t handle)
++{
++   for (unsigned i = 0; i < GPUD_GPU_MAX_QUERIES; i++)
++      if (device.queries[i].local == handle)
++         return retire_bo_jobs();
++   return 0;
++}
++int drmSyncobjDestroy(int context,uint32_t handle)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);
++   pthread_mutex_lock(&lock);
++   int error = retire_query(handle);
++   if(!error)error=pie_sync_destroy(device.sync,handle);
++   pthread_mutex_unlock(&lock);
++   return result(error);
++}
++int drmSyncobjReset(int context,const uint32_t *handles,uint32_t count)
++{
++   if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);
++   pthread_mutex_lock(&lock);
++   int error = pie_sync_reset(device.sync, handles, count);
++   for (unsigned i = 0; !error && i < count; i++)
++      error = retire_query(handles[i]);
++   pthread_mutex_unlock(&lock);
++   return result(error);
++}
++int drmSyncobjSignal(int context,const uint32_t *handles,uint32_t count){if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);return result(pie_sync_signal(device.sync,handles,count));}
++int drmSyncobjWait(int context,uint32_t *handles,unsigned count,int64_t deadline,unsigned flags,uint32_t *first){if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);int error=pie_sync_wait(device.sync,handles,count,deadline,flags,first);return result(error==ETIMEDOUT?ETIME:error);}
++int pie_drm_sync_merge(int context, uint32_t destination, const uint32_t *sources, uint32_t count)
++{
++   if (context != CONTEXT_TOKEN || !device.refs) return result(EBADF);
++   int error = pie_sync_merge(device.sync, destination, sources, count);
++   return result(pie_gpu_submit_result(device.gpu, error));
++}
++int pie_drm_sync_export_point(int context,uint32_t handle,IOSurfaceTimelineRef *timeline,uint64_t *value){if(context!=CONTEXT_TOKEN||!device.refs)return result(EBADF);return result(pie_sync_export_point(device.sync,handle,timeline,value));}
++int drmSyncobjTransfer(int context,uint32_t dst,uint64_t dst_point,uint32_t src,uint64_t src_point,uint32_t flags){if(dst_point||src_point||flags)return result(ENOTSUP);return pie_drm_sync_merge(context,dst,&src,1);}
++int drmSyncobjHandleToFD(int context,uint32_t handle,int *fd){(void)context;(void)handle;if(fd)*fd=-1;return result(ENOTSUP);}
++int drmSyncobjFDToHandle(int context,int fd,uint32_t *handle){(void)context;(void)fd;(void)handle;return result(ENOTSUP);}
++int drmSyncobjImportSyncFile(int context,uint32_t handle,int fd){(void)context;(void)handle;(void)fd;return result(ENOTSUP);}
++int drmSyncobjExportSyncFile(int context,uint32_t handle,int *fd){(void)context;(void)handle;if(fd)*fd=-1;return result(ENOTSUP);}
++int drmSyncobjTimelineSignal(int context,const uint32_t *handles,uint64_t *points,uint32_t count){(void)context;(void)handles;(void)points;(void)count;return result(ENOTSUP);}
++int drmSyncobjTimelineWait(int context,uint32_t *handles,uint64_t *points,unsigned count,int64_t deadline,unsigned flags,uint32_t *first){(void)context;(void)handles;(void)points;(void)count;(void)deadline;(void)flags;(void)first;return result(ENOTSUP);}
++int drmSyncobjQuery(int context,uint32_t *handles,uint64_t *points,uint32_t count){(void)context;(void)handles;(void)points;(void)count;return result(ENOTSUP);}
++int drmSyncobjQuery2(int context,uint32_t *handles,uint64_t *points,uint32_t count,uint32_t flags){(void)flags;return drmSyncobjQuery(context,handles,points,count);}
++int drmPrimeFDToHandle(int context,int fd,uint32_t *handle){(void)context;(void)fd;(void)handle;return result(ENOTSUP);}
++int drmPrimeHandleToFD(int context,uint32_t handle,uint32_t flags,int *fd){(void)context;(void)handle;(void)flags;if(fd)*fd=-1;return result(ENOTSUP);}
++int pie_drm_current_context(void){return device.refs?CONTEXT_TOKEN:-1;}
++int pie_drm_device_error(void)
++{
++   pthread_mutex_lock(&lock);
++   int error=device.refs?pie_gpu_error(device.gpu):ENODEV;
++   pthread_mutex_unlock(&lock);return error;
++}
++struct gpud_gpu_memory_limits pie_drm_memory_limits(void)
++{
++   struct gpud_gpu_memory_limits limits={0};
++   pthread_mutex_lock(&lock);
++   if(device.refs){
++      if(pie_gpu_get_memory_limits(device.gpu,&limits))limits=*pie_gpu_memory_limits(device.gpu);
++   }
++   pthread_mutex_unlock(&lock);return limits;
++}
++void pie_drm_memory_budget(uint64_t *used,uint64_t *budget)
++{
++   struct gpud_gpu_memory_limits limits=pie_drm_memory_limits();
++   *used=limits.session_used_bytes;
++   uint64_t remaining=limits.session_bytes-*used;
++   if(remaining>limits.available_bytes)remaining=limits.available_bytes;
++   *budget=*used+remaining;
++   if(!*budget&&limits.session_bytes)*budget=1;
++}
++uint64_t pie_drm_allocation_limit(uint64_t reserve)
++{
++   struct gpud_gpu_memory_limits limits=pie_drm_memory_limits();
++   return limits.allocation_bytes>reserve?limits.allocation_bytes-reserve:0;
++}
++int drmSyncobjEventfd(int context,uint32_t handle,uint64_t point,int fd,uint32_t flags){(void)context;(void)handle;(void)point;(void)fd;(void)flags;return result(ENOTSUP);}
++int drmGetDevice2(int context,uint32_t flags,drmDevicePtr *out){(void)context;(void)flags;if(out)*out=NULL;return result(ENOTSUP);}
++int drmGetDevices2(uint32_t flags,drmDevicePtr devices[],int maximum){(void)flags;(void)devices;(void)maximum;return 0;}
++void drmFreeDevice(drmDevicePtr *device){if(device)*device=NULL;}
++void drmFreeDevices(drmDevicePtr devices[],int count){for(int i=0;i<count;i++)drmFreeDevice(&devices[i]);}
++int drmIsKMS(int context){(void)context;return 0;}
++drmModeResPtr drmModeGetResources(int context){(void)context;errno=ENOTSUP;return NULL;}
++void drmModeFreeResources(drmModeResPtr resource){free(resource);}
++drmModeConnectorPtr drmModeGetConnector(int context,uint32_t connector){(void)context;(void)connector;errno=ENOTSUP;return NULL;}
++void drmModeFreeConnector(drmModeConnectorPtr connector){free(connector);}
+--- /dev/null
++++ b/src/pie/pie_drm.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_DRM_H
++#define MESA_PIE_DRM_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <IOSurface/IOSurfaceRef.h>
++#include <IOSurface/IOSurfaceTimeline.h>
++#include <pie/gpud_gpu.h>
++int pie_drm_open(uint32_t driver);
++int pie_drm_current_context(void);
++int pie_drm_device_error(void);
++struct gpud_gpu_memory_limits pie_drm_memory_limits(void);
++void pie_drm_memory_budget(uint64_t *used,uint64_t *budget);
++uint64_t pie_drm_allocation_limit(uint64_t reserve);
++int pie_drm_close(int context);
++void *pie_drm_map(int context,uint32_t handle,uint64_t length);
++int pie_drm_unmap(void *address,size_t length);
++int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uint64_t *address,uint64_t *size);
++int pie_drm_sync_merge(int context,uint32_t destination,const uint32_t *sources,uint32_t count);
++int pie_drm_sync_export_point(int context,uint32_t handle,IOSurfaceTimelineRef *timeline,uint64_t *value);
++#endif
+--- /dev/null
++++ b/src/pie/pie_gpu.c
+@@ -0,0 +1,555 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#include "pie_sync_observe.h"
++#include "pie_gpu.h"
++#include "pie_gpu_import.h"
++#include "pie_protocol.h"
++#include <pie/gpud_client_death.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOKit/IOReturn.h>
++#include <servers/bootstrap.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++_Static_assert(GPUD_GPU_VERSION==1&&GPUD_GPU_MAX_FENCES==8,"GPU protocol version");
++_Static_assert(sizeof(struct gpud_gpu_memory_limits)==120,"GPU memory policy layout");
++_Static_assert(sizeof(struct gpud_gpu_request)==18216&&sizeof(struct gpud_gpu_reply)==568&&sizeof(struct gpud_gpu_event)==64,"GPU message layout");
++struct pie_gpu {
++   mach_port_t server, reply, events;
++   pthread_mutex_t rpc_lock, jobs_lock;
++   struct {uint64_t cookie,job;bool complete,acknowledged;} jobs[GPUD_GPU_MAX_JOBS];
++   uint64_t highest_job;
++   pthread_t receiver;
++   bool receiver_started;
++   bool death_watched;
++   atomic_bool server_dead;
++   atomic_bool stopping;
++   atomic_bool closing;
++   atomic_int error;
++   uint64_t session, next_request, capabilities;
++   struct gpud_gpu_backend_info backend;
++   struct gpud_gpu_memory_limits memory_limits;
++};
++static int native_error(uint32_t result)
++{
++   switch (result) {
++   case GPUD_GPU_OK: return 0;
++   case GPUD_GPU_PERM: return EPERM;
++   case GPUD_GPU_NOENT: return ENOENT;
++   case GPUD_GPU_BIG: return E2BIG;
++   case GPUD_GPU_NOMEM: return ENOMEM;
++   case GPUD_GPU_ACCESS: return EACCES;
++   case GPUD_GPU_FAULT: return EFAULT;
++   case GPUD_GPU_BUSY: return EBUSY;
++   case GPUD_GPU_NODEV: return ENODEV;
++   case GPUD_GPU_INVALID: return EINVAL;
++   case GPUD_GPU_NOSPC: return ENOSPC;
++   case GPUD_GPU_RANGE: return ERANGE;
++   case GPUD_GPU_TIME: case GPUD_GPU_TIMEDOUT: return ETIMEDOUT;
++   case GPUD_GPU_NOTSUP: return ENOTSUP;
++   case GPUD_GPU_CANCELLED: return ECANCELED;
++   default: return EIO;
++   }
++}
++static void fatal(struct pie_gpu *gpu, int error)
++{
++   if(error==ETIMEDOUT)error=EIO;
++   int expected = 0;
++   atomic_compare_exchange_strong(&gpu->error, &expected, error);
++}
++static void session_lost(struct pie_gpu *gpu)
++{
++   int expected = 0;
++   if (atomic_load(&gpu->closing) || !atomic_compare_exchange_strong(&gpu->error, &expected, ENODEV)) return;
++   if (gpu->session)
++      fprintf(stderr, "Mesa PIE: GPU service ended session %llu; device lost\n", (unsigned long long)gpu->session);
++   else
++      fprintf(stderr, "Mesa PIE: GPU service ended before it replied; device lost\n");
++}
++static inline int client_watch_no_senders(mach_port_t port)
++{
++    mach_port_t previous=MACH_PORT_NULL;
++    kern_return_t error=mach_port_request_notification(mach_task_self(),port,MACH_NOTIFY_NO_SENDERS,1,
++        port,MACH_MSG_TYPE_MAKE_SEND_ONCE,&previous);
++    if (MACH_PORT_VALID(previous)) mach_port_deallocate(mach_task_self(),previous);
++    return error?-EIO:0;
++}
++static int kernel_notice(const mach_msg_header_t *header, size_t capacity, size_t size)
++{
++   size_t offset = (header->msgh_size + 3ULL) & ~3ULL;
++   if ((header->msgh_bits & MACH_MSGH_BITS_COMPLEX) || header->msgh_size != size ||
++       offset > capacity || capacity - offset < sizeof(mach_msg_audit_trailer_t))
++      return -EPROTO;
++   const mach_msg_audit_trailer_t *audit = (const void *)((const char *)header + offset);
++   const audit_token_t zero = {0};
++   if (audit->msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0 ||
++       audit->msgh_trailer_size < sizeof(*audit) ||
++       memcmp(&audit->msgh_audit, &zero, sizeof(zero)))
++      return -EPROTO;
++   return 1;
++}
++static int client_reply_notice(mach_msg_header_t *header, size_t capacity)
++{
++   if (header->msgh_id == MACH_NOTIFY_PORT_DELETED)
++      return kernel_notice(header, capacity, offsetof(mach_port_deleted_notification_t, trailer));
++   return client_death_notice(header, capacity, MACH_PORT_NULL);
++}
++static void *receive_events(void *context)
++{
++   struct pie_gpu *gpu = context;
++   while (!atomic_load(&gpu->stopping)) {
++      union { struct gpud_gpu_event event; unsigned char bytes[sizeof(struct gpud_gpu_event) + sizeof(mach_msg_max_trailer_t)]; } message = {0};
++      kern_return_t result = mach_msg(&message.event.header, CLIENT_DEATH_RECEIVE,
++                                      0, sizeof(message), gpu->events, 100, MACH_PORT_NULL);
++      if (result == MACH_RCV_TIMED_OUT) continue;
++      if (result) { if (!atomic_load(&gpu->stopping)) fatal(gpu, EIO); break; }
++      int notice = client_death_notice(&message.event.header, sizeof(message), gpu->server);
++      if (notice) {
++         if (notice == 1) { atomic_store(&gpu->server_dead, true); fatal(gpu, ENODEV); break; }
++         if (notice < 0) { mach_msg_destroy(&message.event.header); fatal(gpu, -notice); break; }
++         continue;
++      }
++      if (message.event.header.msgh_id == MACH_NOTIFY_NO_SENDERS) {
++         if (kernel_notice(&message.event.header, sizeof(message),
++                           offsetof(mach_no_senders_notification_t, trailer)) < 0) {
++            mach_msg_destroy(&message.event.header);
++            fatal(gpu, EPROTO);
++            break;
++         }
++         session_lost(gpu);
++         break;
++      }
++      const struct gpud_gpu_event *event = &message.event;
++      if (PIE_PROTOCOL_CHECK(event->header.msgh_bits&MACH_MSGH_BITS_COMPLEX,==,0)||
++          PIE_PROTOCOL_CHECK(event->header.msgh_size,==,sizeof(*event))||
++          PIE_PROTOCOL_CHECK(event->header.msgh_id,==,GPUD_GPU_EVENT_ID)||
++          PIE_PROTOCOL_CHECK(event->version,==,GPUD_GPU_VERSION)||
++          PIE_PROTOCOL_CHECK(event->kind,==,GPUD_GPU_COMPLETE)||PIE_PROTOCOL_CHECK(event->reserved,==,0)||
++          PIE_PROTOCOL_CHECK(event->session,==,gpu->session)||
++          PIE_PROTOCOL_CHECK(event->job,!=,0)||PIE_PROTOCOL_CHECK(event->cookie,!=,0)) {
++         mach_msg_destroy(&message.event.header); fatal(gpu, EPROTO); break;
++      }
++      bool matched=false,observed_complete=false,observed_acknowledged=false;
++      unsigned observed_slot=GPUD_GPU_MAX_JOBS;
++      pthread_mutex_lock(&gpu->jobs_lock);
++      for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(gpu->jobs[i].cookie==event->cookie){
++         observed_slot=i;
++         if(pie_sync_observe_enabled()){
++            observed_complete=gpu->jobs[i].complete;observed_acknowledged=gpu->jobs[i].acknowledged;
++         }
++         if(PIE_PROTOCOL_CHECK(gpu->jobs[i].complete,==,false)||
++            (gpu->jobs[i].job&&PIE_PROTOCOL_CHECK(event->job,==,gpu->jobs[i].job)))fatal(gpu,EPROTO);
++         else {
++            if (event->result)
++               fatal(gpu, native_error(event->result));
++            gpu->jobs[i].job = event->job;
++            gpu->jobs[i].complete = true;
++         }
++         matched=true;break;
++      }
++      if (PIE_PROTOCOL_CHECK(matched,==,true))
++         fatal(gpu, EPROTO);
++      pthread_mutex_unlock(&gpu->jobs_lock);
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_COMPLETE,.context=gpu->session,.object=observed_slot,
++         .flags=(unsigned)matched|((unsigned)observed_complete<<1)|((unsigned)observed_acknowledged<<2),
++         .job=event->job,.cookie=event->cookie,.result=(int32_t)event->result);
++   }
++   return NULL;
++}
++static int rpc(struct pie_gpu *gpu, struct gpud_gpu_call *call, mach_port_t surface,
++               const mach_port_t *inputs, const mach_port_t *outputs,
++               struct gpud_gpu_result_data *reply)
++{
++   pthread_mutex_lock(&gpu->rpc_lock);
++   int error = atomic_load(&gpu->error);
++   if (error) { pthread_mutex_unlock(&gpu->rpc_lock); return error; }
++   union {
++      struct gpud_gpu_request request;
++      struct gpud_gpu_reply reply;
++      unsigned char bytes[sizeof(struct gpud_gpu_request) + sizeof(mach_msg_max_trailer_t)];
++   } message = {0};
++   struct gpud_gpu_request *request = &message.request;
++   bool global = call->opcode == GPUD_GPU_HELLO || call->opcode == GPUD_GPU_STATS || call->opcode == GPUD_GPU_GET_BACKEND || call->opcode == GPUD_GPU_GET_MEMORY_LIMITS;
++   request->header = (mach_msg_header_t){
++      .msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
++      .msgh_size = sizeof(*request), .msgh_remote_port = gpu->server,
++      .msgh_local_port = gpu->reply, .msgh_id = GPUD_GPU_REQUEST_ID,
++   };
++   request->body.msgh_descriptor_count = GPUD_GPU_PORTS;
++   request->version = GPUD_GPU_VERSION;
++   request->call = *call;
++   request->call.session = global || call->opcode == GPUD_GPU_OPEN ? 0 : gpu->session;
++   request->call.request_id = ++gpu->next_request;
++   if (!request->call.request_id) { fatal(gpu,EOVERFLOW); pthread_mutex_unlock(&gpu->rpc_lock); return EOVERFLOW; }
++   for (unsigned i=0;i<GPUD_GPU_PORTS;i++) request->ports[i]=(mach_msg_port_descriptor_t){.disposition=MACH_MSG_TYPE_COPY_SEND,.type=MACH_MSG_PORT_DESCRIPTOR};
++   request->ports[0].name = global ? MACH_PORT_NULL : gpu->events;
++   if (!global) request->ports[0].disposition = MACH_MSG_TYPE_MAKE_SEND;
++   request->ports[1].name = surface;
++   for (unsigned i=0;i<call->in_fence_count;i++) request->ports[GPUD_GPU_IN_PORT+i].name=inputs[i];
++   for (unsigned i=0;i<call->out_fence_count;i++) request->ports[GPUD_GPU_OUT_PORT+i].name=outputs[i];
++   uint64_t sequence = request->call.request_id;
++   kern_return_t result = mach_msg(&request->header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
++                                   sizeof(*request), 0, MACH_PORT_NULL, 20000, MACH_PORT_NULL);
++   if (result) {
++      mach_msg_return_t base = result & ~MACH_MSG_MASK;
++      if (base >= MACH_SEND_IN_PROGRESS && base < MACH_RCV_IN_PROGRESS) {
++         if (MACH_MSGH_BITS_LOCAL(request->header.msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE &&
++             MACH_PORT_VALID(request->header.msgh_local_port))
++            mach_port_deallocate(mach_task_self(), request->header.msgh_local_port);
++         mach_msg_destroy(&request->header);
++      }
++      fatal(gpu, EIO);
++      pthread_mutex_unlock(&gpu->rpc_lock);
++      return EIO;
++   }
++   uint64_t remaining = 20000;
++   if (call->opcode == GPUD_GPU_WAIT_BO) {
++      uint64_t ns = call->args.wait.timeout_ns;
++      remaining = ns == UINT64_MAX ? UINT64_MAX : ns / 1000000 + 20001;
++   }
++   for (;;) {
++      error = atomic_load(&gpu->error);
++      if (error) { pthread_mutex_unlock(&gpu->rpc_lock); return error; }
++      result = mach_msg(&message.reply.header, CLIENT_DEATH_RECEIVE,
++                        0, sizeof(message), gpu->reply, 100, MACH_PORT_NULL);
++      if (result != MACH_RCV_TIMED_OUT) break;
++      if (remaining != UINT64_MAX) {
++         if (remaining <= 100) break;
++         remaining -= 100;
++      }
++   }
++   if (result) { fatal(gpu,EIO); pthread_mutex_unlock(&gpu->rpc_lock); return EIO; }
++   struct gpud_gpu_reply *response=&message.reply;
++   int notice=client_reply_notice(&response->header,sizeof(message));
++   if (notice<0) { mach_msg_destroy(&response->header); fatal(gpu,EPROTO); pthread_mutex_unlock(&gpu->rpc_lock); return EPROTO; }
++   if (notice) { session_lost(gpu); pthread_mutex_unlock(&gpu->rpc_lock); return ENODEV; }
++   if (PIE_PROTOCOL_CHECK(response->header.msgh_bits&MACH_MSGH_BITS_COMPLEX,==,0)||
++       PIE_PROTOCOL_CHECK(response->header.msgh_id,==,GPUD_GPU_REPLY_ID)||
++       PIE_PROTOCOL_CHECK(response->header.msgh_size,==,sizeof(*response))||
++       PIE_PROTOCOL_CHECK(response->version,==,GPUD_GPU_VERSION)||PIE_PROTOCOL_CHECK(response->opcode,==,call->opcode)||
++       PIE_PROTOCOL_CHECK(response->data.request_id,==,sequence)||
++       PIE_PROTOCOL_CHECK(response->data.server_version,==,GPUD_GPU_VERSION)||
++       PIE_PROTOCOL_CHECK(response->data.reserved,==,0)||
++       (global&&PIE_PROTOCOL_CHECK(response->data.session,==,0))||
++       (!global&&call->opcode!=GPUD_GPU_OPEN&&PIE_PROTOCOL_CHECK(response->data.session,==,gpu->session))) {
++      mach_msg_destroy(&response->header); fatal(gpu,EPROTO); pthread_mutex_unlock(&gpu->rpc_lock); return EPROTO;
++   }
++   if (reply) *reply=response->data;
++   error=native_error(response->data.result);
++   if(error==EACCES&&!global&&call->opcode!=GPUD_GPU_OPEN){
++      if(!atomic_load(&gpu->error))fprintf(stderr,"Mesa PIE: GPU service does not know session %llu; device lost\n",(unsigned long long)gpu->session);
++      error=ENODEV;
++   }
++   if(error==EIO||error==ENODEV||error==EFAULT||error==ECANCELED)fatal(gpu,error);
++   pthread_mutex_unlock(&gpu->rpc_lock);
++   return error;
++}
++static int validate_memory_limits(uint64_t capabilities,const struct gpud_gpu_result_data *reply,
++                                  struct gpud_gpu_memory_limits *limits)
++{
++   if(!(capabilities&GPUD_GPU_CAP_MEMORY_LIMITS))return ENOTSUP;
++   if(!reply||!limits)return EINVAL;
++   const struct gpud_gpu_memory_limits *policy=&reply->args.memory_limits;
++   if(PIE_PROTOCOL_CHECK(reply->capabilities&GPUD_GPU_CAP_MEMORY_LIMITS,==,GPUD_GPU_CAP_MEMORY_LIMITS)||
++      PIE_PROTOCOL_CHECK(reply->result,==,0)||PIE_PROTOCOL_CHECK(reply->reserved,==,0)||
++      PIE_PROTOCOL_CHECK(reply->session,==,0)||PIE_PROTOCOL_CHECK(reply->handle,==,0)||
++      PIE_PROTOCOL_CHECK(reply->cookie,==,0)||PIE_PROTOCOL_CHECK(reply->job,==,0)||
++      PIE_PROTOCOL_CHECK(reply->address,==,0)||PIE_PROTOCOL_CHECK(reply->length,==,0)||
++      PIE_PROTOCOL_CHECK(policy->version,==,GPUD_GPU_MEMORY_LIMITS_VERSION)||
++      PIE_PROTOCOL_CHECK(policy->size,==,sizeof(*limits))||PIE_PROTOCOL_CHECK(policy->reserved,==,0)||
++      PIE_PROTOCOL_CHECK(policy->client_class,==,GPUD_GPU_CLASS_DEFAULT)||
++      PIE_PROTOCOL_CHECK(policy->allocation_bytes,>,0)||
++      PIE_PROTOCOL_CHECK(policy->allocation_bytes,<=,policy->session_bytes)||
++      PIE_PROTOCOL_CHECK(policy->session_bytes,<=,policy->shared_connection_bytes)||
++      PIE_PROTOCOL_CHECK(policy->session_virtual_bytes,>,0)||
++      PIE_PROTOCOL_CHECK(policy->max_bos,>,0)||PIE_PROTOCOL_CHECK(policy->max_bos,<=,GPUD_GPU_MAX_BOS)||
++      PIE_PROTOCOL_CHECK(policy->max_jobs,>,0)||PIE_PROTOCOL_CHECK(policy->max_jobs,<=,GPUD_GPU_MAX_JOBS)||
++      PIE_PROTOCOL_CHECK(policy->max_sessions,>,0)||PIE_PROTOCOL_CHECK(policy->max_sessions,<=,GPUD_GPU_MAX_SESSIONS)||
++      PIE_PROTOCOL_CHECK(policy->max_shared_objects,>,0)||
++      PIE_PROTOCOL_CHECK(policy->live_objects,<=,policy->max_shared_objects)||
++      PIE_PROTOCOL_CHECK(policy->available_bytes,<=,policy->shared_connection_bytes)||
++      PIE_PROTOCOL_CHECK(policy->device_used_bytes,==,policy->shared_connection_bytes-policy->available_bytes)||
++      PIE_PROTOCOL_CHECK(policy->display_reserve_bytes,<=,policy->device_total_bytes)||
++      PIE_PROTOCOL_CHECK(policy->shared_connection_bytes,<=,policy->device_total_bytes-policy->display_reserve_bytes)||
++      PIE_PROTOCOL_CHECK(policy->session_used_bytes,<=,policy->session_bytes)||
++      PIE_PROTOCOL_CHECK(policy->session_reserved_bytes,<=,policy->session_virtual_bytes))return EPROTO;
++   for(size_t i=sizeof(*limits);i<sizeof(reply->args);i++)if(PIE_PROTOCOL_CHECK(reply->args.bytes[i],==,0))return EPROTO;
++   const unsigned char *stats=(const unsigned char *)&reply->stats;
++   for(size_t i=0;i<sizeof(reply->stats);i++)if(PIE_PROTOCOL_CHECK(stats[i],==,0))return EPROTO;
++   *limits=reply->args.memory_limits;return 0;
++}
++int pie_gpu_get_memory_limits(struct pie_gpu *gpu,struct gpud_gpu_memory_limits *limits)
++{
++   if(!gpu||!limits)return EINVAL;
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_GET_MEMORY_LIMITS};
++   call.args.values[0]=GPUD_GPU_CLASS_DEFAULT;
++   struct gpud_gpu_result_data reply={0};
++   int error=rpc(gpu,&call,0,NULL,NULL,&reply);
++   if(!error)error=validate_memory_limits(gpu->capabilities,&reply,limits);
++   if(error)fatal(gpu,error);
++   return error;
++}
++static int allocation_size(struct pie_gpu *gpu,uint64_t size,uint64_t *rounded)
++{
++   if(!gpu||!rounded||!size)return EINVAL;
++   struct gpud_gpu_memory_limits limits;
++   int error=pie_gpu_get_memory_limits(gpu,&limits);if(error)return error;
++   uint64_t maximum=limits.allocation_bytes;
++   if(!maximum||size>maximum||size>UINT64_MAX-16383)return E2BIG;
++   uint64_t aligned=(size+16383)&~16383ULL;
++   if(aligned>maximum)return E2BIG;
++   *rounded=aligned;return 0;
++}
++int pie_gpu_open(uint32_t driver, struct pie_gpu **out)
++{
++   if (!out || (driver!=GPUD_GPU_DRIVER_V3D && driver!=GPUD_GPU_DRIVER_PANFROST)) return EINVAL;
++   *out=NULL;
++   struct pie_gpu *gpu=calloc(1,sizeof(*gpu)); if (!gpu) return ENOMEM;
++   atomic_init(&gpu->stopping,false);atomic_init(&gpu->server_dead,false);atomic_init(&gpu->closing,false);atomic_init(&gpu->error,0);
++   int error=pthread_mutex_init(&gpu->rpc_lock,NULL); if(error){free(gpu);return error;}
++   error=pthread_mutex_init(&gpu->jobs_lock,NULL);if(error){pthread_mutex_destroy(&gpu->rpc_lock);free(gpu);return error;}
++   kern_return_t kr=bootstrap_look_up(bootstrap_port,GPUD_GPU_SERVICE,&gpu->server);
++   if(!kr)kr=mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&gpu->reply);
++   if(!kr)kr=mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&gpu->events);
++   if(!kr){
++      mach_port_limits_t limits={.mpl_qlimit=GPUD_GPU_MAX_JOBS};
++      kr=mach_port_set_attributes(mach_task_self(),gpu->events,MACH_PORT_LIMITS_INFO,(mach_port_info_t)&limits,MACH_PORT_LIMITS_INFO_COUNT);
++   }
++   if(kr){error=ENODEV;goto fail;}
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_HELLO};struct gpud_gpu_result_data reply={0};
++   error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
++   uint64_t wanted=driver==GPUD_GPU_DRIVER_V3D?GPUD_GPU_CAP_V3D:GPUD_GPU_CAP_PANFROST;
++   gpu->capabilities=reply.capabilities;
++   if(!(gpu->capabilities&GPUD_GPU_CAP_MEMORY_LIMITS)){
++      fprintf(stderr,"Mesa PIE: GPU memory limits capability missing\n");error=ENOTSUP;goto fail;
++   }
++   if((reply.capabilities&(GPUD_GPU_CAP_AVAILABLE|GPUD_GPU_CAP_TIMELINES|wanted))!=(GPUD_GPU_CAP_AVAILABLE|GPUD_GPU_CAP_TIMELINES|wanted)){error=ENODEV;goto fail;}
++   error=pie_gpu_get_memory_limits(gpu,&gpu->memory_limits);
++   if(error)goto fail;
++   call=(struct gpud_gpu_call){.opcode=GPUD_GPU_OPEN};
++   call.args.values[0]=GPUD_GPU_CLASS_DEFAULT;
++   error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
++   gpu->session=reply.session;if((error=PIE_PROTOCOL_CHECK(gpu->session,!=,0)))goto fail;
++   error=client_watch_no_senders(gpu->events);if(error){error=EIO;goto fail;}
++   call=(struct gpud_gpu_call){.opcode=GPUD_GPU_GET_BACKEND};
++   error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
++   gpu->backend=reply.args.backend;
++   if(PIE_PROTOCOL_CHECK(gpu->backend.driver,==,driver)||
++      PIE_PROTOCOL_CHECK(memchr(gpu->backend.name,0,sizeof(gpu->backend.name))!=NULL,==,true)){error=EPROTO;goto fail;}
++   error=client_watch_dead(gpu->server,gpu->events);if(error){error=EIO;goto fail;}
++   gpu->death_watched=true;
++   error=pthread_create(&gpu->receiver,NULL,receive_events,gpu);if(error)goto fail;
++   gpu->receiver_started=true;*out=gpu;return 0;
++fail:
++   pie_gpu_close(gpu);return error;
++}
++void pie_gpu_close(struct pie_gpu *gpu)
++{
++   if(!gpu)return;
++   atomic_store(&gpu->closing,true);
++   if(gpu->session&&!atomic_load(&gpu->error)){
++      struct gpud_gpu_call call={.opcode=GPUD_GPU_CLOSE};(void)rpc(gpu,&call,0,NULL,NULL,NULL);
++   }
++   atomic_store(&gpu->stopping,true);
++   if(gpu->receiver_started)pthread_join(gpu->receiver,NULL);
++   if(gpu->death_watched&&!atomic_load(&gpu->server_dead)){
++      mach_port_t previous=MACH_PORT_NULL;
++      mach_port_request_notification(mach_task_self(),gpu->server,MACH_NOTIFY_DEAD_NAME,0,
++         MACH_PORT_NULL,MACH_MSG_TYPE_MAKE_SEND_ONCE,&previous);
++      if(MACH_PORT_VALID(previous))mach_port_deallocate(mach_task_self(),previous);
++   }
++   if(MACH_PORT_VALID(gpu->events))client_drain_notifications(gpu->events);
++   if(MACH_PORT_VALID(gpu->events))mach_port_mod_refs(mach_task_self(),gpu->events,MACH_PORT_RIGHT_RECEIVE,-1);
++   if(MACH_PORT_VALID(gpu->reply))mach_port_mod_refs(mach_task_self(),gpu->reply,MACH_PORT_RIGHT_RECEIVE,-1);
++   if(MACH_PORT_VALID(gpu->server))mach_port_deallocate(mach_task_self(),gpu->server);
++   pthread_mutex_destroy(&gpu->jobs_lock);pthread_mutex_destroy(&gpu->rpc_lock);free(gpu);
++}
++const struct gpud_gpu_backend_info *pie_gpu_backend(struct pie_gpu *gpu){return &gpu->backend;}
++uint64_t pie_gpu_capabilities(struct pie_gpu *gpu){return gpu->capabilities;}
++const struct gpud_gpu_memory_limits *pie_gpu_memory_limits(struct pie_gpu *gpu){return gpu?&gpu->memory_limits:NULL;}
++int pie_gpu_error(struct pie_gpu *gpu){return atomic_load(&gpu->error);}
++int pie_gpu_submit_result(struct pie_gpu *gpu,int error)
++{
++   if(gpu&&error)fatal(gpu,error);
++   return error;
++}
++int pie_gpu_point_status(struct pie_gpu *gpu, const struct pie_gpu_point *point, bool pending)
++{
++   kern_return_t result = IOSurfaceTimelineWait(point->timeline, point->value,
++                                                pending ? kIOSurfaceTimelineWaitPending : 0, 0);
++   if (result == KERN_SUCCESS)
++      return 0;
++   if (result == kIOReturnTimeout)
++      return EAGAIN;
++   fatal(gpu, EIO);
++   return EIO;
++}
++int pie_gpu_job_status(struct pie_gpu *gpu,uint64_t job)
++{
++   pthread_mutex_lock(&gpu->jobs_lock);
++   int error = pie_gpu_error(gpu);
++   if (!error && job) {
++      error = job <= gpu->highest_job ? 0 : EINVAL;
++      for (unsigned i = 0; i < GPUD_GPU_MAX_JOBS; i++) {
++         if (gpu->jobs[i].job == job) {
++            error = gpu->jobs[i].complete ? 0 : EAGAIN;
++            break;
++         }
++      }
++   }
++   pthread_mutex_unlock(&gpu->jobs_lock);return error;
++}
++int pie_gpu_call(struct pie_gpu *gpu,struct gpud_gpu_call *call,struct gpud_gpu_result_data *reply)
++{
++   if(!gpu||!call||call->bo_count>GPUD_GPU_MAX_BOS||call->blob_size>GPUD_GPU_MAX_BLOB||call->in_fence_count||call->out_fence_count)return EINVAL;
++   return rpc(gpu,call,0,NULL,NULL,reply);
++}
++static int bo_import(struct pie_gpu *gpu,IOSurfaceRef surface,struct pie_gpu_bo *bo,bool executable)
++{
++   if(!gpu||!surface||!bo)return EINVAL;
++   if(executable&&gpu->backend.driver!=GPUD_GPU_DRIVER_PANFROST)return ENOTSUP;
++   if(executable&&!(gpu->capabilities&GPUD_GPU_CAP_EXECUTABLE_IMPORTS))return ENOTSUP;
++   memset(bo,0,sizeof(*bo));uint64_t size=IOSurfaceGetAllocSize(surface);
++   if(!size||(size&16383))return EINVAL;
++   int error=pie_gpu_import_size(size,executable);if(error)return error;
++   struct gpud_gpu_memory_limits limits;
++   error=pie_gpu_get_memory_limits(gpu,&limits);if(error)return error;
++   if(size>limits.allocation_bytes)return E2BIG;
++   mach_port_t port=IOSurfaceCreateMachPort(surface);if(!MACH_PORT_VALID(port))return ENOMEM;
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_IMPORT_SURFACE};call.args.values[0]=executable?GPUD_GPU_IMPORT_EXECUTABLE:0;struct gpud_gpu_result_data reply={0};
++   error=rpc(gpu,&call,port,NULL,NULL,&reply);
++   error=pie_gpu_memory_refused("import",size,error,atomic_load(&gpu->error));
++   if(!error&&(PIE_PROTOCOL_CHECK(reply.handle,!=,0)||PIE_PROTOCOL_CHECK(reply.length,==,size)))error=EPROTO;
++   if(!error&&pie_gpu_import_address(size,reply.address,executable))error=EPROTO;
++   if(!error&&gpu->backend.driver==GPUD_GPU_DRIVER_V3D&&
++      PIE_PROTOCOL_CHECK(reply.address+size,<=,1ULL<<32))error=EPROTO;
++   if(error==EPROTO)fatal(gpu,error);
++   if(error){mach_port_deallocate(mach_task_self(),port);return error;}
++   bo->surface=(IOSurfaceRef)CFRetain(surface);bo->port=port;bo->handle=reply.handle;bo->address=reply.address;bo->size=size;return 0;
++}
++int pie_gpu_bo_import(struct pie_gpu *gpu,IOSurfaceRef surface,struct pie_gpu_bo *bo) { return bo_import(gpu,surface,bo,false); }
++int pie_gpu_bo_create_flags(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo,bool executable)
++{
++   if(!bo)return EINVAL;
++   uint64_t aligned;int error=allocation_size(gpu,size,&aligned);if(error)return error;
++   size=aligned;
++   error=pie_gpu_import_size(size,executable);if(error)return error;
++   if(executable&&gpu->backend.driver!=GPUD_GPU_DRIVER_PANFROST)return ENOTSUP;
++   CFMutableDictionaryRef props=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
++   if(!props)return ENOMEM;
++   const CFStringRef keys[]={kIOSurfaceAllocSize,kIOSurfaceWidth,kIOSurfaceHeight,kIOSurfaceBytesPerRow,kIOSurfaceBytesPerElement,CFSTR("IOSurfaceCacheMode")};
++   const int64_t values[]={(int64_t)size,1024,(int64_t)size/4096,4096,4,4};
++   for(unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);i++){
++      CFNumberRef number=CFNumberCreate(NULL,kCFNumberSInt64Type,&values[i]);
++      if(!number){CFRelease(props);return ENOMEM;}CFDictionarySetValue(props,keys[i],number);CFRelease(number);
++   }
++   IOSurfaceRef surface=IOSurfaceCreate(props);CFRelease(props);if(!surface)return ENOMEM;
++   error = IOSurfaceGetBaseAddress(surface) ? bo_import(gpu, surface, bo, executable) : EINVAL;
++   CFRelease(surface);
++   return error;
++}
++int pie_gpu_bo_create(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo) { return pie_gpu_bo_create_flags(gpu,size,bo,false); }
++int pie_gpu_bo_create_heap(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo)
++{
++   if(!gpu||!bo||!size)return EINVAL;
++   struct gpud_gpu_memory_limits limits;
++   int error=pie_gpu_get_memory_limits(gpu,&limits);if(error)return error;
++   if(size>limits.session_virtual_bytes)return E2BIG;
++   if(!(gpu->capabilities&GPUD_GPU_CAP_PRIVATE_HEAPS))return ENOTSUP;
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_PANFROST_CREATE_HEAP};
++   call.args.heap.virtual_size=size;call.args.heap.flags=GPUD_GPU_HEAP_NOEXEC|GPUD_GPU_HEAP_ALLOC_ON_FAULT;
++   struct gpud_gpu_result_data reply={0};error=pie_gpu_call(gpu,&call,&reply);
++   error=pie_gpu_memory_refused("heap",size,error,atomic_load(&gpu->error));if(error)return error;
++   if(PIE_PROTOCOL_CHECK(reply.handle,!=,0)||PIE_PROTOCOL_CHECK(reply.address,!=,0)||
++      PIE_PROTOCOL_CHECK(reply.address&4095,==,0)||PIE_PROTOCOL_CHECK(reply.length,>=,size)||
++      PIE_PROTOCOL_CHECK(reply.length,<=,limits.session_virtual_bytes)||
++      PIE_PROTOCOL_CHECK(reply.length&((1ULL<<21)-1),==,0)||
++      PIE_PROTOCOL_CHECK(reply.address,<=,UINT64_MAX-reply.length))return EPROTO;
++   *bo=(struct pie_gpu_bo){.handle=reply.handle,.address=reply.address,.size=reply.length};return 0;
++}
++int pie_gpu_bo_release(struct pie_gpu *gpu,struct pie_gpu_bo *bo)
++{
++   if(!bo||!bo->handle)return EINVAL;
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_RELEASE_BO};call.args.wait.handle=bo->handle;
++   int error=pie_gpu_call(gpu,&call,NULL);
++   if(error)return error;
++   if(bo->port)mach_port_deallocate(mach_task_self(),bo->port);if(bo->surface)CFRelease(bo->surface);memset(bo,0,sizeof(*bo));return 0;
++}
++void *pie_gpu_bo_map(struct pie_gpu_bo *bo){return bo->surface?IOSurfaceGetBaseAddress(bo->surface):NULL;}
++void pie_gpu_cpu_barrier(void){
++#if defined(__aarch64__)
++   __asm__ volatile("dsb sy" ::: "memory");
++#else
++   atomic_thread_fence(memory_order_seq_cst);
++#endif
++}
++int pie_gpu_bo_cpu_begin(struct pie_gpu_bo *bo){if(!bo->surface)return ENOTSUP;int error=IOSurfaceLock(bo->surface,0,NULL)==KERN_SUCCESS?0:EIO;pie_gpu_cpu_barrier();return error;}
++int pie_gpu_bo_cpu_end(struct pie_gpu_bo *bo){if(!bo->surface)return ENOTSUP;pie_gpu_cpu_barrier();return IOSurfaceUnlock(bo->surface,0,NULL)==KERN_SUCCESS?0:EIO;}
++int pie_gpu_bo_wait(struct pie_gpu *gpu,uint32_t handle,uint64_t timeout)
++{
++   struct gpud_gpu_call call={.opcode=GPUD_GPU_WAIT_BO};call.args.wait.handle=handle;call.args.wait.timeout_ns=timeout;
++   return pie_gpu_call(gpu,&call,NULL);
++}
++int pie_gpu_submit(struct pie_gpu *gpu,struct gpud_gpu_call *call,
++                   const struct pie_gpu_point *inputs,uint32_t input_count,
++                   const struct pie_gpu_point *outputs,uint32_t output_count,uint64_t *job)
++{
++   if(!gpu||!call||input_count>GPUD_GPU_MAX_FENCES||output_count>GPUD_GPU_MAX_FENCES||
++      (input_count&&!inputs)||(output_count&&!outputs)||call->bo_count>GPUD_GPU_MAX_BOS||call->blob_size>GPUD_GPU_MAX_BLOB)return EINVAL;
++   mach_port_t in[GPUD_GPU_MAX_FENCES]={0},out[GPUD_GPU_MAX_FENCES]={0};int error=0;
++   call->in_fence_count=input_count;call->out_fence_count=output_count;
++   memset(call->in_values,0,sizeof(call->in_values));memset(call->out_values,0,sizeof(call->out_values));
++   for(unsigned i=0;i<input_count;i++){
++      if(!inputs[i].timeline||!inputs[i].value){error=EINVAL;goto done;}
++      in[i]=IOSurfaceTimelineCreateMachPort(inputs[i].timeline);call->in_values[i]=inputs[i].value;
++      if(!MACH_PORT_VALID(in[i])){error=ENOMEM;goto done;}
++   }
++   for(unsigned i=0;i<output_count;i++){
++      if(!outputs[i].timeline||!outputs[i].value){error=EINVAL;goto done;}
++      out[i]=IOSurfaceTimelineCreateMachPort(outputs[i].timeline);call->out_values[i]=outputs[i].value;
++      if(!MACH_PORT_VALID(out[i])){error=ENOMEM;goto done;}
++   }
++   pthread_mutex_lock(&gpu->rpc_lock);call->cookie=++gpu->next_request;pthread_mutex_unlock(&gpu->rpc_lock);
++   if(!call->cookie){error=EOVERFLOW;goto done;}
++   unsigned slot=GPUD_GPU_MAX_JOBS;
++   pthread_mutex_lock(&gpu->jobs_lock);
++   for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(!gpu->jobs[i].cookie||(gpu->jobs[i].complete&&gpu->jobs[i].acknowledged)){slot=i;break;}
++   if(slot<GPUD_GPU_MAX_JOBS){memset(&gpu->jobs[slot],0,sizeof(gpu->jobs[slot]));gpu->jobs[slot].cookie=call->cookie;}
++   pthread_mutex_unlock(&gpu->jobs_lock);
++   if(slot==GPUD_GPU_MAX_JOBS){error=EBUSY;goto done;}
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_SUBMIT_COOKIE,.context=gpu->session,.object=slot,.flags=call->opcode,
++      .cookie=call->cookie,.value=input_count,.observed=output_count);
++   if(pie_sync_observe_enabled()){
++      for(unsigned i=0;i<input_count;i++)
++         PIE_SYNC_OBSERVE(PIE_OBSERVE_SUBMIT_INPUT,.context=gpu->session,.object=slot,.flags=i,
++            .value=inputs[i].value,.extra=IOSurfaceTimelineGetID(inputs[i].timeline),
++            .job=inputs[i].job,.cookie=call->cookie);
++      for(unsigned i=0;i<output_count;i++)
++         PIE_SYNC_OBSERVE(PIE_OBSERVE_SUBMIT_OUTPUT,.context=gpu->session,.object=slot,.flags=i,
++            .value=outputs[i].value,.extra=IOSurfaceTimelineGetID(outputs[i].timeline),
++            .job=outputs[i].job,.cookie=call->cookie);
++   }
++   struct gpud_gpu_result_data reply={0};error=rpc(gpu,call,0,in,out,&reply);
++   if(!error&&(PIE_PROTOCOL_CHECK(reply.job,!=,0)||PIE_PROTOCOL_CHECK(reply.cookie,==,call->cookie)))error=EPROTO;
++   bool observed_complete=false,observed_acknowledged=false;
++   pthread_mutex_lock(&gpu->jobs_lock);
++   if(pie_sync_observe_enabled())observed_complete=gpu->jobs[slot].complete;
++   if(error)memset(&gpu->jobs[slot],0,sizeof(gpu->jobs[slot]));
++   else{
++      if(gpu->jobs[slot].job&&PIE_PROTOCOL_CHECK(reply.job,==,gpu->jobs[slot].job)){fatal(gpu,EPROTO);error=EPROTO;}
++      gpu->jobs[slot].job=reply.job;gpu->jobs[slot].acknowledged=true;
++      if(gpu->highest_job<reply.job)gpu->highest_job=reply.job;
++   }
++   if(pie_sync_observe_enabled())observed_acknowledged=gpu->jobs[slot].acknowledged;
++   pthread_mutex_unlock(&gpu->jobs_lock);
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_SUBMIT_REPLY,.context=gpu->session,.object=slot,.flags=call->opcode,
++      .observed=observed_complete,.extra=observed_acknowledged,.job=reply.job,.cookie=call->cookie,.result=error);
++   if(!error&&job)*job=reply.job;
++done:
++   for(unsigned i=0;i<GPUD_GPU_MAX_FENCES;i++){if(MACH_PORT_VALID(in[i]))mach_port_deallocate(mach_task_self(),in[i]);if(MACH_PORT_VALID(out[i]))mach_port_deallocate(mach_task_self(),out[i]);}
++   return error;
++}
+--- /dev/null
++++ b/src/pie/pie_gpu.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_GPU_H
++#define MESA_PIE_GPU_H
++#include <IOSurface/IOSurfaceRef.h>
++#include <IOSurface/IOSurfaceTimeline.h>
++#include <pie/gpud_gpu.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++struct pie_gpu;
++struct pie_gpu_bo {
++   IOSurfaceRef surface;
++   mach_port_t port;
++   uint32_t handle;
++   uint64_t address, size;
++};
++struct pie_gpu_point { IOSurfaceTimelineRef timeline; uint64_t value,job; };
++int pie_gpu_open(uint32_t driver, struct pie_gpu **out);
++void pie_gpu_close(struct pie_gpu *gpu);
++const struct gpud_gpu_backend_info *pie_gpu_backend(struct pie_gpu *gpu);
++uint64_t pie_gpu_capabilities(struct pie_gpu *gpu);
++const struct gpud_gpu_memory_limits *pie_gpu_memory_limits(struct pie_gpu *gpu);
++int pie_gpu_get_memory_limits(struct pie_gpu *gpu,struct gpud_gpu_memory_limits *limits);
++int pie_gpu_error(struct pie_gpu *gpu);
++int pie_gpu_submit_result(struct pie_gpu *gpu,int error);
++int pie_gpu_point_status(struct pie_gpu *gpu, const struct pie_gpu_point *point, bool pending);
++int pie_gpu_job_status(struct pie_gpu *gpu,uint64_t job);
++int pie_gpu_call(struct pie_gpu *gpu, struct gpud_gpu_call *call, struct gpud_gpu_result_data *reply);
++int pie_gpu_bo_create_flags(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo,bool executable);
++int pie_gpu_bo_create(struct pie_gpu *gpu, uint64_t size, struct pie_gpu_bo *bo);
++int pie_gpu_bo_import(struct pie_gpu *gpu, IOSurfaceRef surface, struct pie_gpu_bo *bo);
++int pie_gpu_bo_create_heap(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo);
++int pie_gpu_bo_release(struct pie_gpu *gpu, struct pie_gpu_bo *bo);
++void *pie_gpu_bo_map(struct pie_gpu_bo *bo);
++void pie_gpu_cpu_barrier(void);
++int pie_gpu_bo_cpu_begin(struct pie_gpu_bo *bo);
++int pie_gpu_bo_cpu_end(struct pie_gpu_bo *bo);
++int pie_gpu_bo_wait(struct pie_gpu *gpu, uint32_t handle, uint64_t timeout_ns);
++int pie_gpu_submit(struct pie_gpu *gpu, struct gpud_gpu_call *call,
++                   const struct pie_gpu_point *inputs, uint32_t input_count,
++                   const struct pie_gpu_point *outputs, uint32_t output_count,
++                   uint64_t *job);
++#endif
+--- /dev/null
++++ b/src/pie/pie_gpu_import.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_GPU_IMPORT_H
++#define MESA_PIE_GPU_IMPORT_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++#include "pie_protocol.h"
++
++static inline int pie_gpu_import_size(uint64_t size,bool executable)
++{
++   if(!size||(size&16383))return EINVAL;
++   return executable&&size>(16ULL<<20)?E2BIG:0;
++}
++
++static inline int pie_gpu_import_address(uint64_t size,uint64_t address,bool executable)
++{
++   int error=pie_gpu_import_size(size,executable);if(error)return error;
++   if(PIE_PROTOCOL_CHECK(address,!=,0)||PIE_PROTOCOL_CHECK(address&4095,==,0)||
++      PIE_PROTOCOL_CHECK(address,<=,UINT64_MAX-size))return EINVAL;
++   if(!executable)return 0;
++   uint64_t alignment=16384;
++   while(alignment<size)alignment<<=1;
++   if(PIE_PROTOCOL_CHECK(address&(alignment-1),==,0))return EINVAL;
++   if(PIE_PROTOCOL_CHECK(address,<=,UINT32_MAX)||PIE_PROTOCOL_CHECK(size,<=,(1ULL<<32)-address)||
++      PIE_PROTOCOL_CHECK(size,<=,(16ULL<<20)-(address&((16ULL<<20)-1))))return ERANGE;
++   return 0;
++}
++
++static inline int pie_gpu_memory_refused(const char *what,uint64_t bytes,int error,int session_error)
++{
++   if(!error||session_error||error==EPROTO)return error;
++   fprintf(stderr,"Mesa PIE: GPU %s of %" PRIu64 " bytes refused: %s\n",what,bytes,strerror(error));
++   return ENOMEM;
++}
++#endif
+--- /dev/null
++++ b/src/pie/pie_protocol.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_PROTOCOL_H
++#define MESA_PIE_PROTOCOL_H
++#include <errno.h>
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++
++static inline int pie_protocol_error(const char *where,const char *field,uint64_t got,
++                                     const char *comparison,uint64_t expected)
++{
++   fprintf(stderr,"Mesa PIE: %s: %s got=%" PRIu64 " expected%s%" PRIu64 "\n",
++           where,field,got,comparison,expected);
++   return EPROTO;
++}
++
++/* Pass arguments free of side effects. */
++#define PIE_PROTOCOL_CHECK(value,op,expected) \
++   (((value) op (expected))?0:pie_protocol_error(__func__,#value,(uint64_t)(value),#op,(uint64_t)(expected)))
++#endif
+--- /dev/null
++++ b/src/pie/pie_sync.c
+@@ -0,0 +1,289 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#include "pie_sync.h"
++#include "pie_sync_observe.h"
++#include <IOKit/IOReturn.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <time.h>
++#include <unistd.h>
++#define MAX_SYNCS 4096U
++#define MAX_POINTS 64U
++struct payload { unsigned refs,count;struct pie_gpu_point points[MAX_POINTS]; };
++struct syncobj {uint32_t handle;struct payload *payload;};
++struct pie_sync_pool {
++   struct pie_gpu *gpu;
++   pthread_mutex_t lock;
++   struct syncobj objects[MAX_SYNCS];
++   uint32_t next;
++   uint64_t observe_id;
++};
++static uint64_t now_ns(void)
++{
++   struct timespec time;if(clock_gettime(CLOCK_MONOTONIC,&time))return UINT64_MAX;
++   if(time.tv_sec<0||time.tv_nsec<0||time.tv_nsec>=1000000000||(uint64_t)time.tv_sec>(UINT64_MAX-(uint64_t)time.tv_nsec)/1000000000)return UINT64_MAX;
++   return (uint64_t)time.tv_sec*1000000000+(uint64_t)time.tv_nsec;
++}
++static struct syncobj *lookup(struct pie_sync_pool *pool,uint32_t handle)
++{
++   if(!handle)return NULL;
++   for(unsigned i=0;i<MAX_SYNCS;i++)if(pool->objects[i].handle==handle)return &pool->objects[i];
++   return NULL;
++}
++static void release(struct payload *payload)
++{
++   if(!payload||--payload->refs)return;
++   for(unsigned i=0;i<payload->count;i++)CFRelease(payload->points[i].timeline);
++   free(payload);
++}
++static struct payload *point_payload(IOSurfaceTimelineRef timeline,uint64_t value,uint64_t job)
++{
++   struct payload *payload=calloc(1,sizeof(*payload));if(!payload)return NULL;
++   payload->refs=payload->count=1;payload->points[0]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(timeline),value,job};return payload;
++}
++int pie_sync_pool_create(struct pie_gpu *gpu,struct pie_sync_pool **out)
++{
++   struct pie_sync_pool *pool=calloc(1,sizeof(*pool));if(!pool)return ENOMEM;
++   int error=pthread_mutex_init(&pool->lock,NULL);if(error){free(pool);return error;}
++   pool->gpu=gpu;pool->observe_id=pie_sync_observe_id();*out=pool;return 0;
++}
++void pie_sync_pool_destroy(struct pie_sync_pool *pool)
++{
++   if(!pool)return;
++   for(unsigned i=0;i<MAX_SYNCS;i++)release(pool->objects[i].payload);
++   pthread_mutex_destroy(&pool->lock);free(pool);
++}
++int pie_sync_create(struct pie_sync_pool *pool,uint32_t flags,uint32_t *handle)
++{
++   if(!handle||(flags&~1U))return EINVAL;
++   struct payload *payload=NULL;
++   if(flags&1){IOSurfaceTimelineRef timeline=IOSurfaceTimelineCreate(1);if(!timeline)return ENOMEM;payload=point_payload(timeline,1,0);CFRelease(timeline);if(!payload)return ENOMEM;}
++   pthread_mutex_lock(&pool->lock);struct syncobj *free_slot=NULL;
++   for(unsigned i=0;i<MAX_SYNCS;i++)if(!pool->objects[i].handle){free_slot=&pool->objects[i];break;}
++   if(!free_slot||pool->next==UINT32_MAX){release(payload);pthread_mutex_unlock(&pool->lock);return ENOSPC;}
++   *handle=++pool->next;*free_slot=(struct syncobj){*handle,payload};
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_CREATE,.context=pool->observe_id,.object=*handle,.flags=flags);
++   pthread_mutex_unlock(&pool->lock);return 0;
++}
++int pie_sync_destroy(struct pie_sync_pool *pool,uint32_t handle)
++{
++   pthread_mutex_lock(&pool->lock);struct syncobj *object=lookup(pool,handle);
++   if(!object){pthread_mutex_unlock(&pool->lock);return ENOENT;}
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_DESTROY,.context=pool->observe_id,.object=handle);
++   release(object->payload);memset(object,0,sizeof(*object));pthread_mutex_unlock(&pool->lock);return 0;
++}
++int pie_sync_set_point(struct pie_sync_pool *pool,uint32_t handle,IOSurfaceTimelineRef timeline,uint64_t value,uint64_t job)
++{
++   if(!timeline||!value)return EINVAL;
++   struct payload *payload=point_payload(timeline,value,job);if(!payload)return ENOMEM;
++   pthread_mutex_lock(&pool->lock);struct syncobj *object=lookup(pool,handle);
++   if(!object){release(payload);pthread_mutex_unlock(&pool->lock);return ENOENT;}
++   release(object->payload);object->payload=payload;
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_SET,.context=pool->observe_id,.object=handle,
++      .value=value,.extra=IOSurfaceTimelineGetID(timeline),.job=job);
++   pthread_mutex_unlock(&pool->lock);return 0;
++}
++int pie_sync_reset(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count)
++{
++   if(count>MAX_SYNCS||(count&&!handles))return EINVAL;
++   pthread_mutex_lock(&pool->lock);
++   for(unsigned i=0;i<count;i++)if(!lookup(pool,handles[i])){pthread_mutex_unlock(&pool->lock);return ENOENT;}
++   for(unsigned i=0;i<count;i++){
++      struct syncobj *object=lookup(pool,handles[i]);release(object->payload);object->payload=NULL;
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_RESET,.context=pool->observe_id,.object=handles[i]);
++   }
++   pthread_mutex_unlock(&pool->lock);return 0;
++}
++int pie_sync_signal(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count)
++{
++   if(count>MAX_SYNCS||(count&&!handles))return EINVAL;
++   if(!count)return 0;
++   IOSurfaceTimelineRef timeline=IOSurfaceTimelineCreate(1);if(!timeline)return ENOMEM;
++   int error=0;for(unsigned i=0;i<count;i++){error=pie_sync_set_point(pool,handles[i],timeline,1,0);if(error)break;}
++   CFRelease(timeline);return error;
++}
++int pie_sync_merge(struct pie_sync_pool *pool,uint32_t destination,const uint32_t *sources,uint32_t count)
++{
++   if (count > MAX_SYNCS || (count && !sources)) return EINVAL;
++   if(!count)return pie_sync_signal(pool,&destination,1);
++   struct payload *merged=calloc(1,sizeof(*merged));if(!merged)return ENOMEM;merged->refs=1;
++   int error=0;pthread_mutex_lock(&pool->lock);struct syncobj *dest=lookup(pool,destination);
++   if(!dest){error=ENOENT;goto done;}
++   for(unsigned i=0;i<count;i++){
++      struct syncobj *source=lookup(pool,sources[i]);
++      if(!source){error=ENOENT;goto done;}
++      if(!source->payload){error=EINVAL;goto done;}
++      for(unsigned j=0;j<source->payload->count;j++){
++         struct pie_gpu_point point=source->payload->points[j];bool found=false;
++         for(unsigned k=0;k<merged->count;k++)if(merged->points[k].timeline==point.timeline){if(merged->points[k].value<point.value)merged->points[k]=point;found=true;break;}
++         if(found)continue;
++         if(merged->count==MAX_POINTS){error=E2BIG;goto done;}
++         merged->points[merged->count++]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(point.timeline),point.value,point.job};
++      }
++   }
++   release(dest->payload);dest->payload=merged;
++   if(pie_sync_observe_enabled())for(unsigned i=0;i<merged->count;i++){
++      struct pie_gpu_point point=merged->points[i];
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_MERGE,.context=pool->observe_id,.object=destination,
++         .flags=i,.value=point.value,.observed=merged->count,
++         .extra=IOSurfaceTimelineGetID(point.timeline),.job=point.job);
++   }
++   merged=NULL;
++done:
++   release(merged);
++   pthread_mutex_unlock(&pool->lock);
++   if (error == E2BIG) {
++      error = pie_sync_wait(pool, sources, count, INT64_MAX, 1, NULL);
++      if (!error) error = pie_sync_signal(pool, &destination, 1);
++   }
++   return error;
++}
++int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count,int64_t deadline,uint32_t flags,uint32_t *first)
++{
++   if(count>MAX_SYNCS||(count&&!handles)||(flags&~7U)||deadline<0)return EINVAL;
++   if(!count)return 0;
++   bool observing=deadline>0&&pie_sync_observe_enabled(),blocked=false;
++   struct pie_sync_observation last;
++   if(observing)last=(struct pie_sync_observation){.context=pool->observe_id,.object=handles[0],.flags=flags,.cookie=count};
++#define OBSERVE_BLOCK(reason, handle_value, timeline_value, target_value, observed_value, job_value) do { \
++   if(observing){ \
++      last=(struct pie_sync_observation){.kind=PIE_OBSERVE_NATIVE_BLOCK,.context=pool->observe_id, \
++         .object=(handle_value),.flags=flags|((reason)<<16),.value=(target_value),.observed=(observed_value), \
++         .extra=(timeline_value)?IOSurfaceTimelineGetID(timeline_value):0,.job=(job_value),.cookie=count}; \
++      if(!blocked){pie_sync_observe_record(&last);blocked=true;} \
++   } \
++} while(0)
++#define OBSERVE_RETURN(code) do { \
++   int observed_result=(code); \
++   if(observing){last.kind=PIE_OBSERVE_NATIVE_RESULT;last.result=observed_result;pie_sync_observe_record(&last);} \
++   return observed_result; \
++} while(0)
++   for(;;){
++      int error=pie_gpu_error(pool->gpu);if(error)OBSERVE_RETURN(error);
++      bool all=true,any=false;
++      pthread_mutex_lock(&pool->lock);
++      for(unsigned i=0;i<count;i++){
++         struct syncobj *object=lookup(pool,handles[i]);if(!object){pthread_mutex_unlock(&pool->lock);OBSERVE_RETURN(ENOENT);}
++         bool ready=object->payload!=NULL;
++         if(!ready)OBSERVE_BLOCK(1U,handles[i],NULL,0,0,0);
++         if(!ready&&!(flags&2)){pthread_mutex_unlock(&pool->lock);OBSERVE_RETURN(EINVAL);}
++         if(ready)for(unsigned j=0;j<object->payload->count;j++){
++            struct pie_gpu_point point=object->payload->points[j];
++            error = pie_gpu_point_status(pool->gpu, &point, flags & 4);
++            if (error && error != EAGAIN) {
++               pthread_mutex_unlock(&pool->lock);
++               OBSERVE_RETURN(error);
++            }
++            if (error == EAGAIN) {
++               OBSERVE_BLOCK(2U,handles[i],point.timeline,point.value,0,point.job);
++               ready=false;break;
++            }
++            if(!(flags&4)&&point.job){
++               int status=pie_gpu_job_status(pool->gpu,point.job);
++               if(status==EAGAIN){
++                  OBSERVE_BLOCK(3U,handles[i],point.timeline,point.value,point.value,point.job);
++                  ready=false;break;
++               }
++               if(status){pthread_mutex_unlock(&pool->lock);OBSERVE_RETURN(status);}
++            }
++         }
++         all&=ready;
++         if(ready&&!any){any=true;if(first)*first=i;}
++      }
++      pthread_mutex_unlock(&pool->lock);
++      if ((flags & 1) ? all : any) {
++         if (!(flags & 4)) pie_gpu_cpu_barrier();
++         OBSERVE_RETURN(0);
++      }
++      uint64_t now=now_ns();if(now>=(uint64_t)deadline)OBSERVE_RETURN(ETIMEDOUT);
++      uint64_t delay=(uint64_t)deadline-now;if(delay>1000000)delay=1000000;
++      struct timespec sleep={0,(long)delay};while(nanosleep(&sleep,&sleep)&&errno==EINTR){}
++   }
++#undef OBSERVE_RETURN
++#undef OBSERVE_BLOCK
++}
++void pie_sync_points_release(struct pie_gpu_point *points,uint32_t count)
++{
++   for(unsigned i=0;i<count;i++)CFRelease(points[i].timeline);
++}
++int pie_sync_get_inputs(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count,struct pie_gpu_point *points,uint32_t capacity,uint32_t *point_count)
++{
++   if(count>MAX_SYNCS||(count&&!handles)||!point_count||!points||!capacity)return EINVAL;
++   *point_count=0;
++   if (count > MAX_POINTS)
++      return pie_sync_wait(pool, handles, count, INT64_MAX, 2 | 1, NULL);
++   int error=pie_sync_wait(pool,handles,count,INT64_MAX,2|4|1,NULL);if(error)return error;
++   pthread_mutex_lock(&pool->lock);
++   for(unsigned i=0;i<count;i++){
++      struct syncobj *object=lookup(pool,handles[i]);
++      if(!object||!object->payload){error=EINVAL;goto done;}
++      for(unsigned j=0;j<object->payload->count;j++){
++         struct pie_gpu_point point=object->payload->points[j];
++         int status = pie_gpu_point_status(pool->gpu, &point, false);
++         if (!status) continue;
++         if (status != EAGAIN) { error = status; goto done; }
++         bool found=false;for(unsigned k=0;k<*point_count;k++)if(points[k].timeline==point.timeline){if(points[k].value<point.value)points[k]=point;found=true;break;}
++         if(found)continue;
++         if(*point_count==capacity){error=E2BIG;goto done;}
++         points[(*point_count)++]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(point.timeline),point.value,point.job};
++      }
++   }
++done:
++   pthread_mutex_unlock(&pool->lock);
++   if(error){pie_sync_points_release(points,*point_count);*point_count=0;}
++   if(error==E2BIG)error=pie_sync_wait(pool,handles,count,INT64_MAX,2|1,NULL);
++   return error;
++}
++
++int
++pie_sync_export_point(struct pie_sync_pool *pool, uint32_t handle,
++                        IOSurfaceTimelineRef *timeline, uint64_t *value)
++{
++   if (!timeline || !value)
++      return EINVAL;
++   *timeline = NULL;
++   *value = 0;
++   int error = pie_sync_wait(pool, &handle, 1, INT64_MAX, 1 | 2 | 4, NULL);
++   if (error)
++      return error;
++   pthread_mutex_lock(&pool->lock);
++   struct syncobj *object = lookup(pool, handle);
++   const struct pie_gpu_point *pending = NULL;
++   if (!object || !object->payload) {
++      error = EINVAL;
++      goto done;
++   }
++   for (unsigned i = 0; i < object->payload->count; i++) {
++      const struct pie_gpu_point *point = &object->payload->points[i];
++      int reached = pie_gpu_point_status(pool->gpu, point, false);
++      if (reached && reached != EAGAIN) {
++         error = reached;
++         goto done;
++      }
++      if (!reached) {
++         int status = point->job ? pie_gpu_job_status(pool->gpu, point->job) : 0;
++         if (status && status != EAGAIN) {
++            error = status;
++            goto done;
++         }
++         if (!status)
++            continue;
++      }
++      if (pending) {
++         error = ENOTSUP;
++         goto done;
++      }
++      pending = point;
++   }
++   if (pending) {
++      *timeline = (IOSurfaceTimelineRef)CFRetain(pending->timeline);
++      *value = pending->value;
++   } else {
++      error = EALREADY;
++   }
++done:
++   pthread_mutex_unlock(&pool->lock);
++   return error;
++}
+--- /dev/null
++++ b/src/pie/pie_sync.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_SYNC_H
++#define MESA_PIE_SYNC_H
++#include "pie_gpu.h"
++struct pie_sync_pool;
++int pie_sync_pool_create(struct pie_gpu *gpu,struct pie_sync_pool **out);
++void pie_sync_pool_destroy(struct pie_sync_pool *pool);
++int pie_sync_create(struct pie_sync_pool *pool,uint32_t flags,uint32_t *handle);
++int pie_sync_destroy(struct pie_sync_pool *pool,uint32_t handle);
++int pie_sync_reset(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count);
++int pie_sync_signal(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count);
++int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count,int64_t deadline,uint32_t flags,uint32_t *first);
++int pie_sync_merge(struct pie_sync_pool *pool,uint32_t destination,const uint32_t *sources,uint32_t count);
++int pie_sync_set_point(struct pie_sync_pool *pool,uint32_t handle,IOSurfaceTimelineRef timeline,uint64_t value,uint64_t job);
++int pie_sync_get_inputs(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count,struct pie_gpu_point *points,uint32_t capacity,uint32_t *point_count);
++int pie_sync_export_point(struct pie_sync_pool *pool,uint32_t handle,IOSurfaceTimelineRef *timeline,uint64_t *value);
++void pie_sync_points_release(struct pie_gpu_point *points,uint32_t count);
++#endif
+--- /dev/null
++++ b/src/pie/pie_sync_observe.c
+@@ -0,0 +1,174 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#include "pie_sync_observe.h"
++#include <errno.h>
++#include <limits.h>
++#include <stddef.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
++               ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
++               "Synchronization observations require lock-free atomics");
++
++static atomic_uint enabled_state;
++static atomic_uint next_record, dropped;
++static atomic_uint_fast64_t next_identity = 1;
++static struct pie_sync_observation observations[PIE_SYNC_OBSERVE_CAPACITY];
++static atomic_bool published[PIE_SYNC_OBSERVE_CAPACITY];
++static bool printed[PIE_SYNC_OBSERVE_CAPACITY];
++static atomic_flag dumping = ATOMIC_FLAG_INIT;
++static unsigned output_bytes, dumps;
++static bool started;
++
++static const char *const names[PIE_OBSERVE_KIND_COUNT] = {
++   "invalid", "timeline.create", "timeline.install", "timeline.complete",
++   "timeline.wait", "timeline.pending", "timeline.point", "timeline.result",
++   "native.create", "native.set", "native.reset", "native.merge", "native.destroy",
++   "native.block", "native.result", "submit.cookie", "submit.input", "submit.output",
++   "submit.reply", "complete"
++};
++
++bool pie_sync_observe_enabled(void)
++{
++   unsigned state = atomic_load_explicit(&enabled_state, memory_order_acquire);
++   if (!state) {
++      unsigned expected = 0;
++      if (atomic_compare_exchange_strong_explicit(&enabled_state, &expected, 1,
++                                                memory_order_acq_rel, memory_order_acquire)) {
++         int saved = errno;
++         const char *value = getenv("PIE_VK_SYNC_OBSERVE");
++         state = value && !strcmp(value, "1") ? 2 : 1;
++         atomic_store_explicit(&enabled_state, state, memory_order_release);
++         errno = saved;
++      } else state = expected;
++   }
++   return state == 2;
++}
++
++uint64_t pie_sync_observe_id(void)
++{
++   return pie_sync_observe_enabled() ? atomic_fetch_add_explicit(&next_identity, 1, memory_order_relaxed) : 0;
++}
++
++void pie_sync_observe_record(const struct pie_sync_observation *record)
++{
++   if (!pie_sync_observe_enabled() || !record || !record->kind || record->kind >= PIE_OBSERVE_KIND_COUNT) return;
++   unsigned index = atomic_load_explicit(&next_record, memory_order_relaxed);
++   for (;;) {
++      if (index == PIE_SYNC_OBSERVE_CAPACITY) {
++         unsigned lost = atomic_load_explicit(&dropped, memory_order_relaxed);
++         while (lost != UINT_MAX && !atomic_compare_exchange_weak_explicit(&dropped, &lost, lost + 1,
++                                                   memory_order_relaxed, memory_order_relaxed)) {}
++         return;
++      }
++      if (atomic_compare_exchange_weak_explicit(&next_record, &index, index + 1,
++                                               memory_order_relaxed, memory_order_relaxed)) break;
++   }
++   observations[index] = *record;
++   atomic_store_explicit(&published[index], true, memory_order_release);
++}
++
++unsigned pie_sync_observe_count(void)
++{
++   return atomic_load_explicit(&next_record, memory_order_relaxed);
++}
++
++unsigned pie_sync_observe_dropped(void)
++{
++   return atomic_load_explicit(&dropped, memory_order_relaxed);
++}
++
++bool pie_sync_observe_snapshot(unsigned index, struct pie_sync_observation *record)
++{
++   if (index >= PIE_SYNC_OBSERVE_CAPACITY || !record ||
++       !atomic_load_explicit(&published[index], memory_order_acquire)) return false;
++   *record = observations[index];
++   return true;
++}
++
++static bool append_text(char *line, size_t *used, const char *text)
++{
++   while (*text) {
++      if (*used == 256) return false;
++      line[(*used)++] = *text++;
++   }
++   return true;
++}
++
++static bool append_number(char *line, size_t *used, uint64_t value)
++{
++   char digits[20];
++   unsigned count = 0;
++   do { digits[count++] = (char)('0' + value % 10); value /= 10; } while (value);
++   while (count) {
++      if (*used == 256) return false;
++      line[(*used)++] = digits[--count];
++   }
++   return true;
++}
++
++static size_t format_record(char line[256], unsigned index, const struct pie_sync_observation *record)
++{
++   size_t used = 0;
++#define TEXT(value) do { if (!append_text(line, &used, value)) return 0; } while (0)
++#define NUMBER(key, value) do { TEXT(key); if (!append_number(line, &used, value)) return 0; } while (0)
++   TEXT("pie-sync"); NUMBER(" n=", index + 1); TEXT(" k="); TEXT(names[record->kind]);
++   NUMBER(" f=", record->flags); NUMBER(" c=", record->context); NUMBER(" o=", record->object);
++   NUMBER(" v=", record->value); NUMBER(" a=", record->observed); NUMBER(" b=", record->extra);
++   NUMBER(" j=", record->job); NUMBER(" q=", record->cookie); TEXT(" r=");
++   if (record->result < 0) TEXT("-");
++   if (!append_number(line, &used, record->result < 0 ? (uint64_t)-(int64_t)record->result : (uint64_t)record->result)) return 0;
++   TEXT("\n");
++#undef NUMBER
++#undef TEXT
++   return used;
++}
++
++static bool output(const char *data, size_t length)
++{
++   if (length > 65536U - output_bytes) return false;
++   while (length) {
++      ssize_t count = write(STDERR_FILENO, data, length);
++      if (count < 0 && errno == EINTR) continue;
++      if (count <= 0) return false;
++      output_bytes += (unsigned)count;
++      data += count;
++      length -= (size_t)count;
++   }
++   return true;
++}
++
++void pie_sync_observe_dump(void)
++{
++   if (!pie_sync_observe_enabled() || atomic_flag_test_and_set_explicit(&dumping, memory_order_acquire)) return;
++   int saved = errno;
++   if (dumps == 8) goto done;
++   dumps++;
++   if (!started) {
++      const char header[] = "pie-sync begin version=1 capacity=256 fields=c-context,o-object,v-target,a-observed,b-extra,j-job,q-cookie,r-result\n";
++      if (!output(header, sizeof(header) - 1)) goto done;
++      started = true;
++   }
++   unsigned count = pie_sync_observe_count(), complete = 0;
++   for (unsigned index = 0; index < count; index++) {
++      struct pie_sync_observation record;
++      if (!pie_sync_observe_snapshot(index, &record)) continue;
++      complete++;
++      if (printed[index]) continue;
++      char line[256];
++      size_t length = format_record(line, index, &record);
++      if (!length || !output(line, length)) goto done;
++      printed[index] = true;
++   }
++   char footer[256]; size_t used = 0;
++   if (append_text(footer, &used, "pie-sync end reserved=") && append_number(footer, &used, count) &&
++       append_text(footer, &used, " published=") && append_number(footer, &used, complete) &&
++       append_text(footer, &used, " dropped=") && append_number(footer, &used, pie_sync_observe_dropped()) &&
++       append_text(footer, &used, "\n")) (void)output(footer, used);
++done:
++   errno = saved;
++   atomic_flag_clear_explicit(&dumping, memory_order_release);
++}
+--- /dev/null
++++ b/src/pie/pie_sync_observe.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef MESA_PIE_SYNC_OBSERVE_H
++#define MESA_PIE_SYNC_OBSERVE_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#define PIE_SYNC_OBSERVE_CAPACITY 256U
++
++enum pie_sync_observe_kind {
++   PIE_OBSERVE_TIMELINE_CREATE = 1,
++   PIE_OBSERVE_TIMELINE_INSTALL,
++   PIE_OBSERVE_TIMELINE_COMPLETE,
++   PIE_OBSERVE_TIMELINE_WAIT,
++   PIE_OBSERVE_TIMELINE_PENDING,
++   PIE_OBSERVE_TIMELINE_POINT,
++   PIE_OBSERVE_TIMELINE_RESULT,
++   PIE_OBSERVE_NATIVE_CREATE,
++   PIE_OBSERVE_NATIVE_SET,
++   PIE_OBSERVE_NATIVE_RESET,
++   PIE_OBSERVE_NATIVE_MERGE,
++   PIE_OBSERVE_NATIVE_DESTROY,
++   PIE_OBSERVE_NATIVE_BLOCK,
++   PIE_OBSERVE_NATIVE_RESULT,
++   PIE_OBSERVE_SUBMIT_COOKIE,
++   PIE_OBSERVE_SUBMIT_INPUT,
++   PIE_OBSERVE_SUBMIT_OUTPUT,
++   PIE_OBSERVE_SUBMIT_REPLY,
++   PIE_OBSERVE_COMPLETE,
++   PIE_OBSERVE_KIND_COUNT
++};
++
++struct pie_sync_observation {
++   uint32_t kind, flags;
++   uint64_t context, object, value, observed, extra, job, cookie;
++   int32_t result;
++};
++
++bool pie_sync_observe_enabled(void);
++uint64_t pie_sync_observe_id(void);
++void pie_sync_observe_record(const struct pie_sync_observation *record);
++unsigned pie_sync_observe_count(void);
++unsigned pie_sync_observe_dropped(void);
++bool pie_sync_observe_snapshot(unsigned index, struct pie_sync_observation *record);
++/* Release all synchronization, transport and timeline mutexes before calling. */
++void pie_sync_observe_dump(void);
++
++#define PIE_SYNC_OBSERVE(kind_value, ...) do { \
++   if (pie_sync_observe_enabled()) { \
++      const struct pie_sync_observation pie_observation = { .kind = (kind_value), __VA_ARGS__ }; \
++      pie_sync_observe_record(&pie_observation); \
++   } \
++} while (0)
++
++#endif
+--- /dev/null
++++ b/src/pie/pie_wsi.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef PIE_WSI_H
++#define PIE_WSI_H
++
++#include <vulkan/vulkan_core.h>
++
++struct wsi_swapchain;
++struct wsi_image_info;
++
++VkResult pie_wsi_configure_image(const struct wsi_swapchain *chain,
++                                 const VkSwapchainCreateInfoKHR *create,
++                                 struct wsi_image_info *info);
++
++#endif
+--- /dev/null
++++ b/src/pie/pie_wsi_feedback.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef PIE_WSI_FEEDBACK_H
++#define PIE_WSI_FEEDBACK_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct pie_wsi_feedback {
++   uint32_t tranche_formats, pending_seen, pending_scanout;
++   uint32_t formats, scanout;
++   bool tranche_scanout;
++};
++
++static inline void
++pie_wsi_feedback_end_tranche(struct pie_wsi_feedback *feedback)
++{
++   uint32_t fresh = feedback->tranche_formats & ~feedback->pending_seen;
++   feedback->pending_seen |= fresh;
++   if (feedback->tranche_scanout)
++      feedback->pending_scanout |= fresh;
++   feedback->tranche_formats = 0;
++   feedback->tranche_scanout = false;
++}
++
++static inline void
++pie_wsi_feedback_done(struct pie_wsi_feedback *feedback)
++{
++   feedback->formats = feedback->pending_seen;
++   feedback->scanout = feedback->pending_scanout;
++   feedback->pending_seen = feedback->pending_scanout = 0;
++}
++
++static inline bool
++pie_wsi_feedback_scanout(const struct pie_wsi_feedback *feedback,
++                          uint32_t supported, uint32_t format)
++{
++   return (feedback->scanout & supported & format) != 0;
++}
++
++#define PIE_WSI_SCANOUT_RETRY_NS 1000000000ULL
++#define PIE_WSI_SCANOUT_RETRIES 5U
++
++struct pie_wsi_scanout_retry {
++   uint64_t retry_at;
++   unsigned failures;
++};
++
++static inline bool
++pie_wsi_scanout_retry_allowed(const struct pie_wsi_scanout_retry *retry, uint64_t now)
++{
++   return retry->failures == 0 || now >= retry->retry_at;
++}
++
++static inline uint64_t
++pie_wsi_scanout_retry_failed(struct pie_wsi_scanout_retry *retry, uint64_t now)
++{
++   if (retry->failures < PIE_WSI_SCANOUT_RETRIES + 1)
++      retry->failures++;
++   if (retry->failures > PIE_WSI_SCANOUT_RETRIES) {
++      retry->retry_at = UINT64_MAX;
++      return 0;
++   }
++   uint64_t delay = PIE_WSI_SCANOUT_RETRY_NS << (retry->failures - 1);
++   retry->retry_at = now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
++   return delay;
++}
++
++static inline void
++pie_wsi_scanout_retry_reset(struct pie_wsi_scanout_retry *retry)
++{
++   retry->failures = 0;
++   retry->retry_at = 0;
++}
++
++#endif
+--- /dev/null
++++ b/src/pie/pie_wsi_memory.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++#ifndef PIE_WSI_MEMORY_H
++#define PIE_WSI_MEMORY_H
++
++#include <IOSurface/IOSurfaceRef.h>
++#include <vulkan/vulkan_core.h>
++
++#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE ((VkStructureType)2000000000)
++
++struct pie_import_memory_info {
++   VkStructureType sType;
++   const void *pNext;
++   IOSurfaceRef surface;
++};
++
++static inline const struct pie_import_memory_info *
++pie_find_import_memory(const void *next)
++{
++   for (const VkBaseInStructure *info = next; info; info = info->pNext) {
++      if (info->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE)
++         return (const void *)info;
++   }
++   return NULL;
++}
++
++#endif
+--- /dev/null
++++ b/src/pie/pie_wsi_wayland.c
+@@ -0,0 +1,1084 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright 2026 The Blueberry Pie OS Authors */
++
++#include "pie_wsi.h"
++#include "pie_wsi_feedback.h"
++#include "pie_wsi_memory.h"
++#include "pie_drm.h"
++#include "pie_protocol.h"
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <mach/mach.h>
++#include <mach/notify.h>
++#include <servers/bootstrap.h>
++#include <IOSurface/IOSurfacePIE.h>
++#include <IOSurface/IOSurfaceTimeline.h>
++#include <wayland-client.h>
++
++#include "pie-iosurface-v1-client-protocol.h"
++#include "drm-uapi/drm_fourcc.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "vk_instance.h"
++#include "vk_fence.h"
++#include "vk_drm_syncobj.h"
++#include "vk_physical_device.h"
++#include "vk_util.h"
++#include "wsi_common_entrypoints.h"
++#include "wsi_common_private.h"
++
++#define PIE_FORMAT_XRGB 1U
++#define PIE_FORMAT_ARGB 2U
++#define PIE_REGISTER_ID 0x77796e01
++#define PIE_REGISTER_SURFACE 1U
++#define PIE_REGISTER_TIMELINE 2U
++
++struct pie_chain;
++
++struct pie_surface {
++   VkIcdSurfaceWayland base;
++   pthread_mutex_t lock;
++   struct wl_event_queue *queue;
++   struct wl_display *display_wrapper;
++   struct wl_surface *surface_wrapper;
++   struct wl_registry *registry;
++   struct pie_iosurface_manager_v1 *manager;
++   struct pie_iosurface_surface_v1 *sync;
++   struct pie_iosurface_feedback_v1 *feedback;
++   struct wl_list chains;
++   char *service_name;
++   mach_port_t service;
++   uint32_t manager_name;
++   uint32_t formats;
++   struct pie_wsi_feedback feedback_state;
++   struct pie_wsi_scanout_retry scanout_retry;
++   bool done, lost;
++};
++
++struct pie_image {
++   struct wsi_image base;
++   IOSurfaceRef surface;
++   IOSurfaceTimelineRef acquire, release;
++   struct pie_iosurface_timeline_v1 *wl_acquire, *wl_release;
++   struct wl_buffer *buffer;
++   uint64_t release_point;
++   bool valid, held;
++};
++
++struct pie_chain {
++   struct wsi_swapchain base;
++   struct pie_surface *surface;
++   struct wl_list link;
++   struct wl_callback *frame;
++   struct pie_image *images;
++   VkSubresourceLayout plane;
++   VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
++   uint32_t format, next_image;
++   bool scanout, suboptimal, retired;
++};
++
++static uint32_t
++format_bit(uint32_t format)
++{
++   if (format == DRM_FORMAT_XRGB8888)
++      return PIE_FORMAT_XRGB;
++   if (format == DRM_FORMAT_ARGB8888)
++      return PIE_FORMAT_ARGB;
++   return 0;
++}
++
++static struct pie_surface *
++to_surface(VkIcdSurfaceBase *base)
++{
++   return (struct pie_surface *)base;
++}
++
++static bool
++surface_scanout(struct pie_surface *surface, uint32_t format, uint64_t now)
++{
++   return pie_wsi_scanout_retry_allowed(&surface->scanout_retry, now) &&
++          pie_wsi_feedback_scanout(&surface->feedback_state, surface->formats,
++                                      format_bit(format));
++}
++
++static void
++manager_rendezvous(void *data, struct pie_iosurface_manager_v1 *manager,
++                    const char *name)
++{
++   struct pie_surface *surface = data;
++   free(surface->service_name);
++   surface->service_name = strdup(name);
++}
++
++static void
++manager_format(void *data, struct pie_iosurface_manager_v1 *manager,
++                uint32_t format)
++{
++}
++
++static void
++manager_modifier(void *data, struct pie_iosurface_manager_v1 *manager,
++                  uint32_t format, uint32_t hi, uint32_t lo)
++{
++   struct pie_surface *surface = data;
++   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
++      surface->formats |= format_bit(format);
++}
++
++static void
++manager_done(void *data, struct pie_iosurface_manager_v1 *manager)
++{
++   struct pie_surface *surface = data;
++   surface->done = true;
++}
++
++static const struct pie_iosurface_manager_v1_listener manager_listener = {
++   .rendezvous = manager_rendezvous,
++   .format = manager_format,
++   .done = manager_done,
++   .modifier = manager_modifier,
++};
++
++static void
++registry_global(void *data, struct wl_registry *registry, uint32_t name,
++                  const char *interface, uint32_t version)
++{
++   struct pie_surface *surface = data;
++   if (!strcmp(interface, pie_iosurface_manager_v1_interface.name) &&
++       !surface->manager) {
++      surface->manager = wl_registry_bind(registry, name,
++         &pie_iosurface_manager_v1_interface, MIN2(version, 1));
++      if (!surface->manager) {
++         surface->lost = true;
++         return;
++      }
++      surface->manager_name = name;
++      pie_iosurface_manager_v1_add_listener(surface->manager,
++                                               &manager_listener, surface);
++   }
++}
++
++static void
++registry_remove(void *data, struct wl_registry *registry, uint32_t name)
++{
++   struct pie_surface *surface = data;
++   if (surface->manager_name == name)
++      surface->lost = true;
++}
++
++static const struct wl_registry_listener registry_listener = {
++   .global = registry_global,
++   .global_remove = registry_remove,
++};
++
++static void
++feedback_modifier(void *data, struct pie_iosurface_feedback_v1 *feedback,
++                    uint32_t format, uint32_t hi, uint32_t lo)
++{
++   struct pie_surface *surface = data;
++   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
++      surface->feedback_state.tranche_formats |= format_bit(format);
++}
++
++static void
++feedback_flags(void *data, struct pie_iosurface_feedback_v1 *feedback,
++                 uint32_t flags)
++{
++   struct pie_surface *surface = data;
++   surface->feedback_state.tranche_scanout =
++      flags & PIE_IOSURFACE_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT;
++}
++
++static void
++feedback_tranche_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
++{
++   struct pie_surface *surface = data;
++   pie_wsi_feedback_end_tranche(&surface->feedback_state);
++}
++
++static void
++feedback_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
++{
++   struct pie_surface *surface = data;
++   bool offered = surface->feedback_state.scanout != 0;
++   pie_wsi_feedback_done(&surface->feedback_state);
++   if (!offered && surface->feedback_state.scanout)
++      pie_wsi_scanout_retry_reset(&surface->scanout_retry);
++   uint64_t now = os_time_get_nano();
++   struct pie_chain *chain;
++   wl_list_for_each(chain, &surface->chains, link) {
++      if (!chain->retired && chain->scanout != surface_scanout(surface, chain->format, now))
++         chain->suboptimal = true;
++   }
++}
++
++static const struct pie_iosurface_feedback_v1_listener feedback_listener = {
++   .tranche_modifier = feedback_modifier,
++   .tranche_flags = feedback_flags,
++   .tranche_done = feedback_tranche_done,
++   .done = feedback_done,
++};
++
++static void
++surface_release_sync(struct pie_surface *surface)
++{
++   if (surface->sync && wl_list_empty(&surface->chains)) {
++      pie_iosurface_surface_v1_destroy(surface->sync);
++      surface->sync = NULL;
++   }
++}
++
++static void
++surface_finish(struct pie_surface *surface)
++{
++   surface_release_sync(surface);
++   if (surface->feedback)
++      pie_iosurface_feedback_v1_destroy(surface->feedback);
++   if (surface->manager)
++      pie_iosurface_manager_v1_destroy(surface->manager);
++   if (surface->registry)
++      wl_registry_destroy(surface->registry);
++   if (surface->surface_wrapper)
++      wl_proxy_wrapper_destroy(surface->surface_wrapper);
++   if (surface->display_wrapper)
++      wl_proxy_wrapper_destroy(surface->display_wrapper);
++   if (surface->queue)
++      wl_event_queue_destroy(surface->queue);
++   if (MACH_PORT_VALID(surface->service))
++      mach_port_deallocate(mach_task_self(), surface->service);
++   free(surface->service_name);
++}
++
++static VkResult
++surface_prepare(struct pie_surface *surface)
++{
++   if (surface->lost)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   if (surface->queue)
++      return VK_SUCCESS;
++
++   surface->queue = wl_display_create_queue(surface->base.display);
++   if (!surface->queue)
++      goto fail;
++   surface->display_wrapper = wl_proxy_create_wrapper(surface->base.display);
++   if (!surface->display_wrapper)
++      goto fail;
++   wl_proxy_set_queue((struct wl_proxy *)surface->display_wrapper, surface->queue);
++   surface->registry = wl_display_get_registry(surface->display_wrapper);
++   if (!surface->registry)
++      goto fail;
++   wl_registry_add_listener(surface->registry, &registry_listener, surface);
++   if (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
++       wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
++       !surface->manager || !surface->done || !surface->formats ||
++       !surface->service_name || surface->lost)
++      goto fail;
++
++   if (bootstrap_look_up(bootstrap_port, surface->service_name,
++                          &surface->service) != KERN_SUCCESS)
++      goto fail;
++
++   if (!surface->base.surface)
++      return VK_SUCCESS;
++
++   surface->surface_wrapper = wl_proxy_create_wrapper(surface->base.surface);
++   if (!surface->surface_wrapper)
++      goto fail;
++   wl_proxy_set_queue((struct wl_proxy *)surface->surface_wrapper, surface->queue);
++   surface->feedback = pie_iosurface_manager_v1_get_surface_feedback(
++      surface->manager, surface->surface_wrapper);
++   if (!surface->feedback)
++      goto fail;
++   pie_iosurface_feedback_v1_add_listener(surface->feedback,
++                                          &feedback_listener, surface);
++   if (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
++       surface->lost)
++      goto fail;
++   return VK_SUCCESS;
++
++fail:
++   surface->lost = true;
++   return VK_ERROR_SURFACE_LOST_KHR;
++}
++
++static VkResult
++surface_dispatch(struct pie_surface *surface, uint64_t timeout_ns)
++{
++   struct timespec timeout = {
++      .tv_sec = timeout_ns / 1000000000,
++      .tv_nsec = timeout_ns % 1000000000,
++   };
++   int ret = wl_display_dispatch_queue_timeout(surface->base.display,
++                                                surface->queue, &timeout);
++   if ((ret < 0 && errno != EAGAIN && errno != EINTR) || surface->lost) {
++      surface->lost = true;
++      return VK_ERROR_SURFACE_LOST_KHR;
++   }
++   return VK_SUCCESS;
++}
++
++static int
++register_port(struct pie_surface *surface, uint32_t kind, mach_port_t port,
++                uint64_t *token)
++{
++   struct registration {
++      mach_msg_header_t header;
++      mach_msg_body_t body;
++      mach_msg_port_descriptor_t port;
++      uint32_t kind, pad;
++      uint64_t token;
++   };
++   struct reply {
++      mach_msg_header_t header;
++      int32_t status;
++   };
++   union {
++      struct registration send;
++      struct { struct reply reply; mach_msg_trailer_t trailer; } receive;
++   } msg = {0};
++   mach_port_t reply_port;
++   if (!MACH_PORT_VALID(port) ||
++       mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
++                             &reply_port) != KERN_SUCCESS)
++      return EIO;
++   arc4random_buf(token, sizeof(*token));
++   msg.send.header = (mach_msg_header_t) {
++      .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
++                                 MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX,
++      .msgh_size = sizeof(msg.send),
++      .msgh_remote_port = surface->service,
++      .msgh_local_port = reply_port,
++      .msgh_id = PIE_REGISTER_ID,
++   };
++   msg.send.body.msgh_descriptor_count = 1;
++   msg.send.port.name = port;
++   msg.send.port.disposition = MACH_MSG_TYPE_COPY_SEND;
++   msg.send.port.type = MACH_MSG_PORT_DESCRIPTOR;
++   msg.send.kind = kind;
++   msg.send.token = *token;
++   kern_return_t kr = mach_msg(&msg.send.header,
++      MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
++      sizeof(msg.send), sizeof(msg.receive), reply_port, 2000, MACH_PORT_NULL);
++   mach_port_destroy(mach_task_self(), reply_port);
++   if (kr != KERN_SUCCESS) {
++      mach_msg_return_t base = kr & ~MACH_MSG_MASK;
++      if (base >= MACH_SEND_IN_PROGRESS && base < MACH_RCV_IN_PROGRESS) {
++         if (MACH_MSGH_BITS_LOCAL(msg.send.header.msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE &&
++             MACH_PORT_VALID(msg.send.header.msgh_local_port))
++            mach_port_deallocate(mach_task_self(), msg.send.header.msgh_local_port);
++         mach_msg_destroy(&msg.send.header);
++      }
++      return kr == MACH_SEND_INVALID_DEST ? EPIPE : EIO;
++   }
++   if (msg.receive.reply.header.msgh_id == MACH_NOTIFY_SEND_ONCE) {
++      mach_msg_destroy(&msg.receive.reply.header);
++      return EPIPE;
++   }
++   if (PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_bits&MACH_MSGH_BITS_COMPLEX,==,0)||
++       PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_id,==,PIE_REGISTER_ID+100)||
++       PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_size,==,sizeof(struct reply))) {
++      mach_msg_destroy(&msg.receive.reply.header);
++      return EPROTO;
++   }
++   if(msg.receive.reply.status==EPROTO)return PIE_PROTOCOL_CHECK(msg.receive.reply.status,==,0);
++   return msg.receive.reply.status;
++}
++
++static void *
++import_port(struct pie_surface *surface, uint32_t kind, mach_port_t port)
++{
++   if (!MACH_PORT_VALID(port))
++      return NULL;
++   uint64_t token;
++   int error = register_port(surface, kind, port, &token);
++   mach_port_deallocate(mach_task_self(), port);
++   if (error) {
++      if (error != EPIPE)
++         mesa_loge("PIE WSI: Mach registration failed: %s", strerror(error));
++      return NULL;
++   }
++   if (kind == PIE_REGISTER_SURFACE)
++      return pie_iosurface_manager_v1_create_buffer(surface->manager,
++                                                       token >> 32, token);
++   return pie_iosurface_manager_v1_import_timeline(surface->manager,
++                                                      token >> 32, token);
++}
++
++static VkResult
++image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info,
++               struct wsi_image *wsi_image)
++{
++   struct pie_chain *chain = (void *)base;
++   struct pie_image *image = (void *)wsi_image;
++   const struct wsi_device *wsi = base->wsi;
++   VkMemoryRequirements req;
++   wsi->GetImageMemoryRequirements(base->device, image->base.image, &req);
++   uint64_t bytes = MAX2(req.size, chain->plane.rowPitch * info->create.extent.height);
++   if (bytes > INT64_MAX - 16383)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   bytes = ALIGN_POT(bytes, 16384);
++   const IOSurfacePIEFormat *format = IOSurfacePIEFormatForDRMFormat(chain->format);
++   if (!format)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerRow,
++      kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceAllocSize,
++      kIOSurfaceCacheMode };
++   int64_t numbers[] = { info->create.extent.width, info->create.extent.height,
++      chain->plane.rowPitch, 4, format->pixelFormat, bytes, kIOSurfaceCopybackCache };
++   const unsigned key_count = ARRAY_SIZE(keys) - (chain->scanout ? 1 : 0);
++   CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
++      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++   if (!props)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   for (unsigned i = 0; i < key_count; i++) {
++      CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &numbers[i]);
++      if (!number) {
++         CFRelease(props);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      CFDictionarySetValue(props, keys[i], number);
++      CFRelease(number);
++   }
++   if (chain->scanout)
++      CFDictionarySetValue(props, kIOSurfacePIEScanout, kCFBooleanTrue);
++   image->surface = IOSurfaceCreate(props);
++   CFRelease(props);
++   if (!image->surface)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   if (IOSurfaceGetWidth(image->surface) != info->create.extent.width ||
++       IOSurfaceGetHeight(image->surface) != info->create.extent.height ||
++       IOSurfaceGetBytesPerRow(image->surface) != chain->plane.rowPitch ||
++       IOSurfaceGetAllocSize(image->surface) < bytes ||
++       IOSurfacePIEGetDRMFormat(image->surface) != chain->format ||
++       IOSurfacePIEGetDRMModifier(image->surface) != DRM_FORMAT_MOD_LINEAR ||
++       (chain->scanout && !IOSurfacePIEIsScanout(image->surface)))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = image->base.image,
++   };
++   const struct pie_import_memory_info import = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE,
++      .pNext = &dedicated,
++      .surface = image->surface,
++   };
++   VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import,
++      .allocationSize = req.size,
++      .memoryTypeIndex = wsi_select_device_memory_type(wsi, req.memoryTypeBits),
++   };
++   if (alloc.memoryTypeIndex == UINT32_MAX)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   image->base.num_planes = 1;
++   image->base.row_pitches[0] = chain->plane.rowPitch;
++   image->base.drm_modifier = DRM_FORMAT_MOD_LINEAR;
++   VkResult result = wsi->AllocateMemory(base->device, &alloc, &base->alloc, &image->base.memory);
++   if (result != VK_SUCCESS && pie_drm_device_error())
++      return VK_ERROR_DEVICE_LOST;
++   return result;
++}
++
++VkResult
++pie_wsi_configure_image(const struct wsi_swapchain *base,
++                         const VkSwapchainCreateInfoKHR *create,
++                         struct wsi_image_info *info)
++{
++   struct pie_chain *chain = (void *)base;
++   VkResult result = wsi_configure_image(base, create, 0, info);
++   if (result != VK_SUCCESS)
++      return result;
++   info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   chain->plane = (VkSubresourceLayout) {
++      .rowPitch = ALIGN_POT((uint64_t)create->imageExtent.width * 4, 64),
++   };
++   chain->layout = (VkImageDrmFormatModifierExplicitCreateInfoEXT) {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++      .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
++      .drmFormatModifierPlaneCount = 1,
++      .pPlaneLayouts = &chain->plane,
++   };
++   __vk_append_struct(&info->create, &chain->layout);
++   info->create_mem = image_memory;
++   info->image_type = WSI_IMAGE_TYPE_PIE;
++   return VK_SUCCESS;
++}
++
++static void
++buffer_release(void *data, struct wl_buffer *buffer)
++{
++}
++
++static const struct wl_buffer_listener buffer_listener = {
++   .release = buffer_release,
++};
++
++static void
++image_finish(struct pie_chain *chain, struct pie_image *image)
++{
++   if (image->buffer)
++      wl_buffer_destroy(image->buffer);
++   if (image->wl_acquire)
++      pie_iosurface_timeline_v1_destroy(image->wl_acquire);
++   if (image->wl_release)
++      pie_iosurface_timeline_v1_destroy(image->wl_release);
++   if (image->acquire)
++      CFRelease(image->acquire);
++   if (image->release)
++      CFRelease(image->release);
++   if (image->valid)
++      wsi_destroy_image(&chain->base, &image->base);
++   if (image->surface)
++      CFRelease(image->surface);
++   memset(image, 0, sizeof(*image));
++}
++
++static VkResult
++image_init(struct pie_chain *chain, struct pie_image *image)
++{
++   VkResult result = wsi_create_image(&chain->base, &chain->base.image_info, &image->base);
++   if (result != VK_SUCCESS)
++      return result;
++   image->valid = true;
++   image->acquire = IOSurfaceTimelineCreate(0);
++   image->release = IOSurfaceTimelineCreate(0);
++   if (!image->acquire || !image->release)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   image->buffer = import_port(chain->surface, PIE_REGISTER_SURFACE,
++                                IOSurfaceCreateMachPort(image->surface));
++   image->wl_acquire = import_port(chain->surface, PIE_REGISTER_TIMELINE,
++                                    IOSurfaceTimelineCreateMachPort(image->acquire));
++   image->wl_release = import_port(chain->surface, PIE_REGISTER_TIMELINE,
++                                    IOSurfaceTimelineCreateMachPort(image->release));
++   if (!image->buffer || !image->wl_acquire || !image->wl_release)
++      return VK_ERROR_SURFACE_LOST_KHR;
++   wl_buffer_add_listener(image->buffer, &buffer_listener, image);
++   return VK_SUCCESS;
++}
++
++static void
++frame_done(void *data, struct wl_callback *callback, uint32_t time)
++{
++   struct pie_chain *chain = data;
++   wl_callback_destroy(callback);
++   chain->frame = NULL;
++}
++
++static const struct wl_callback_listener frame_listener = {
++   .done = frame_done,
++};
++
++static struct wsi_image *
++chain_image(struct wsi_swapchain *base, uint32_t index)
++{
++   struct pie_chain *chain = (void *)base;
++   return &chain->images[index].base;
++}
++
++static VkResult
++chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
++                 uint32_t *index)
++{
++   struct pie_chain *chain = (void *)base;
++   struct pie_surface *surface = chain->surface;
++   uint64_t now = os_time_get_nano();
++   uint64_t deadline = info->timeout > UINT64_MAX - now ? UINT64_MAX : now + info->timeout;
++   pthread_mutex_lock(&surface->lock);
++   VkResult result;
++   for (;;) {
++      if (pie_drm_device_error()) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      result = surface_dispatch(surface, 0);
++      if (result != VK_SUCCESS)
++         break;
++      if (chain->retired) {
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++         break;
++      }
++      IOSurfaceTimelineRef timelines[8];
++      uint64_t values[8];
++      unsigned count = 0;
++      for (uint32_t n = 0; n < base->image_count; n++) {
++         uint32_t i = (chain->next_image + n) % base->image_count;
++         struct pie_image *image = &chain->images[i];
++         if (image->held)
++            continue;
++         kern_return_t status = IOSurfaceTimelineWait(image->release, image->release_point, 0, 0);
++         if (status != KERN_SUCCESS && status != kIOReturnTimeout) {
++            result = VK_ERROR_DEVICE_LOST;
++            goto done;
++         }
++         if (status == KERN_SUCCESS) {
++            if (base->fences[i] != VK_NULL_HANDLE) {
++               result = base->wsi->GetFenceStatus(base->device, base->fences[i]);
++               if (result == VK_NOT_READY)
++                  continue;
++               if (result != VK_SUCCESS)
++                  goto done;
++            }
++            chain->next_image = (i + 1) % base->image_count;
++            image->held = true;
++            *index = i;
++            result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
++            goto done;
++         }
++         timelines[count] = image->release;
++         values[count++] = image->release_point;
++      }
++      now = os_time_get_nano();
++      if (now >= deadline) {
++         result = info->timeout ? VK_TIMEOUT : VK_NOT_READY;
++         break;
++      }
++      uint64_t delay = MIN2(deadline - now, 1000000);
++      if (count) {
++         pthread_mutex_unlock(&surface->lock);
++         kern_return_t kr = IOSurfaceTimelineWaitMultiple(timelines, values, count, 0, delay, NULL);
++         pthread_mutex_lock(&surface->lock);
++         if (kr != KERN_SUCCESS && kr != kIOReturnTimeout) {
++            result = VK_ERROR_DEVICE_LOST;
++            break;
++         }
++      } else {
++         result = surface_dispatch(surface, delay);
++         if (result != VK_SUCCESS)
++            break;
++      }
++   }
++done:
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++static VkResult
++chain_release_images(struct wsi_swapchain *base, uint32_t count, const uint32_t *indices)
++{
++   struct pie_chain *chain = (void *)base;
++   pthread_mutex_lock(&chain->surface->lock);
++   for (uint32_t i = 0; i < count; i++)
++      chain->images[indices[i]].held = false;
++   pthread_mutex_unlock(&chain->surface->lock);
++   return VK_SUCCESS;
++}
++
++static VkResult
++chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
++                 const VkPresentRegionKHR *damage)
++{
++   struct pie_chain *chain = (void *)base;
++   struct pie_surface *surface = chain->surface;
++   struct pie_image *image = &chain->images[index];
++   struct pie_iosurface_timeline_v1 *gpu_acquire = NULL;
++   pthread_mutex_lock(&surface->lock);
++   image->held = false;
++   VkResult result = pie_drm_device_error() ? VK_ERROR_DEVICE_LOST : surface_dispatch(surface, 0);
++   uint64_t frame_wait = os_time_get_nano();
++   while (result == VK_SUCCESS && chain->frame) {
++      if (pie_drm_device_error()) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      uint64_t waited = os_time_get_nano() - frame_wait;
++      if (waited >= 1000000000) {
++         wl_callback_destroy(chain->frame);
++         chain->frame = NULL;
++         break;
++      }
++      result = surface_dispatch(surface, MIN2(100000000, 1000000000 - waited));
++   }
++   if (result != VK_SUCCESS)
++      goto done;
++   if (image->release_point == UINT64_MAX) {
++      result = VK_ERROR_OUT_OF_DATE_KHR;
++      goto done;
++   }
++   const uint64_t release_point = image->release_point + 1;
++   uint64_t acquire_point;
++   struct pie_iosurface_timeline_v1 *wl_acquire = image->wl_acquire;
++   VK_FROM_HANDLE(vk_fence, fence, base->fences[index]);
++   struct vk_drm_syncobj *sync = vk_sync_as_drm_syncobj(vk_fence_get_active_sync(fence));
++   IOSurfaceTimelineRef timeline = NULL;
++   if (sync && !pie_drm_sync_export_point(pie_drm_current_context(), sync->syncobj,
++                                          &timeline, &acquire_point)) {
++      gpu_acquire = import_port(surface, PIE_REGISTER_TIMELINE,
++                                  IOSurfaceTimelineCreateMachPort(timeline));
++      CFRelease(timeline);
++      if (!gpu_acquire) {
++         result = VK_ERROR_SURFACE_LOST_KHR;
++         goto done;
++      }
++      wl_acquire = gpu_acquire;
++   } else {
++      if (sync && errno != EALREADY && errno != ENOTSUP) {
++         result = VK_ERROR_DEVICE_LOST;
++         goto done;
++      }
++      result = base->wsi->WaitForFences(base->device, 1, &base->fences[index], VK_TRUE, UINT64_MAX);
++      if (result != VK_SUCCESS)
++         goto done;
++      acquire_point = release_point;
++   }
++
++   chain->frame = wl_surface_frame(surface->surface_wrapper);
++   if (!chain->frame) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto done;
++   }
++   if (!gpu_acquire &&
++       IOSurfaceTimelineSignal(image->acquire, acquire_point) != KERN_SUCCESS) {
++      wl_callback_destroy(chain->frame);
++      chain->frame = NULL;
++      result = VK_ERROR_DEVICE_LOST;
++      goto done;
++   }
++   wl_callback_add_listener(chain->frame, &frame_listener, chain);
++   pie_iosurface_surface_v1_set_acquire_point(surface->sync, wl_acquire,
++                                             acquire_point >> 32, acquire_point);
++   pie_iosurface_surface_v1_set_release_point(surface->sync, image->wl_release,
++                                             release_point >> 32, release_point);
++   wl_surface_attach(surface->surface_wrapper, image->buffer, 0, 0);
++   if (wl_surface_get_version(surface->surface_wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION)
++      wl_surface_damage_buffer(surface->surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
++   else
++      wl_surface_damage(surface->surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
++   wl_surface_commit(surface->surface_wrapper);
++   image->release_point = release_point;
++   if (wl_display_flush(surface->base.display) < 0 && errno != EAGAIN) {
++      result = VK_ERROR_SURFACE_LOST_KHR;
++      goto done;
++   }
++   if (!chain->retired && !chain->scanout && surface->scanout_retry.failures &&
++       surface_scanout(surface, chain->format, os_time_get_nano()))
++      chain->suboptimal = true;
++   result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
++done:
++   if (gpu_acquire)
++      pie_iosurface_timeline_v1_destroy(gpu_acquire);
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++static VkResult
++chain_destroy(struct wsi_swapchain *base, const VkAllocationCallbacks *alloc)
++{
++   struct pie_chain *chain = (void *)base;
++   pthread_mutex_lock(&chain->surface->lock);
++   wl_list_remove(&chain->link);
++   surface_release_sync(chain->surface);
++   if (chain->frame)
++      wl_callback_destroy(chain->frame);
++   for (uint32_t i = 0; i < base->image_count; i++)
++      image_finish(chain, &chain->images[i]);
++   vk_free(&base->alloc, chain->images);
++   wsi_swapchain_finish(base);
++   pthread_mutex_unlock(&chain->surface->lock);
++   vk_free(alloc, chain);
++   return VK_SUCCESS;
++}
++
++static VkResult
++surface_support(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                   uint32_t queue, VkBool32 *supported)
++{
++   struct pie_surface *surface = to_surface(base);
++   pthread_mutex_lock(&surface->lock);
++   VkResult result = surface_prepare(surface);
++   *supported = result == VK_SUCCESS && queue < wsi->queue_family_count &&
++                (wsi->queue_supports_blit & BITFIELD64_BIT(queue));
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++static VkResult
++surface_capabilities(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                        const void *info_next, VkSurfaceCapabilities2KHR *caps)
++{
++   struct pie_surface *surface = to_surface(base);
++   pthread_mutex_lock(&surface->lock);
++   VkResult result = surface_prepare(surface);
++   uint32_t formats = surface->formats;
++   pthread_mutex_unlock(&surface->lock);
++   if (result != VK_SUCCESS)
++      return result;
++   caps->surfaceCapabilities = (VkSurfaceCapabilitiesKHR) {
++      .minImageCount = 3, .maxImageCount = 8,
++      .currentExtent = { UINT32_MAX, UINT32_MAX },
++      .minImageExtent = { 1, 1 },
++      .maxImageExtent = { wsi->maxImageDimension2D, wsi->maxImageDimension2D },
++      .maxImageArrayLayers = 1,
++      .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .supportedCompositeAlpha =
++         ((formats & PIE_FORMAT_XRGB) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : 0) |
++         ((formats & PIE_FORMAT_ARGB) ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : 0),
++      .supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++         VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++   VkSurfaceProtectedCapabilitiesKHR *protected =
++      vk_find_struct(caps->pNext, SURFACE_PROTECTED_CAPABILITIES_KHR);
++   if (protected)
++      protected->supportsProtected = VK_FALSE;
++   return VK_SUCCESS;
++}
++
++static VkResult
++surface_formats(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                   uint32_t *count, VkSurfaceFormatKHR *formats)
++{
++   struct pie_surface *surface = to_surface(base);
++   pthread_mutex_lock(&surface->lock);
++   VkResult result = surface_prepare(surface);
++   pthread_mutex_unlock(&surface->lock);
++   if (result != VK_SUCCESS)
++      return result;
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, formats, count);
++   const VkFormat choices[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
++   for (unsigned i = 0; i < ARRAY_SIZE(choices); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, format) {
++         *format = (VkSurfaceFormatKHR) { choices[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++surface_formats2(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                    const void *info_next, uint32_t *count, VkSurfaceFormat2KHR *formats)
++{
++   VkSurfaceFormatKHR choices[2];
++   uint32_t n = ARRAY_SIZE(choices);
++   VkResult result = surface_formats(base, wsi, &n, choices);
++   if (result != VK_SUCCESS)
++      return result;
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, formats, count);
++   for (uint32_t i = 0; i < n; i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, format) {
++         format->surfaceFormat = choices[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++surface_modes(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                 uint32_t *count, VkPresentModeKHR *modes)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, modes, count);
++   vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
++      *mode = VK_PRESENT_MODE_FIFO_KHR;
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++surface_rectangles(VkIcdSurfaceBase *base, struct wsi_device *wsi,
++                      uint32_t *count, VkRect2D *rectangles)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, rectangles, count);
++   vk_outarray_append_typed(VkRect2D, &out, rectangle) {
++      *rectangle = (VkRect2D) { .extent = { UINT32_MAX, UINT32_MAX } };
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device *wsi,
++                        const VkSwapchainCreateInfoKHR *create,
++                        const VkAllocationCallbacks *alloc,
++                        struct wsi_swapchain **out)
++{
++   struct pie_surface *surface = to_surface(base);
++   if ((create->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
++        create->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
++       create->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   if (create->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
++       create->minImageCount < 3 || create->minImageCount > 8 ||
++       create->imageArrayLayers != 1 || create->flags ||
++       !create->imageExtent.width || !create->imageExtent.height)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   pthread_mutex_lock(&surface->lock);
++   VkResult result = pie_drm_device_error() ? VK_ERROR_DEVICE_LOST : surface_prepare(surface);
++   if (result != VK_SUCCESS)
++      goto done;
++   result = surface_dispatch(surface, 0);
++   if (result != VK_SUCCESS)
++      goto done;
++   if (!surface->sync) {
++      surface->sync = pie_iosurface_manager_v1_get_surface(surface->manager,
++                                                            surface->surface_wrapper);
++      if (!surface->sync) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto done;
++      }
++   }
++   const uint32_t format = create->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ?
++                          DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
++   if (!(surface->formats & format_bit(format))) {
++      result = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      goto done;
++   }
++   uint64_t now = os_time_get_nano();
++   bool scanout = surface_scanout(surface, format, now);
++   for (unsigned attempt = 0; attempt < 2; attempt++) {
++      struct pie_chain *chain = vk_zalloc(alloc, sizeof(*chain), 8,
++                                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!chain) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto done;
++      }
++      chain->surface = surface;
++      chain->format = format;
++      chain->scanout = scanout;
++      wl_list_init(&chain->link);
++      const struct wsi_base_image_params params = { .image_type = WSI_IMAGE_TYPE_PIE };
++      result = wsi_swapchain_init(wsi, &chain->base, device, create, &params, alloc);
++      if (result != VK_SUCCESS) {
++         vk_free(alloc, chain);
++         goto done;
++      }
++      chain->base.image_count = create->minImageCount;
++      chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
++      chain->base.destroy = chain_destroy;
++      chain->base.get_wsi_image = chain_image;
++      chain->base.acquire_next_image = chain_acquire;
++      chain->base.release_images = chain_release_images;
++      chain->base.queue_present = chain_present;
++      chain->images = vk_zalloc(alloc, sizeof(*chain->images) * chain->base.image_count, 8,
++                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!chain->images) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      } else {
++         for (uint32_t i = 0; i < chain->base.image_count; i++) {
++            result = image_init(chain, &chain->images[i]);
++            if (result != VK_SUCCESS)
++               break;
++         }
++      }
++      if (result == VK_SUCCESS &&
++          wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0)
++         result = VK_ERROR_SURFACE_LOST_KHR;
++      if (result == VK_SUCCESS) {
++         if (chain->scanout)
++            pie_wsi_scanout_retry_reset(&surface->scanout_retry);
++         chain->suboptimal = chain->scanout != surface_scanout(surface, chain->format, now);
++         if (create->oldSwapchain) {
++            VK_FROM_HANDLE(wsi_swapchain, old, create->oldSwapchain);
++            ((struct pie_chain *)old)->retired = true;
++         }
++         wl_list_insert(&surface->chains, &chain->link);
++         *out = &chain->base;
++         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s linear scanout=%u cached=%u images=%u FIFO",
++            create->imageExtent.width, create->imageExtent.height,
++            format == DRM_FORMAT_XRGB8888 ? "XRGB8888" : "ARGB8888",
++            chain->scanout, !chain->scanout, chain->base.image_count);
++         goto done;
++      }
++      if (chain->images) {
++         for (uint32_t i = 0; i < chain->base.image_count; i++)
++            image_finish(chain, &chain->images[i]);
++      }
++      vk_free(alloc, chain->images);
++      wsi_swapchain_finish(&chain->base);
++      vk_free(alloc, chain);
++      if (!scanout || result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
++         goto done;
++      uint64_t retry = pie_wsi_scanout_retry_failed(&surface->scanout_retry, now);
++      scanout = false;
++      if (retry)
++         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces, retry in %llu s",
++                   (unsigned long long)(retry / 1000000000ULL));
++      else
++         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces until scan-out is offered again");
++   }
++done:
++   surface_release_sync(surface);
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateWaylandSurfaceKHR(VkInstance instance_handle,
++                              const VkWaylandSurfaceCreateInfoKHR *create,
++                              const VkAllocationCallbacks *alloc, VkSurfaceKHR *out)
++{
++   VK_FROM_HANDLE(vk_instance, instance, instance_handle);
++   struct pie_surface *surface = vk_zalloc2(&instance->alloc, alloc, sizeof(*surface),
++                                              8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   surface->base = (VkIcdSurfaceWayland) {
++      .base.platform = VK_ICD_WSI_PLATFORM_WAYLAND,
++      .display = create->display, .surface = create->surface,
++   };
++   wl_list_init(&surface->chains);
++   if (pthread_mutex_init(&surface->lock, NULL)) {
++      vk_free2(&instance->alloc, alloc, surface);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   *out = VkIcdSurfaceBase_to_handle(&surface->base.base);
++   return VK_SUCCESS;
++}
++
++void
++wsi_wl_surface_destroy(VkIcdSurfaceBase *base, VkInstance instance_handle,
++                         const VkAllocationCallbacks *alloc)
++{
++   VK_FROM_HANDLE(vk_instance, instance, instance_handle);
++   struct pie_surface *surface = to_surface(base);
++   surface_finish(surface);
++   pthread_mutex_destroy(&surface->lock);
++   vk_free2(&instance->alloc, alloc, surface);
++}
++
++VKAPI_ATTR VkBool32 VKAPI_CALL
++wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physical,
++                                                    uint32_t queue,
++                                                    struct wl_display *display)
++{
++   VK_FROM_HANDLE(vk_physical_device, device, physical);
++   struct wsi_device *wsi = device->wsi_device;
++   if (queue >= wsi->queue_family_count ||
++       !(wsi->queue_supports_blit & BITFIELD64_BIT(queue)))
++      return VK_FALSE;
++   struct pie_surface surface = { .base.display = display };
++   wl_list_init(&surface.chains);
++   VkResult result = surface_prepare(&surface);
++   surface_finish(&surface);
++   return result == VK_SUCCESS;
++}
++
++VkResult
++wsi_wl_init_wsi(struct wsi_device *wsi, const VkAllocationCallbacks *alloc,
++                  VkPhysicalDevice physical)
++{
++   struct wsi_interface *interface = vk_zalloc(alloc, sizeof(*interface), 8,
++                                                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!interface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   *interface = (struct wsi_interface) {
++      .get_support = surface_support,
++      .get_capabilities2 = surface_capabilities,
++      .get_formats = surface_formats,
++      .get_formats2 = surface_formats2,
++      .get_present_modes = surface_modes,
++      .get_present_rectangles = surface_rectangles,
++      .create_swapchain = surface_create_chain,
++   };
++   wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND] = interface;
++   return VK_SUCCESS;
++}
++
++void
++wsi_wl_finish_wsi(struct wsi_device *wsi, const VkAllocationCallbacks *alloc)
++{
++   vk_free(alloc, wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND]);
++   wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND] = NULL;
++}

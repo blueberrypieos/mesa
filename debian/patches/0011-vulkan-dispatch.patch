@@ -1,0 +1,26 @@
+Description: Guard the Android native buffer include in the Vulkan dispatch table
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -23,6 +23,7 @@
+  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ """
++# Modified 2026-12-13: Include native buffer types on Android in the dispatch table.
+
+ import argparse
+ import math
+@@ -46,8 +47,10 @@
+ #define VK_DISPATCH_TABLE_H
+
+ #include "vulkan/vulkan.h"
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
+ #include "vulkan/vk_android_native_buffer.h"
++#endif
+
+ #include "vk_extensions.h"
+
+ /* Windows api conflict */

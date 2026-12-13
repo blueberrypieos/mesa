@@ -1,0 +1,186 @@
+Description: Present linear IOSurfaces on Wayland
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -20,8 +20,12 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use the PIE Wayland presentation path. */
+
+ #include "wsi_common_private.h"
++#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
++#include "pie_wsi.h"
++#endif
+ #include "wsi_common_entrypoints.h"
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+@@ -324,7 +328,7 @@
+     * Drivers for non-PCI based GPUs are expected to override this after calling
+     * wsi_device_init().
+     */
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    wsi->can_present_on_device = wsi_device_matches_drm_fd;
+ #else
+    wsi->can_present_on_device = present_false;
+@@ -402,13 +406,17 @@
+               VkDevice device)
+ {
+    switch (params->image_type) {
++#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
++   case WSI_IMAGE_TYPE_PIE:
++      return WSI_SWAPCHAIN_NO_BLIT;
++#endif
+    case WSI_IMAGE_TYPE_CPU: {
+       const struct wsi_cpu_image_params *cpu_params =
+          container_of(params, const struct wsi_cpu_image_params, base);
+       return wsi_cpu_image_needs_buffer_blit(wsi, cpu_params) ?
+          WSI_SWAPCHAIN_BUFFER_BLIT : WSI_SWAPCHAIN_NO_BLIT;
+    }
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    case WSI_IMAGE_TYPE_DRM: {
+       const struct wsi_drm_image_params *drm_params =
+          container_of(params, const struct wsi_drm_image_params, base);
+@@ -453,12 +461,16 @@
+    info->color_space = pCreateInfo->imageColorSpace;
+
+    switch (params->image_type) {
++#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
++   case WSI_IMAGE_TYPE_PIE:
++      return pie_wsi_configure_image(chain, pCreateInfo, info);
++#endif
+    case WSI_IMAGE_TYPE_CPU: {
+       const struct wsi_cpu_image_params *cpu_params =
+          container_of(params, const struct wsi_cpu_image_params, base);
+       return wsi_configure_cpu_image(chain, pCreateInfo, cpu_params, info);
+    }
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    case WSI_IMAGE_TYPE_DRM: {
+       const struct wsi_drm_image_params *drm_params =
+          container_of(params, const struct wsi_drm_image_params, base);
+@@ -572,7 +584,7 @@
+    if (result != VK_SUCCESS)
+       goto fail;
+
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    result = wsi_drm_init_swapchain_implicit_sync(chain);
+    if (result != VK_SUCCESS)
+       goto fail;
+@@ -911,7 +923,7 @@
+    }
+
+    if (info->explicit_sync) {
+-#if HAVE_LIBDRM
++#if HAVE_LIBDRM && !defined(HAVE_PIE_GPU)
+       result = wsi_create_image_explicit_sync_drm(chain, image);
+       if (result != VK_SUCCESS)
+          goto fail;
+@@ -1027,7 +1039,7 @@
+ #endif
+
+    if (image->explicit_sync[WSI_ES_ACQUIRE].semaphore) {
+-#if HAVE_LIBDRM
++#if HAVE_LIBDRM && !defined(HAVE_PIE_GPU)
+       wsi_destroy_image_explicit_sync_drm(chain, image);
+ #endif
+    }
+@@ -2226,7 +2238,7 @@
+
+    vk_semaphore_reset_temporary(device, semaphore);
+
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    VkResult result = chain->image_info.explicit_sync ?
+       wsi_create_sync_for_image_syncobj(chain, image,
+                                         VK_SYNC_FEATURE_GPU_WAIT,
+@@ -2256,7 +2268,7 @@
+
+    vk_fence_reset_temporary(device, fence);
+
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+    VkResult result = chain->image_info.explicit_sync ?
+       wsi_create_sync_for_image_syncobj(chain, image,
+                                         VK_SYNC_FEATURE_CPU_WAIT,
+@@ -2290,27 +2302,41 @@
+       swapchain->get_wsi_image(swapchain, *pImageIndex);
+
+    image->acquired = true;
++   VkResult signal_result;
+
+    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+-      VkResult signal_result =
++      signal_result =
+          wsi_signal_semaphore_for_image(device, swapchain, image,
+                                         pAcquireInfo->semaphore);
+       if (signal_result != VK_SUCCESS)
+-         return signal_result;
++         goto fail;
+    }
+
+    if (pAcquireInfo->fence != VK_NULL_HANDLE) {
+-      VkResult signal_result =
++      signal_result =
+          wsi_signal_fence_for_image(device, swapchain, image,
+                                     pAcquireInfo->fence);
+       if (signal_result != VK_SUCCESS)
+-         return signal_result;
++         goto fail;
+    }
+
+    if (wsi->set_memory_ownership)
+       wsi->set_memory_ownership(swapchain->device, image->memory, true);
+
+    return result;
++
++fail:
++#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
++   if (swapchain->image_info.image_type == WSI_IMAGE_TYPE_PIE) {
++      if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
++         VK_FROM_HANDLE(vk_semaphore, semaphore, pAcquireInfo->semaphore);
++         vk_semaphore_reset_temporary(device, semaphore);
++      }
++      image->acquired = false;
++      swapchain->release_images(swapchain, 1, pImageIndex);
++   }
++#endif
++   return signal_result;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -2876,7 +2902,7 @@
+        * implicitly syncs on it.
+        */
+       if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) && !defined(HAVE_PIE_GPU)
+          assert(!swapchain->image_info.explicit_sync);
+          results[i] = wsi_signal_dma_buf_from_semaphore(swapchain, image);
+          if (results[i] != VK_SUCCESS)
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use the PIE Wayland presentation path. */
+ #ifndef WSI_COMMON_PRIVATE_H
+ #define WSI_COMMON_PRIVATE_H
+
+@@ -49,6 +50,9 @@
+    WSI_IMAGE_TYPE_DRM,
+    WSI_IMAGE_TYPE_DXGI,
+    WSI_IMAGE_TYPE_METAL,
++#ifdef HAVE_PIE_GPU
++   WSI_IMAGE_TYPE_PIE,
++#endif
+ };
+
+ struct wsi_base_image_params {

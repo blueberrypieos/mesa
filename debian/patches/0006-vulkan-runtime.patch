@@ -1,0 +1,423 @@
+Description: Track native synchronization and image modifiers in Vulkan
+ Also include the Android native buffer header only on Android, and give the EXT
+ cooperative matrix features their own names.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -20,13 +20,16 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Include native buffer types on Android. */
+ #ifndef VK_ANDROID_H
+ #define VK_ANDROID_H
+
+ #include <stdbool.h>
+
+ #include "vulkan/vulkan_core.h"
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
+ #include "vulkan/vk_android_native_buffer.h"
++#endif
+
+ #include "util/detect_os.h"
+
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -20,11 +20,15 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
+
+ #include "vk_drm_syncobj.h"
+
+ #include <sched.h>
+ #include <xf86drm.h>
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#endif
+
+ #include "drm-uapi/drm.h"
+
+@@ -285,6 +289,19 @@
+                          enum vk_sync_wait_flags wait_flags,
+                          uint64_t abs_timeout_ns)
+ {
++#ifdef HAVE_PIE_GPU
++   if(wait_flags & VK_SYNC_WAIT_PENDING){
++      STACK_ARRAY(uint32_t,handles,wait_count);
++      if(!handles)return vk_error(device,VK_ERROR_OUT_OF_HOST_MEMORY);
++      for(uint32_t i=0;i<wait_count;i++)handles[i]=to_drm_syncobj(waits[i].sync)->syncobj;
++      unsigned flags=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT|DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++      if(!(wait_flags&VK_SYNC_WAIT_ANY))flags|=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++      int error=device->sync->wait(device->sync,handles,wait_count,MIN2(abs_timeout_ns,(uint64_t)INT64_MAX),flags,NULL);
++      STACK_ARRAY_FINISH(handles);
++      if(!error)return VK_SUCCESS;
++      return errno==ETIME?VK_TIMEOUT:vk_error(device,VK_ERROR_DEVICE_LOST);
++   }
++#endif
+    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
+        !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
+       /* Sadly, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE was never implemented
+@@ -356,8 +373,12 @@
+    if (err && errno == ETIME) {
+       return VK_TIMEOUT;
+    } else if (err) {
++#ifdef HAVE_PIE_GPU
++      return vk_device_set_lost(device, "Native GPU wait failed: %m");
++#else
+       return vk_errorf(device, VK_ERROR_UNKNOWN,
+                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
++#endif
+    }
+
+    return VK_SUCCESS;
+@@ -638,6 +659,15 @@
+                              uint32_t signal_count,
+                              const struct vk_sync_signal *signals)
+ {
++#ifdef HAVE_PIE_GPU
++   STACK_ARRAY(uint32_t,handles,wait_count);
++   if(wait_count&&!handles)return vk_error(device,VK_ERROR_OUT_OF_HOST_MEMORY);
++   for(uint32_t i=0;i<wait_count;i++)handles[i]=to_drm_syncobj(waits[i].sync)->syncobj;
++   VkResult result=VK_SUCCESS;
++   for(uint32_t i=0;i<signal_count;i++)if(pie_drm_sync_merge(pie_drm_current_context(),to_drm_syncobj(signals[i].sync)->syncobj,handles,wait_count)){result=vk_error(device,VK_ERROR_DEVICE_LOST);break;}
++   STACK_ARRAY_FINISH(handles);
++   return result;
++#else
+    /* First check if there's even anything to signal */
+    if (signal_count == 0)
+       return VK_SUCCESS;
+@@ -653,6 +683,8 @@
+       return vk_drm_copy_sync_file_payloads(device, wait_count, waits,
+                                             signal_count, signals);
+    }
++
++#endif
+ }
+
+ struct vk_sync_type
+@@ -684,6 +716,13 @@
+       .export_sync_file = vk_drm_syncobj_export_sync_file,
+    };
+
++#ifdef HAVE_PIE_GPU
++   type.import_opaque_fd=NULL;
++   type.export_opaque_fd=NULL;
++   type.import_sync_file=NULL;
++   type.export_sync_file=NULL;
++#endif
++
+    err = sync->wait(sync, &syncobj, 1, 0,
+                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                     NULL /* first_signaled */);
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -20,10 +20,11 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Retain image layout modifiers on PIE. */
+
+ #include "vk_image.h"
+
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_PIE_GPU)
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+
+@@ -105,7 +106,7 @@
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_PIE_GPU)
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+
+@@ -185,7 +186,7 @@
+    vk_object_free(device, alloc, image);
+ }
+
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_PIE_GPU)
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Retain image layout modifiers on PIE. */
+ #ifndef VK_IMAGE_H
+ #define VK_IMAGE_H
+
+@@ -77,7 +78,7 @@
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_PIE_GPU)
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Report failed PIE submissions to timeline waiters. */
+
+ #include "vk_queue.h"
+
+@@ -649,8 +650,13 @@
+       vk_queue_unlock(queue);
+    }
+
+-   if (unlikely(result != VK_SUCCESS))
++   if (unlikely(result != VK_SUCCESS)) {
++#ifdef HAVE_PIE_GPU
++      return vk_queue_set_lost(queue, "GPU submission failed");
++#else
+       return result;
++#endif
++   }
+
+    if (submit->_signal_points) {
+       for (uint32_t i = 0; i < submit->signal_count; i++) {
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Report observations after a failed semaphore wait. */
+
+ #include "vk_semaphore.h"
+
+@@ -35,6 +36,9 @@
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
+ #include "vk_log.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_sync_observe.h"
++#endif
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+
+@@ -362,6 +366,10 @@
+                                        wait_flags, abs_timeout_ns);
+
+    STACK_ARRAY_FINISH(waits);
++#ifdef HAVE_PIE_GPU
++   if (result != VK_SUCCESS)
++      pie_sync_observe_dump();
++#endif
+
+    VkResult device_status = vk_device_check_status(device);
+    if (device_status != VK_SUCCESS)
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
+
+ #include "vk_sync_timeline.h"
+
+@@ -31,6 +32,18 @@
+ #include "vk_alloc.h"
+ #include "vk_device.h"
+ #include "vk_log.h"
++#ifdef HAVE_PIE_GPU
++#include "vk_drm_syncobj.h"
++#include "pie_sync_observe.h"
++#include "pie_drm.h"
++
++static uint32_t
++pie_observe_point_handle(struct vk_sync_timeline_point *point)
++{
++   struct vk_drm_syncobj *object = vk_sync_as_drm_syncobj(&point->sync);
++   return object ? object->syncobj : 0;
++}
++#endif
+
+ static struct vk_sync_timeline *
+ to_vk_sync_timeline(struct vk_sync *sync)
+@@ -124,6 +137,11 @@
+    }
+
+    state->highest_past = state->highest_pending = initial_value;
++#ifdef HAVE_PIE_GPU
++   state->pie_observe_id = pie_sync_observe_id();
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_CREATE, .context = state->pie_observe_id,
++                    .value = initial_value);
++#endif
+    list_inithead(&state->pending_points);
+    list_inithead(&state->free_points);
+
+@@ -321,6 +339,11 @@
+
+    assert(state->highest_past < point->value);
+    state->highest_past = point->value;
++#ifdef HAVE_PIE_GPU
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_COMPLETE, .context = state->pie_observe_id,
++                    .object = pie_observe_point_handle(point), .value = point->value,
++                    .observed = state->highest_pending, .extra = state->highest_past);
++#endif
+
+    point->pending = false;
+    list_del(&point->link);
+@@ -391,6 +414,11 @@
+     */
+    point->pending = true;
+    list_addtail(&point->link, &state->pending_points);
++#ifdef HAVE_PIE_GPU
++   PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_INSTALL, .context = state->pie_observe_id,
++                    .object = pie_observe_point_handle(point), .value = point->value,
++                    .observed = state->highest_pending, .extra = state->highest_past);
++#endif
+
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+
+@@ -509,15 +537,37 @@
+ {
+    struct timespec abs_timeout_ts;
+    timespec_from_nsec(&abs_timeout_ts, abs_timeout_ns);
++#ifdef HAVE_PIE_GPU
++   bool pie_pending_observed = false;
++#endif
+
+    /* Wait on the queue_submit condition variable until the timeline has a
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++#ifdef HAVE_PIE_GPU
++      if (vk_device_is_lost_no_report(device))
++         return VK_ERROR_DEVICE_LOST;
++      if (pie_drm_device_error())
++         return vk_device_set_lost(device, "GPU session failed during timeline wait");
++      uint64_t until = MIN2(abs_timeout_ns, os_time_get_absolute_timeout(10000000));
++      timespec_from_nsec(&abs_timeout_ts, until);
++      if (abs_timeout_ns && !pie_pending_observed && pie_sync_observe_enabled()) {
++         pie_pending_observed = true;
++         PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_PENDING, .context = state->pie_observe_id,
++                          .value = wait_value, .observed = state->highest_pending,
++                          .extra = state->highest_past, .flags = wait_flags, .job = abs_timeout_ns);
++      }
++#endif
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
+-      if (ret == thrd_timedout)
++      if (ret == thrd_timedout) {
++#ifdef HAVE_PIE_GPU
++         if (until < abs_timeout_ns)
++            continue;
++#endif
+          return VK_TIMEOUT;
++      }
+
+       if (ret != thrd_success)
+          return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");
+@@ -535,11 +585,30 @@
+
+       /* Drop the lock while we wait. */
+       vk_sync_timeline_ref_point_locked(point);
++#ifdef HAVE_PIE_GPU
++      if (abs_timeout_ns)
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_POINT, .context = state->pie_observe_id,
++                       .object = pie_observe_point_handle(point), .value = wait_value,
++                       .observed = point->value, .extra = state->highest_past, .flags = wait_flags);
++#endif
+       mtx_unlock(&state->mutex);
+
++#ifdef HAVE_PIE_GPU
++      for (;;) {
++         if (vk_device_is_lost_no_report(device)) {
++            result = VK_ERROR_DEVICE_LOST;
++            break;
++         }
++         uint64_t until = MIN2(abs_timeout_ns, os_time_get_absolute_timeout(10000000));
++         result = vk_sync_wait(device, &point->sync, 0, VK_SYNC_WAIT_COMPLETE, until);
++         if (result != VK_TIMEOUT || until == abs_timeout_ns)
++            break;
++      }
++#else
+       result = vk_sync_wait(device, &point->sync, 0,
+                             VK_SYNC_WAIT_COMPLETE,
+                             abs_timeout_ns);
++#endif
+
+       /* Pick the mutex back up */
+       mtx_lock(&state->mutex);
+@@ -567,9 +636,21 @@
+       return VK_SUCCESS;
+
+    mtx_lock(&state->mutex);
++#ifdef HAVE_PIE_GPU
++   if (abs_timeout_ns)
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_WAIT, .context = state->pie_observe_id,
++                    .value = wait_value, .observed = state->highest_pending,
++                    .extra = state->highest_past, .flags = wait_flags, .job = abs_timeout_ns);
++#endif
+    VkResult result = vk_sync_timeline_wait_locked(device, state,
+                                                   wait_value, wait_flags,
+                                                   abs_timeout_ns);
++#ifdef HAVE_PIE_GPU
++   if (abs_timeout_ns)
++      PIE_SYNC_OBSERVE(PIE_OBSERVE_TIMELINE_RESULT, .context = state->pie_observe_id,
++                    .value = wait_value, .observed = state->highest_pending,
++                    .extra = state->highest_past, .flags = wait_flags, .job = abs_timeout_ns, .result = result);
++#endif
+    mtx_unlock(&state->mutex);
+
+    return result;
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
+ #ifndef VK_SYNC_TIMELINE_H
+ #define VK_SYNC_TIMELINE_H
+
+@@ -70,6 +71,9 @@
+    uint64_t highest_pending;
+
+    uint32_t refcount;
++#ifdef HAVE_PIE_GPU
++   uint64_t pie_observe_id;
++#endif
+
+    struct list_head pending_points;
+    struct list_head free_points;
+--- a/src/vulkan/util/vk_physical_device_features_gen.py
++++ b/src/vulkan/util/vk_physical_device_features_gen.py
+@@ -21,6 +21,7 @@
+  * IN THE SOFTWARE.
+  */
+ """
++# Modified 2026-12-13: Distinguish EXT cooperative matrix features from NV features.
+
+ import argparse
+ from collections import OrderedDict
+@@ -156,6 +157,11 @@
+             RENAMED_FEATURES[rename] = flag
+
+ def get_renamed_feature(c_type, feature):
++    if c_type == 'VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT' and feature in (
++        'cooperativeMatrixReductions', 'cooperativeMatrixConversions',
++        'cooperativeMatrixPerElementOperations',
++    ):
++        return feature + 'EXT'
+     return RENAMED_FEATURES.get((c_type.removeprefix('VkPhysicalDevice'), feature), feature)
+
+ @dataclass

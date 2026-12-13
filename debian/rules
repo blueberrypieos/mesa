@@ -1,0 +1,99 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+
+ifneq ($(shell pwd -P | LC_ALL=C awk '!/^[A-Za-z0-9\/._+~-]+$$/ { bad = 1 } END { print ((bad || NR != 1) ? "bad" : "ok") }'),ok)
+$(error debian/rules: the path of the tree may have only letters, digits and /._+~-: $(CURDIR))
+endif
+ifneq ($(CURDIR),$(shell pwd -P))
+$(error debian/rules: make does not see the path of the tree as the shell does)
+endif
+ifneq ($(shell test -L debian -o -L debian/build -o -L debian/files.new && echo link; \
+	test -d debian/build && find debian/build -mindepth 1 -maxdepth 1 -type l; \
+	test -d debian/build/pie && find debian/build/pie -mindepth 1 -type l \( -xtype d -o \
+		\( ! -path debian/build/pie/bin/install_name_tool ! -path debian/build/pie/bin/otool \) \)),)
+$(error debian/rules: debian, debian/build or something rules.mk writes in it is a symlink)
+endif
+
+include /usr/share/pietoolchain/rules.mk
+
+PIE_SYSROOT_DIRS += usr/share/wayland-protocols
+PIE_SYSROOT_DIRS += usr/share/pie-wayland-protocols
+PIE_SYSROOT_DIRS += usr/share/vulkan/registry
+
+export PYTHONDONTWRITEBYTECODE := 1
+MESA_JOBS := $(if $(filter 1 2 3 4,$(JOBS)),$(JOBS),4)
+HOST_ENV := env $(addprefix -u ,CC CXX CPP OBJC AR AS LD NM RANLIB STRIP \
+	CFLAGS CXXFLAGS CPPFLAGS OBJCFLAGS LDFLAGS PKG_CONFIG PKG_CONFIG_PATH \
+	PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CMAKE_TOOLCHAIN_FILE SDKROOT)
+
+COMMON := --prefix=/usr --libdir=lib --buildtype=release --wrap-mode=nodownload \
+	-Dpie-vk-xml=$(SYSROOT)/usr/share/vulkan/registry/vk.xml \
+	--auto-features=disabled -Dgallium-drivers=[] -Dopengl=false \
+	-Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled \
+	-Dglx=disabled -Dglvnd=disabled -Dbuild-tests=false -Dpanfrost-rust=false \
+	-Dexpat=disabled -Dxmlconfig=disabled -Dzlib=disabled -Dzstd=disabled \
+	-Dshader-cache=disabled -Ddisplay-info=disabled -Dlibunwind=disabled \
+	-Dvalgrind=disabled -Dperfetto=false -Dvulkan-layers=[] \
+	-Dallow-fallback-for=[] -Dvulkan-manifest-per-architecture=true
+
+HELPERS := src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/panfrost/clc/panfrost_compile
+DRIVERS := broadcom panfrost
+ICDS := $(foreach d,$(DRIVERS),src/$(d)/vulkan/libvulkan_$(d).dylib src/$(d)/vulkan/$(d)_icd.aarch64.json)
+
+define HOST_INI
+[binaries]
+c = '/usr/bin/cc'
+cpp = '/usr/bin/c++'
+ar = '/usr/bin/ar'
+strip = '/usr/bin/strip'
+pkg-config = '/usr/bin/pkg-config'
+llvm-config = '/usr/bin/llvm-config-21'
+python3 = '/usr/bin/python3'
+endef
+
+$(OBJ):
+	mkdir -p $@
+
+$(OBJ)/host.ini: debian/rules | $(OBJ)
+	$(file >$@,$(HOST_INI))
+
+$(OBJ)/host/include $(OBJ)/target/include: | $(OBJ)
+	test -f $(SYSROOT)/usr/include/vulkan/vulkan_core.h
+	test -f $(SYSROOT)/usr/include/vk_video/vulkan_video_codecs_common.h
+	mkdir -p $@
+	ln -sr $(SYSROOT)/usr/include/vulkan $(SYSROOT)/usr/include/vk_video $@/
+
+$(OBJ)/host/build.ninja: $(OBJ)/host.ini | $(OBJ)/host/include
+	$(HOST_ENV) meson setup $(OBJ)/host $(SRCROOT) --native-file $< $(COMMON) \
+		-Dpie-shader-tools=true -Dplatforms=[] -Dvulkan-drivers=[] -Dtools=panfrost \
+		-Dmesa-clc=enabled -Dprecomp-compiler=enabled -Dinstall-mesa-clc=true \
+		-Dinstall-precomp-compiler=true -Dllvm=enabled -Dshared-llvm=enabled -Dspirv-tools=enabled
+
+$(OBJ)/helpers.ini: $(OBJ)/host/build.ninja
+	$(HOST_ENV) ninja -C $(OBJ)/host -j$(MESA_JOBS) $(HELPERS)
+	printf '%s\n' '[binaries]' "pkg-config = '/usr/bin/pkg-config'" \
+		$(foreach h,$(HELPERS),"$(notdir $(h)) = '$(OBJ)/host/$(h)'") > $@
+
+$(OBJ)/target/build.ninja: $(OBJ)/helpers.ini $(MESON_CROSS) | $(OBJ)/target/include
+	meson setup $(OBJ)/target $(SRCROOT) --cross-file $(MESON_CROSS) --native-file $< $(COMMON) \
+		-Dpie-native=true -Dplatforms=wayland -Dvulkan-drivers=broadcom,panfrost \
+		-Dtools=[] -Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled -Dspirv-tools=disabled
+
+install: $(OBJ)/target/build.ninja
+	ninja -C $(OBJ)/target -j$(MESA_JOBS) -k 0 $(ICDS)
+	set -e; for driver in $(DRIVERS); do \
+		dir=$(OBJ)/target/src/$$driver/vulkan; \
+		lib=libvulkan_$$driver.dylib; \
+		json=$${driver}_icd.aarch64.json; \
+		python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["ICD"]["library_path"] != sys.argv[2])' $$dir/$$json /usr/lib/$$lib; \
+		install -Dm755 $$dir/$$lib $(ROOT)/usr/lib/$$lib; \
+		install_name_tool -delete_rpath '@loader_path/../../../../../sysroot/usr/lib' $(ROOT)/usr/lib/$$lib; \
+		otool -l $(ROOT)/usr/lib/$$lib > $$dir/$$lib.commands; \
+		awk '$$1 == "cmd" { seen = 1; if ($$2 == "LC_RPATH") bad = 1 } END { exit (!seen || bad) }' $$dir/$$lib.commands; \
+		llvm-nm-21 -m -u $(ROOT)/usr/lib/$$lib > $$dir/$$lib.imports; \
+		python3 debian/icd-imports.py $$dir/$$lib.commands $$dir/$$lib.imports; \
+		install -Dm644 $$dir/$$json $(ROOT)/usr/share/vulkan/icd.d/$$json; \
+	done
+
+.PHONY: install

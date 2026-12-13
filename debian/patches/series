@@ -1,0 +1,11 @@
+0001-build-profiles.patch
+0002-libdrm-api.patch
+0003-libdrm-mode.patch
+0004-pie-transport.patch
+0005-native-cache.patch
+0006-vulkan-runtime.patch
+0007-v3dv.patch
+0008-panvk.patch
+0009-wayland-protocol.patch
+0010-wayland-wsi.patch
+0011-vulkan-dispatch.patch

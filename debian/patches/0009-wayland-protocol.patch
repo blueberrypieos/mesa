@@ -1,0 +1,50 @@
+Description: Generate Wayland bindings for the PIE presentation protocol
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -1,11 +1,12 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-13: Use the PIE Wayland presentation path.
+
+ files_vulkan_wsi = files('wsi_common.c')
+ links_vulkan_wsi = []
+ platform_deps = []
+
+-if dep_libdrm.found()
++if dep_libdrm.found() and not with_pie_gpu
+   files_vulkan_wsi += files('wsi_common_drm.c')
+ endif
+
+@@ -15,7 +16,20 @@
+   links_vulkan_wsi += libloader
+ endif
+
+-if with_platform_wayland
++if with_platform_wayland and with_pie_gpu
++  pie_protocols = dependency('pie-wayland-protocols', version : '>= 1',
++                             method : 'pkg-config', native : false)
++  pie_xml = pie_protocols.get_variable(pkgconfig : 'pkgdatadir') / 'pie/pie-iosurface-v1.xml'
++  message('PIE IOSurface protocol', pie_xml)
++  pie_scanner = find_program('wayland-scanner', native : true)
++  files_vulkan_wsi += custom_target('pie-iosurface-v1-client-header',
++    input : pie_xml, output : 'pie-iosurface-v1-client-protocol.h',
++    command : [pie_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
++  files_vulkan_wsi += custom_target('pie-iosurface-v1-private-code',
++    input : pie_xml, output : 'pie-iosurface-v1-protocol.c',
++    command : [pie_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
++  files_vulkan_wsi += files('../../pie/pie_wsi_wayland.c')
++elif with_platform_wayland
+   files_vulkan_wsi += files('wsi_common_wayland.c')
+   files_vulkan_wsi += wp_files['fifo-v1']
+   files_vulkan_wsi += wp_files['commit-timing-v1']
+@@ -39,5 +53,5 @@
+ endif
+
+-if system_has_kms_drm and not with_platform_android
++if system_has_kms_drm and not with_platform_android and not with_pie_gpu
+   files_vulkan_wsi += files('wsi_common_display.c')
+ endif
