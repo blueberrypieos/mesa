@@ -1,14 +1,16 @@
 Description: Present linear IOSurfaces on Wayland
+ Reuse the rendering fence checked by PIE image acquisition.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-13
+Last-Update: 2026-12-15
 ---
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -20,8 +20,12 @@
+@@ -20,8 +20,13 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-15: Reuse PIE fences after the image acquisition check. */
 +/* Modified 2026-12-13: Use the PIE Wayland presentation path. */
 
  #include "wsi_common_private.h"
@@ -18,7 +20,7 @@ Last-Update: 2026-12-13
  #include "wsi_common_entrypoints.h"
  #include "util/u_debug.h"
  #include "util/macros.h"
-@@ -324,7 +328,7 @@
+@@ -324,7 +329,7 @@
      * Drivers for non-PCI based GPUs are expected to override this after calling
      * wsi_device_init().
      */
@@ -27,7 +29,7 @@ Last-Update: 2026-12-13
     wsi->can_present_on_device = wsi_device_matches_drm_fd;
  #else
     wsi->can_present_on_device = present_false;
-@@ -402,13 +406,17 @@
+@@ -402,13 +407,17 @@
                VkDevice device)
  {
     switch (params->image_type) {
@@ -46,7 +48,7 @@ Last-Update: 2026-12-13
     case WSI_IMAGE_TYPE_DRM: {
        const struct wsi_drm_image_params *drm_params =
           container_of(params, const struct wsi_drm_image_params, base);
-@@ -453,12 +461,16 @@
+@@ -453,12 +462,16 @@
     info->color_space = pCreateInfo->imageColorSpace;
 
     switch (params->image_type) {
@@ -64,7 +66,7 @@ Last-Update: 2026-12-13
     case WSI_IMAGE_TYPE_DRM: {
        const struct wsi_drm_image_params *drm_params =
           container_of(params, const struct wsi_drm_image_params, base);
-@@ -572,7 +584,7 @@
+@@ -572,7 +585,7 @@
     if (result != VK_SUCCESS)
        goto fail;
 
@@ -73,7 +75,7 @@ Last-Update: 2026-12-13
     result = wsi_drm_init_swapchain_implicit_sync(chain);
     if (result != VK_SUCCESS)
        goto fail;
-@@ -911,7 +923,7 @@
+@@ -911,7 +924,7 @@
     }
 
     if (info->explicit_sync) {
@@ -82,7 +84,7 @@ Last-Update: 2026-12-13
        result = wsi_create_image_explicit_sync_drm(chain, image);
        if (result != VK_SUCCESS)
           goto fail;
-@@ -1027,7 +1039,7 @@
+@@ -1027,7 +1040,7 @@
  #endif
 
     if (image->explicit_sync[WSI_ES_ACQUIRE].semaphore) {
@@ -91,7 +93,7 @@ Last-Update: 2026-12-13
        wsi_destroy_image_explicit_sync_drm(chain, image);
  #endif
     }
-@@ -2226,7 +2238,7 @@
+@@ -2226,7 +2239,7 @@
 
     vk_semaphore_reset_temporary(device, semaphore);
 
@@ -100,7 +102,7 @@ Last-Update: 2026-12-13
     VkResult result = chain->image_info.explicit_sync ?
        wsi_create_sync_for_image_syncobj(chain, image,
                                          VK_SYNC_FEATURE_GPU_WAIT,
-@@ -2256,7 +2268,7 @@
+@@ -2256,7 +2269,7 @@
 
     vk_fence_reset_temporary(device, fence);
 
@@ -109,7 +111,7 @@ Last-Update: 2026-12-13
     VkResult result = chain->image_info.explicit_sync ?
        wsi_create_sync_for_image_syncobj(chain, image,
                                          VK_SYNC_FEATURE_CPU_WAIT,
-@@ -2290,27 +2302,41 @@
+@@ -2290,27 +2303,41 @@
        swapchain->get_wsi_image(swapchain, *pImageIndex);
 
     image->acquired = true;
@@ -155,7 +157,31 @@ Last-Update: 2026-12-13
  }
 
  VKAPI_ATTR VkResult VKAPI_CALL
-@@ -2876,7 +2902,7 @@
+@@ -2465,12 +2492,17 @@
+          if (results[i] != VK_SUCCESS)
+             continue;
+       } else {
+-         MESA_TRACE_SCOPE("throttle");
+-         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+-                                         1, &swapchain->fences[image_index],
+-                                         true, ~0ull);
+-         if (results[i] != VK_SUCCESS)
+-            continue;
++#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
++         if (swapchain->image_info.image_type != WSI_IMAGE_TYPE_PIE)
++#endif
++         {
++            MESA_TRACE_SCOPE("throttle");
++            results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
++                                            1, &swapchain->fences[image_index],
++                                            true, ~0ull);
++            if (results[i] != VK_SUCCESS)
++               continue;
++         }
+
+          results[i] = wsi->ResetFences(vk_device_to_handle(dev),
+                                        1, &swapchain->fences[image_index]);
+@@ -2876,7 +2908,7 @@
         * implicitly syncs on it.
         */
        if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {

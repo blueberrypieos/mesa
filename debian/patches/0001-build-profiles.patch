@@ -2,9 +2,10 @@ Description: Build the PIE shader tools and Vulkan drivers from one tree
  Both builds read the Vulkan headers and registry from the vulkan-headers package.
  In these builds glheader.h defines the external sampler enum, and the enum
  generator includes the Android native buffer header only on Android.
+ Read the PIE transport and libdrm headers from debian/src.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-13
+Last-Update: 2026-12-15
 ---
 --- a/bin/meson.build
 +++ b/bin/meson.build
@@ -81,14 +82,15 @@ Last-Update: 2026-12-13
 +endif
 --- a/meson.build
 +++ b/meson.build
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
  # Copyright © 2017-2020 Intel Corporation
  # SPDX-License-Identifier: MIT
++# Modified 2026-12-15: Build the PIE transport from debian/src.
 +# Modified 2026-12-13: Select the host helpers or the native drivers for PIE, and the PIE header search order.
 
  project(
    'mesa',
-@@ -18,9 +19,23 @@
+@@ -18,9 +20,23 @@
  )
 
  project_version = meson.project_version()
@@ -113,7 +115,7 @@ Last-Update: 2026-12-13
    libname_prefix = 'lib'
    libname_suffix = 'dylib'
  elif host_machine.system() == 'windows'
-@@ -159,7 +174,7 @@
+@@ -159,7 +175,7 @@
 
  with_any_opengl = with_opengl or with_gles1 or with_gles2
 
@@ -122,7 +124,7 @@ Last-Update: 2026-12-13
 
  gallium_drivers = get_option('gallium-drivers')
  if gallium_drivers.contains('auto')
-@@ -415,7 +430,10 @@
+@@ -415,7 +431,10 @@
  with_microsoft_clc = get_option('microsoft-clc').enabled()
  with_spirv_to_dxil = get_option('spirv-to-dxil')
 
@@ -134,7 +136,7 @@ Last-Update: 2026-12-13
    with_dri_platform = 'apple'
    pre_args += '-DBUILDING_MESA'
  elif ['windows', 'cygwin'].contains(host_machine.system())
-@@ -432,7 +450,7 @@
+@@ -432,7 +451,7 @@
  endif
 
  with_vulkan_beta = get_option('vulkan-beta')
@@ -143,14 +145,14 @@ Last-Update: 2026-12-13
    #macOS seems to need beta extensions to build for now:
    with_vulkan_beta = true
  endif
-@@ -1917,7 +1935,13 @@
+@@ -1917,7 +1936,13 @@
  allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
 
  with_gallium_drisw_kms = false
 -if system_has_kms_drm
 +if with_pie_gpu
 +  dep_libdrm = declare_dependency(
-+    include_directories : include_directories('src/pie', 'src/pie/libdrm', 'include/drm-uapi'),
++    include_directories : include_directories('debian/src/pie', 'debian/src/pie/libdrm', 'include/drm-uapi'),
 +    link_args : ['-framework', 'IOSurface', '-framework', 'CoreFoundation'],
 +    version : '2.4.134',
 +  )
@@ -158,6 +160,16 @@ Last-Update: 2026-12-13
    dep_libdrm = dependency(
      'libdrm', version : '>=' + _drm_ver,
      required : with_dri2 or with_dri or with_gbm,
+@@ -2540,6 +2565,9 @@
+
+ subdir('include')
+ subdir('bin')
++if with_pie_gpu
++  subdir('debian/src/pie')
++endif
+ subdir('src')
+
+ meson.add_devenv(devenv)
 --- a/meson.options
 +++ b/meson.options
 @@ -1,5 +1,10 @@
@@ -288,9 +300,10 @@ Last-Update: 2026-12-13
                                             get_option('install-mesa-clc'))
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -1,46 +1,55 @@
+@@ -1,46 +1,52 @@
  # Copyright © 2017 Intel Corporation
  # SPDX-License-Identifier: MIT
++# Modified 2026-12-15: Select the source directories for PIE.
 +# Modified 2026-12-13: Select the GPU transport and source directories for PIE.
 
  mesa_python_path = [
@@ -299,10 +312,6 @@ Last-Update: 2026-12-13
  ]
 
 -subdir('gtest')
-+if with_pie_gpu
-+  subdir('pie')
-+endif
-+
 +if not with_pie_build or with_tests
 +  subdir('gtest')
 +endif
@@ -362,7 +371,7 @@ Last-Update: 2026-12-13
 
  sha1_h = custom_target(
    'git_sha1.h',
-@@ -58,7 +67,7 @@
+@@ -58,7 +64,7 @@
  if with_platform_x11
    subdir('x11')
  endif

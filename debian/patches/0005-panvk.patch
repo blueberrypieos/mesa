@@ -1,7 +1,8 @@
 Description: Use PIE GPU sessions and IOSurfaces in PanVK on JM devices
+ Report the negotiated Vulkan allocation count.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-13
+Last-Update: 2026-12-15
 ---
 --- a/src/panfrost/lib/kmod/meson.build
 +++ b/src/panfrost/lib/kmod/meson.build
@@ -900,10 +901,11 @@ Last-Update: 2026-12-13
        goto err_finish_dev;
 --- a/src/panfrost/vulkan/panvk_vX_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
-@@ -8,8 +8,12 @@
+@@ -8,8 +8,13 @@
   *
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
 +/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include <sys/sysmacros.h>
@@ -913,7 +915,7 @@ Last-Update: 2026-12-13
 
  #include "git_sha1.h"
 
-@@ -64,11 +68,17 @@
+@@ -64,11 +69,17 @@
        .KHR_dynamic_rendering = true,
        .KHR_dynamic_rendering_local_read = true,
        .KHR_external_fence = true,
@@ -931,7 +933,7 @@ Last-Update: 2026-12-13
        .KHR_format_feature_flags2 = true,
        .KHR_get_memory_requirements2 = true,
        .KHR_global_priority = true,
-@@ -118,14 +128,18 @@
+@@ -118,14 +129,18 @@
        .KHR_spirv_1_4 = PAN_ARCH >= 10,
        .KHR_storage_buffer_storage_class = true,
  #ifdef PANVK_USE_WSI_PLATFORM
@@ -950,7 +952,7 @@ Last-Update: 2026-12-13
        .KHR_synchronization2 = true,
        .KHR_timeline_semaphore = true,
        .KHR_unified_image_layouts = true,
-@@ -163,11 +177,15 @@
+@@ -163,11 +178,15 @@
        .EXT_extended_dynamic_state2 = true,
        .EXT_extended_dynamic_state3 = true,
        .EXT_external_memory_acquire_unmodified = true,
@@ -966,7 +968,7 @@ Last-Update: 2026-12-13
        .EXT_host_image_copy = true,
        .EXT_host_query_reset = true,
        .EXT_image_2d_view_of_3d = true,
-@@ -180,20 +198,26 @@
+@@ -180,20 +199,26 @@
        .EXT_legacy_dithering = true,
        .EXT_line_rasterization = true,
        .EXT_load_store_op_none = true,
@@ -994,7 +996,7 @@ Last-Update: 2026-12-13
        .EXT_private_data = true,
        .EXT_primitive_topology_list_restart = true,
        .EXT_provoking_vertex = true,
-@@ -216,8 +240,10 @@
+@@ -216,8 +241,10 @@
        .EXT_shader_uniform_buffer_unsized_array = true,
        .EXT_subgroup_size_control = has_vk1_1,
  #ifdef PANVK_USE_WSI_PLATFORM
@@ -1005,7 +1007,7 @@ Last-Update: 2026-12-13
        .EXT_texel_buffer_alignment = true,
        .EXT_astc_decode_mode = PAN_ARCH >= 9,
        .EXT_texture_compression_astc_hdr = true,
-@@ -232,8 +258,10 @@
+@@ -232,8 +259,10 @@
        .ANDROID_native_buffer = has_gralloc,
        .GOOGLE_decorate_string = true,
  #ifdef PANVK_USE_WSI_PLATFORM
@@ -1016,7 +1018,7 @@ Last-Update: 2026-12-13
        .GOOGLE_hlsl_functionality1 = true,
        .GOOGLE_user_type = true,
 
-@@ -717,17 +745,25 @@
+@@ -717,17 +746,25 @@
 
  #ifdef PANVK_USE_WSI_PLATFORM
        /* VK_KHR_present_id */
@@ -1042,7 +1044,7 @@ Last-Update: 2026-12-13
 
        /* VK_EXT_device_address_binding_report */
        .reportAddressBinding = true,
-@@ -743,18 +779,22 @@
+@@ -743,18 +780,22 @@
 
  #ifdef PANVK_USE_WSI_PLATFORM
        /* KHR_swapchain_maintenance1 */
@@ -1065,7 +1067,7 @@ Last-Update: 2026-12-13
 
        /* VK_EXT_rasterization_order_attachment_access */
        .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 10,
-@@ -818,6 +858,11 @@
+@@ -818,6 +859,11 @@
        pointSizeRangeMax = 4095.9375;
     }
 
@@ -1077,7 +1079,7 @@ Last-Update: 2026-12-13
     *properties = (struct vk_properties){
        .apiVersion = get_api_version(),
        .driverVersion = vk_get_driver_version(),
-@@ -842,7 +887,11 @@
+@@ -842,7 +888,11 @@
         * except for the SW-descriptor we use to encode storage buffer
         * descriptors, where the size is a 32-bit field.
         */
@@ -1089,19 +1091,19 @@ Last-Update: 2026-12-13
        /* Vulkan 1.4 minimum. We currently implement push constants in terms of
         * FAUs so we're limited by how many user-defined FAUs the hardware
         * offers, minus driver-internal needs. If we ever need go to higher,
-@@ -856,7 +905,11 @@
+@@ -856,7 +906,11 @@
         * VK_ERROR_OUT_OF_DEVICE_MEMORY when applicable, rather than
         * this limit.
         */
 +#ifdef HAVE_PIE_GPU
-+      .maxMemoryAllocationCount = pie_drm_memory_limits().max_bos,
++      .maxMemoryAllocationCount = pie_drm_allocation_count(pie_drm_memory_limits().max_bos),
 +#else
        .maxMemoryAllocationCount = UINT32_MAX,
 +#endif
        /* On Mali, VkSampler objects do not use any resources other than host
         * memory and host address space, availability of which can change
         * significantly over time.
-@@ -1034,7 +1087,11 @@
+@@ -1034,7 +1088,11 @@
        .protectedNoFault = false,
        .maxPerSetDescriptors = UINT16_MAX,
        /* Our buffer size fields allow only this much */

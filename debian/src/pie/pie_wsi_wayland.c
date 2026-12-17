@@ -1,0 +1,1244 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright 2026 The Blueberry Pie OS Authors */
+
+#include "pie_wsi.h"
+#include "pie_wsi_feedback.h"
+#include "pie_wsi_memory.h"
+#include "pie_drm.h"
+#include "pie_protocol.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <mach/mach.h>
+#include <mach/notify.h>
+#include <servers/bootstrap.h>
+#include <IOSurface/IOSurfacePIE.h>
+#include <IOSurface/IOSurfaceTimeline.h>
+#include <wayland-client.h>
+
+#include "pie-iosurface-v1-client-protocol.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "util/log.h"
+#include "util/os_time.h"
+#include "vk_device.h"
+#include "vk_instance.h"
+#include "vk_physical_device.h"
+#include "vk_util.h"
+#include "wsi_common_entrypoints.h"
+#include "wsi_common_private.h"
+
+#define PIE_MAX_IMAGES 8U
+#define PIE_FORMAT_XRGB 1U
+#define PIE_FORMAT_ARGB 2U
+#define PIE_REGISTER_ID 0x77796e01
+#define PIE_REGISTER_SURFACE 1U
+#define PIE_REGISTER_TIMELINE 2U
+
+struct pie_chain;
+
+struct pie_surface {
+   VkIcdSurfaceWayland base;
+   pthread_mutex_t lock;
+   struct wl_event_queue *queue;
+   struct wl_display *display_wrapper;
+   struct wl_surface *surface_wrapper;
+   struct wl_registry *registry;
+   struct pie_iosurface_manager_v1 *manager;
+   struct pie_iosurface_surface_v1 *sync;
+   struct pie_iosurface_feedback_v1 *feedback;
+   struct wl_list chains;
+   char *service_name;
+   mach_port_t service;
+   uint32_t manager_name;
+   uint32_t formats;
+   struct pie_wsi_feedback feedback_state;
+   struct pie_wsi_scanout_retry scanout_retry;
+   bool done, lost;
+};
+
+struct pie_image {
+   struct wsi_image base;
+   IOSurfaceRef surface;
+   IOSurfaceTimelineRef acquire, release;
+   struct pie_iosurface_timeline_v1 *wl_acquire, *wl_release;
+   struct wl_buffer *buffer;
+   uint64_t release_point;
+   bool valid, held, queued;
+};
+
+struct pie_present {
+   VkFence fence;
+   uint64_t id;
+   uint32_t index;
+   VkRect2D damage;
+};
+
+struct pie_chain {
+   struct wsi_swapchain base;
+   struct pie_surface *surface;
+   struct wl_list link;
+   pthread_t thread;
+   pthread_cond_t work;
+   struct pie_present presents[PIE_MAX_IMAGES];
+   uint32_t head, count;
+   VkResult status;
+   struct wl_event_queue *queue;
+   struct wl_surface *surface_wrapper;
+   struct pie_iosurface_surface_v1 *sync_wrapper;
+   struct wl_callback *frame;
+   struct pie_image *images;
+   VkSubresourceLayout plane;
+   VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
+   uint32_t format, next_image;
+   bool scanout, suboptimal, retired;
+};
+
+static uint32_t
+format_bit(uint32_t format)
+{
+   if (format == DRM_FORMAT_XRGB8888)
+      return PIE_FORMAT_XRGB;
+   if (format == DRM_FORMAT_ARGB8888)
+      return PIE_FORMAT_ARGB;
+   return 0;
+}
+
+static struct pie_surface *
+to_surface(VkIcdSurfaceBase *base)
+{
+   return (struct pie_surface *)base;
+}
+
+static bool
+surface_scanout(struct pie_surface *surface, uint32_t format, uint64_t now)
+{
+   return pie_wsi_scanout_retry_allowed(&surface->scanout_retry, now) &&
+          pie_wsi_feedback_scanout(&surface->feedback_state, surface->formats,
+                                      format_bit(format));
+}
+
+static void
+manager_rendezvous(void *data, struct pie_iosurface_manager_v1 *manager,
+                    const char *name)
+{
+   struct pie_surface *surface = data;
+   free(surface->service_name);
+   surface->service_name = strdup(name);
+}
+
+static void
+manager_format(void *data, struct pie_iosurface_manager_v1 *manager,
+                uint32_t format)
+{
+}
+
+static void
+manager_modifier(void *data, struct pie_iosurface_manager_v1 *manager,
+                  uint32_t format, uint32_t hi, uint32_t lo)
+{
+   struct pie_surface *surface = data;
+   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
+      surface->formats |= format_bit(format);
+}
+
+static void
+manager_done(void *data, struct pie_iosurface_manager_v1 *manager)
+{
+   struct pie_surface *surface = data;
+   surface->done = true;
+}
+
+static const struct pie_iosurface_manager_v1_listener manager_listener = {
+   .rendezvous = manager_rendezvous,
+   .format = manager_format,
+   .done = manager_done,
+   .modifier = manager_modifier,
+};
+
+static void
+registry_global(void *data, struct wl_registry *registry, uint32_t name,
+                  const char *interface, uint32_t version)
+{
+   struct pie_surface *surface = data;
+   if (!strcmp(interface, pie_iosurface_manager_v1_interface.name) &&
+       !surface->manager) {
+      surface->manager = wl_registry_bind(registry, name,
+         &pie_iosurface_manager_v1_interface, MIN2(version, 1));
+      if (!surface->manager) {
+         surface->lost = true;
+         return;
+      }
+      surface->manager_name = name;
+      pie_iosurface_manager_v1_add_listener(surface->manager,
+                                               &manager_listener, surface);
+   }
+}
+
+static void
+registry_remove(void *data, struct wl_registry *registry, uint32_t name)
+{
+   struct pie_surface *surface = data;
+   if (surface->manager_name == name)
+      surface->lost = true;
+}
+
+static const struct wl_registry_listener registry_listener = {
+   .global = registry_global,
+   .global_remove = registry_remove,
+};
+
+static void
+feedback_modifier(void *data, struct pie_iosurface_feedback_v1 *feedback,
+                    uint32_t format, uint32_t hi, uint32_t lo)
+{
+   struct pie_surface *surface = data;
+   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
+      surface->feedback_state.tranche_formats |= format_bit(format);
+}
+
+static void
+feedback_flags(void *data, struct pie_iosurface_feedback_v1 *feedback,
+                 uint32_t flags)
+{
+   struct pie_surface *surface = data;
+   surface->feedback_state.tranche_scanout =
+      flags & PIE_IOSURFACE_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT;
+}
+
+static void
+feedback_tranche_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
+{
+   struct pie_surface *surface = data;
+   pie_wsi_feedback_end_tranche(&surface->feedback_state);
+}
+
+static void
+feedback_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
+{
+   struct pie_surface *surface = data;
+   bool offered = surface->feedback_state.scanout != 0;
+   pie_wsi_feedback_done(&surface->feedback_state);
+   if (!offered && surface->feedback_state.scanout)
+      pie_wsi_scanout_retry_reset(&surface->scanout_retry);
+   uint64_t now = os_time_get_nano();
+   struct pie_chain *chain;
+   wl_list_for_each(chain, &surface->chains, link) {
+      if (!chain->retired && chain->scanout != surface_scanout(surface, chain->format, now))
+         chain->suboptimal = true;
+   }
+}
+
+static const struct pie_iosurface_feedback_v1_listener feedback_listener = {
+   .tranche_modifier = feedback_modifier,
+   .tranche_flags = feedback_flags,
+   .tranche_done = feedback_tranche_done,
+   .done = feedback_done,
+};
+
+static void
+surface_release_sync(struct pie_surface *surface)
+{
+   if (surface->sync && wl_list_empty(&surface->chains)) {
+      pie_iosurface_surface_v1_destroy(surface->sync);
+      surface->sync = NULL;
+   }
+}
+
+static void
+surface_finish(struct pie_surface *surface)
+{
+   surface_release_sync(surface);
+   if (surface->feedback)
+      pie_iosurface_feedback_v1_destroy(surface->feedback);
+   if (surface->manager)
+      pie_iosurface_manager_v1_destroy(surface->manager);
+   if (surface->registry)
+      wl_registry_destroy(surface->registry);
+   if (surface->surface_wrapper)
+      wl_proxy_wrapper_destroy(surface->surface_wrapper);
+   if (surface->display_wrapper)
+      wl_proxy_wrapper_destroy(surface->display_wrapper);
+   if (surface->queue)
+      wl_event_queue_destroy(surface->queue);
+   if (MACH_PORT_VALID(surface->service))
+      mach_port_deallocate(mach_task_self(), surface->service);
+   free(surface->service_name);
+}
+
+static VkResult
+surface_prepare(struct pie_surface *surface)
+{
+   if (surface->lost)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   if (surface->queue)
+      return VK_SUCCESS;
+
+   surface->queue = wl_display_create_queue(surface->base.display);
+   if (!surface->queue)
+      goto fail;
+   surface->display_wrapper = wl_proxy_create_wrapper(surface->base.display);
+   if (!surface->display_wrapper)
+      goto fail;
+   wl_proxy_set_queue((struct wl_proxy *)surface->display_wrapper, surface->queue);
+   surface->registry = wl_display_get_registry(surface->display_wrapper);
+   if (!surface->registry)
+      goto fail;
+   wl_registry_add_listener(surface->registry, &registry_listener, surface);
+   if (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
+       wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
+       !surface->manager || !surface->done || !surface->formats ||
+       !surface->service_name || surface->lost)
+      goto fail;
+
+   if (bootstrap_look_up(bootstrap_port, surface->service_name,
+                          &surface->service) != KERN_SUCCESS)
+      goto fail;
+
+   if (!surface->base.surface)
+      return VK_SUCCESS;
+
+   surface->surface_wrapper = wl_proxy_create_wrapper(surface->base.surface);
+   if (!surface->surface_wrapper)
+      goto fail;
+   wl_proxy_set_queue((struct wl_proxy *)surface->surface_wrapper, surface->queue);
+   surface->feedback = pie_iosurface_manager_v1_get_surface_feedback(
+      surface->manager, surface->surface_wrapper);
+   if (!surface->feedback)
+      goto fail;
+   pie_iosurface_feedback_v1_add_listener(surface->feedback,
+                                          &feedback_listener, surface);
+   if (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
+       surface->lost)
+      goto fail;
+   return VK_SUCCESS;
+
+fail:
+   surface->lost = true;
+   return VK_ERROR_SURFACE_LOST_KHR;
+}
+
+static VkResult
+surface_dispatch(struct pie_surface *surface, uint64_t timeout_ns)
+{
+   struct timespec timeout = {
+      .tv_sec = timeout_ns / 1000000000,
+      .tv_nsec = timeout_ns % 1000000000,
+   };
+   int ret = wl_display_dispatch_queue_timeout(surface->base.display,
+                                                surface->queue, &timeout);
+   if ((ret < 0 && errno != EAGAIN && errno != EINTR) || surface->lost) {
+      surface->lost = true;
+      return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   return VK_SUCCESS;
+}
+
+static int
+register_port(struct pie_surface *surface, uint32_t kind, mach_port_t port,
+                uint64_t *token)
+{
+   struct registration {
+      mach_msg_header_t header;
+      mach_msg_body_t body;
+      mach_msg_port_descriptor_t port;
+      uint32_t kind, pad;
+      uint64_t token;
+   };
+   struct reply {
+      mach_msg_header_t header;
+      int32_t status;
+   };
+   union {
+      struct registration send;
+      struct { struct reply reply; mach_msg_trailer_t trailer; } receive;
+   } msg = {0};
+   mach_port_t reply_port;
+   if (!MACH_PORT_VALID(port) ||
+       mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
+                             &reply_port) != KERN_SUCCESS)
+      return EIO;
+   arc4random_buf(token, sizeof(*token));
+   msg.send.header = (mach_msg_header_t) {
+      .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
+                                 MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX,
+      .msgh_size = sizeof(msg.send),
+      .msgh_remote_port = surface->service,
+      .msgh_local_port = reply_port,
+      .msgh_id = PIE_REGISTER_ID,
+   };
+   msg.send.body.msgh_descriptor_count = 1;
+   msg.send.port.name = port;
+   msg.send.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+   msg.send.port.type = MACH_MSG_PORT_DESCRIPTOR;
+   msg.send.kind = kind;
+   msg.send.token = *token;
+   kern_return_t kr = mach_msg(&msg.send.header,
+      MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
+      sizeof(msg.send), sizeof(msg.receive), reply_port, 2000, MACH_PORT_NULL);
+   mach_port_destroy(mach_task_self(), reply_port);
+   if (kr != KERN_SUCCESS) {
+      mach_msg_return_t base = kr & ~MACH_MSG_MASK;
+      if (base >= MACH_SEND_IN_PROGRESS && base < MACH_RCV_IN_PROGRESS) {
+         if (MACH_MSGH_BITS_LOCAL(msg.send.header.msgh_bits) == MACH_MSG_TYPE_PORT_SEND_ONCE &&
+             MACH_PORT_VALID(msg.send.header.msgh_local_port))
+            mach_port_deallocate(mach_task_self(), msg.send.header.msgh_local_port);
+         mach_msg_destroy(&msg.send.header);
+      }
+      return kr == MACH_SEND_INVALID_DEST ? EPIPE : EIO;
+   }
+   if (msg.receive.reply.header.msgh_id == MACH_NOTIFY_SEND_ONCE) {
+      mach_msg_destroy(&msg.receive.reply.header);
+      return EPIPE;
+   }
+   if (PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_bits&MACH_MSGH_BITS_COMPLEX,==,0)||
+       PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_id,==,PIE_REGISTER_ID+100)||
+       PIE_PROTOCOL_CHECK(msg.receive.reply.header.msgh_size,==,sizeof(struct reply))) {
+      mach_msg_destroy(&msg.receive.reply.header);
+      return EPROTO;
+   }
+   if(msg.receive.reply.status==EPROTO)return PIE_PROTOCOL_CHECK(msg.receive.reply.status,==,0);
+   return msg.receive.reply.status;
+}
+
+static void *
+import_port(struct pie_surface *surface, uint32_t kind, mach_port_t port)
+{
+   if (!MACH_PORT_VALID(port))
+      return NULL;
+   uint64_t token;
+   int error = register_port(surface, kind, port, &token);
+   mach_port_deallocate(mach_task_self(), port);
+   if (error) {
+      if (error != EPIPE)
+         mesa_loge("PIE WSI: Mach registration failed: %s", strerror(error));
+      return NULL;
+   }
+   if (kind == PIE_REGISTER_SURFACE)
+      return pie_iosurface_manager_v1_create_buffer(surface->manager,
+                                                       token >> 32, token);
+   return pie_iosurface_manager_v1_import_timeline(surface->manager,
+                                                      token >> 32, token);
+}
+
+static VkResult
+image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info,
+               struct wsi_image *wsi_image)
+{
+   struct pie_chain *chain = (void *)base;
+   struct pie_image *image = (void *)wsi_image;
+   const struct wsi_device *wsi = base->wsi;
+   VkMemoryRequirements req;
+   wsi->GetImageMemoryRequirements(base->device, image->base.image, &req);
+   uint64_t bytes = MAX2(req.size, chain->plane.rowPitch * info->create.extent.height);
+   if (bytes > INT64_MAX - 16383)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   bytes = ALIGN_POT(bytes, 16384);
+   const IOSurfacePIEFormat *format = IOSurfacePIEFormatForDRMFormat(chain->format);
+   if (!format)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerRow,
+      kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceAllocSize,
+      kIOSurfaceCacheMode };
+   int64_t numbers[] = { info->create.extent.width, info->create.extent.height,
+      chain->plane.rowPitch, 4, format->pixelFormat, bytes, kIOSurfaceCopybackCache };
+   const unsigned key_count = ARRAY_SIZE(keys) - (chain->scanout ? 1 : 0);
+   CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+   if (!props)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   for (unsigned i = 0; i < key_count; i++) {
+      CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &numbers[i]);
+      if (!number) {
+         CFRelease(props);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      CFDictionarySetValue(props, keys[i], number);
+      CFRelease(number);
+   }
+   if (chain->scanout)
+      CFDictionarySetValue(props, kIOSurfacePIEScanout, kCFBooleanTrue);
+   image->surface = IOSurfaceCreate(props);
+   CFRelease(props);
+   if (!image->surface)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (IOSurfaceGetWidth(image->surface) != info->create.extent.width ||
+       IOSurfaceGetHeight(image->surface) != info->create.extent.height ||
+       IOSurfaceGetBytesPerRow(image->surface) != chain->plane.rowPitch ||
+       IOSurfaceGetAllocSize(image->surface) < bytes ||
+       IOSurfacePIEGetDRMFormat(image->surface) != chain->format ||
+       IOSurfacePIEGetDRMModifier(image->surface) != DRM_FORMAT_MOD_LINEAR ||
+       (chain->scanout && !IOSurfacePIEIsScanout(image->surface)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   const VkMemoryDedicatedAllocateInfo dedicated = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image->base.image,
+   };
+   const struct pie_import_memory_info import = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE,
+      .pNext = &dedicated,
+      .surface = image->surface,
+   };
+   VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &import,
+      .allocationSize = req.size,
+      .memoryTypeIndex = wsi_select_device_memory_type(wsi, req.memoryTypeBits),
+   };
+   if (alloc.memoryTypeIndex == UINT32_MAX)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   image->base.num_planes = 1;
+   image->base.row_pitches[0] = chain->plane.rowPitch;
+   image->base.drm_modifier = DRM_FORMAT_MOD_LINEAR;
+   VkResult result = wsi->AllocateMemory(base->device, &alloc, &base->alloc, &image->base.memory);
+   if (result != VK_SUCCESS && pie_drm_device_error())
+      return VK_ERROR_DEVICE_LOST;
+   return result;
+}
+
+VkResult
+pie_wsi_configure_image(const struct wsi_swapchain *base,
+                         const VkSwapchainCreateInfoKHR *create,
+                         struct wsi_image_info *info)
+{
+   struct pie_chain *chain = (void *)base;
+   VkResult result = wsi_configure_image(base, create, 0, info);
+   if (result != VK_SUCCESS)
+      return result;
+   info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   chain->plane = (VkSubresourceLayout) {
+      .rowPitch = ALIGN_POT((uint64_t)create->imageExtent.width * 4, 64),
+   };
+   chain->layout = (VkImageDrmFormatModifierExplicitCreateInfoEXT) {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+      .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+      .drmFormatModifierPlaneCount = 1,
+      .pPlaneLayouts = &chain->plane,
+   };
+   __vk_append_struct(&info->create, &chain->layout);
+   info->create_mem = image_memory;
+   info->image_type = WSI_IMAGE_TYPE_PIE;
+   return VK_SUCCESS;
+}
+
+static void
+buffer_release(void *data, struct wl_buffer *buffer)
+{
+}
+
+static const struct wl_buffer_listener buffer_listener = {
+   .release = buffer_release,
+};
+
+static void
+image_finish(struct pie_chain *chain, struct pie_image *image)
+{
+   if (image->buffer)
+      wl_buffer_destroy(image->buffer);
+   if (image->wl_acquire)
+      pie_iosurface_timeline_v1_destroy(image->wl_acquire);
+   if (image->wl_release)
+      pie_iosurface_timeline_v1_destroy(image->wl_release);
+   if (image->acquire)
+      CFRelease(image->acquire);
+   if (image->release)
+      CFRelease(image->release);
+   if (image->valid)
+      wsi_destroy_image(&chain->base, &image->base);
+   if (image->surface)
+      CFRelease(image->surface);
+   memset(image, 0, sizeof(*image));
+}
+
+static VkResult
+image_init(struct pie_chain *chain, struct pie_image *image)
+{
+   VkResult result = wsi_create_image(&chain->base, &chain->base.image_info, &image->base);
+   if (result != VK_SUCCESS)
+      return result;
+   image->valid = true;
+   image->acquire = IOSurfaceTimelineCreate(0);
+   image->release = IOSurfaceTimelineCreate(0);
+   if (!image->acquire || !image->release)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   image->buffer = import_port(chain->surface, PIE_REGISTER_SURFACE,
+                                IOSurfaceCreateMachPort(image->surface));
+   image->wl_acquire = import_port(chain->surface, PIE_REGISTER_TIMELINE,
+                                    IOSurfaceTimelineCreateMachPort(image->acquire));
+   image->wl_release = import_port(chain->surface, PIE_REGISTER_TIMELINE,
+                                    IOSurfaceTimelineCreateMachPort(image->release));
+   if (!image->buffer || !image->wl_acquire || !image->wl_release)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   wl_buffer_add_listener(image->buffer, &buffer_listener, image);
+   return VK_SUCCESS;
+}
+
+static void
+frame_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+   struct pie_chain *chain = data;
+   wl_callback_destroy(callback);
+   chain->frame = NULL;
+}
+
+static const struct wl_callback_listener frame_listener = {
+   .done = frame_done,
+};
+
+static struct wsi_image *
+chain_image(struct wsi_swapchain *base, uint32_t index)
+{
+   struct pie_chain *chain = (void *)base;
+   return &chain->images[index].base;
+}
+
+static VkResult
+chain_status(struct pie_chain *chain)
+{
+   if (chain->retired)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   if (chain->status == VK_SUCCESS) {
+      if (pie_drm_device_error() || vk_device_is_lost_no_report(chain->base.base.device))
+         chain->status = VK_ERROR_DEVICE_LOST;
+      else if (chain->surface->lost)
+         chain->status = VK_ERROR_SURFACE_LOST_KHR;
+      if (chain->status != VK_SUCCESS)
+         pthread_cond_signal(&chain->work);
+   }
+   return chain->status;
+}
+
+static VkResult
+chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
+                 uint32_t *index)
+{
+   struct pie_chain *chain = (void *)base;
+   struct pie_surface *surface = chain->surface;
+   uint64_t now = os_time_get_nano();
+   uint64_t deadline = info->timeout > UINT64_MAX - now ? UINT64_MAX : now + info->timeout;
+   pthread_mutex_lock(&surface->lock);
+   VkResult result;
+   for (;;) {
+      result = chain_status(chain);
+      if (result != VK_SUCCESS)
+         break;
+      result = surface_dispatch(surface, 0);
+      if (result != VK_SUCCESS)
+         break;
+      IOSurfaceTimelineRef timelines[PIE_MAX_IMAGES];
+      uint64_t values[PIE_MAX_IMAGES];
+      unsigned count = 0;
+      for (uint32_t n = 0; n < base->image_count; n++) {
+         uint32_t i = (chain->next_image + n) % base->image_count;
+         struct pie_image *image = &chain->images[i];
+         if (image->held || image->queued)
+            continue;
+         kern_return_t status = IOSurfaceTimelineWait(image->release, image->release_point, 0, 0);
+         if (status != KERN_SUCCESS && status != kIOReturnTimeout) {
+            result = VK_ERROR_DEVICE_LOST;
+            goto done;
+         }
+         if (status == KERN_SUCCESS) {
+            if (base->fences[i] != VK_NULL_HANDLE) {
+               result = base->wsi->GetFenceStatus(base->device, base->fences[i]);
+               if (result == VK_NOT_READY)
+                  continue;
+               if (result != VK_SUCCESS)
+                  goto done;
+            }
+            chain->next_image = (i + 1) % base->image_count;
+            image->held = true;
+            *index = i;
+            result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+            goto done;
+         }
+         timelines[count] = image->release;
+         values[count++] = image->release_point;
+      }
+      now = os_time_get_nano();
+      if (now >= deadline) {
+         result = info->timeout ? VK_TIMEOUT : VK_NOT_READY;
+         break;
+      }
+      uint64_t delay = MIN2(deadline - now, 1000000);
+      if (count) {
+         pthread_mutex_unlock(&surface->lock);
+         kern_return_t kr = IOSurfaceTimelineWaitMultiple(timelines, values, count, 0, delay, NULL);
+         pthread_mutex_lock(&surface->lock);
+         if (kr != KERN_SUCCESS && kr != kIOReturnTimeout) {
+            result = VK_ERROR_DEVICE_LOST;
+            break;
+         }
+      } else {
+         struct timespec pause = { 0, delay };
+         pthread_mutex_unlock(&surface->lock);
+         nanosleep(&pause, NULL);
+         pthread_mutex_lock(&surface->lock);
+      }
+   }
+done:
+   pthread_mutex_unlock(&surface->lock);
+   return result;
+}
+
+static VkResult
+chain_release_images(struct wsi_swapchain *base, uint32_t count, const uint32_t *indices)
+{
+   struct pie_chain *chain = (void *)base;
+   pthread_mutex_lock(&chain->surface->lock);
+   for (uint32_t i = 0; i < count; i++)
+      chain->images[indices[i]].held = false;
+   pthread_mutex_unlock(&chain->surface->lock);
+   return VK_SUCCESS;
+}
+
+static VkRect2D
+present_damage(const VkPresentRegionKHR *region)
+{
+   const VkRect2D full = { .extent = { INT32_MAX, INT32_MAX } };
+   if (!region || !region->rectangleCount)
+      return full;
+
+   int32_t x = INT32_MAX, y = INT32_MAX;
+   int64_t right = 0, bottom = 0;
+   for (uint32_t i = 0; i < region->rectangleCount; i++) {
+      const VkRectLayerKHR *rect = &region->pRectangles[i];
+      if (rect->offset.x < 0 || rect->offset.y < 0)
+         return full;
+      x = MIN2(x, rect->offset.x);
+      y = MIN2(y, rect->offset.y);
+      right = MAX2(right, (int64_t)rect->offset.x + rect->extent.width);
+      bottom = MAX2(bottom, (int64_t)rect->offset.y + rect->extent.height);
+   }
+   if (right > INT32_MAX || bottom > INT32_MAX || right <= x || bottom <= y)
+      return full;
+   return (VkRect2D) { .offset = { x, y }, .extent = { right - x, bottom - y } };
+}
+
+static VkResult
+chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
+              const VkPresentRegionKHR *damage)
+{
+   struct pie_chain *chain = (void *)base;
+   struct pie_surface *surface = chain->surface;
+   if (index >= base->image_count)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   struct pie_image *image = &chain->images[index];
+   pthread_mutex_lock(&surface->lock);
+   VkResult result = chain_status(chain);
+   if (result == VK_SUCCESS)
+      result = surface_dispatch(surface, 0);
+   if (result == VK_SUCCESS &&
+       (!image->held || image->queued || image->release_point == UINT64_MAX ||
+        chain->count == base->image_count || base->fences[index] == VK_NULL_HANDLE))
+      result = VK_ERROR_OUT_OF_DATE_KHR;
+   image->held = false;
+   if (result == VK_SUCCESS) {
+      uint32_t tail = (chain->head + chain->count) % base->image_count;
+      chain->presents[tail] = (struct pie_present) {
+         .index = index,
+         .id = present_id,
+         .fence = base->fences[index],
+         .damage = present_damage(damage),
+      };
+      image->queued = true;
+      if (++chain->count == 1)
+         pthread_cond_signal(&chain->work);
+      if (!chain->scanout && surface->scanout_retry.failures &&
+          surface_scanout(surface, chain->format, os_time_get_nano()))
+         chain->suboptimal = true;
+      if (chain->suboptimal)
+         result = VK_SUBOPTIMAL_KHR;
+   }
+   pthread_mutex_unlock(&surface->lock);
+   return result;
+}
+
+static VkResult
+wait_for_frame(struct pie_chain *chain)
+{
+   struct pie_surface *surface = chain->surface;
+   uint64_t start = os_time_get_nano();
+   while (chain->frame) {
+      pthread_mutex_lock(&surface->lock);
+      VkResult result = chain_status(chain);
+      pthread_mutex_unlock(&surface->lock);
+      if (result != VK_SUCCESS)
+         return result;
+
+      uint64_t elapsed = os_time_get_nano() - start;
+      if (elapsed >= 1000000000) {
+         wl_callback_destroy(chain->frame);
+         chain->frame = NULL;
+         break;
+      }
+      struct timespec delay = { 0, MIN2(10000000, 1000000000 - elapsed) };
+      int ret = wl_display_dispatch_queue_timeout(surface->base.display, chain->queue, &delay);
+      if (ret < 0 && errno != EAGAIN && errno != EINTR)
+         return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+commit_present(struct pie_chain *chain, const struct pie_present *present)
+{
+   struct pie_image *image = &chain->images[present->index];
+   const uint64_t point = image->release_point + 1;
+   chain->frame = wl_surface_frame(chain->surface_wrapper);
+   if (!chain->frame)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (IOSurfaceTimelineSignal(image->acquire, point) != KERN_SUCCESS) {
+      wl_callback_destroy(chain->frame);
+      chain->frame = NULL;
+      return VK_ERROR_DEVICE_LOST;
+   }
+   wl_callback_add_listener(chain->frame, &frame_listener, chain);
+   pie_iosurface_surface_v1_set_acquire_point(chain->sync_wrapper, image->wl_acquire,
+                                             point >> 32, point);
+   pie_iosurface_surface_v1_set_release_point(chain->sync_wrapper, image->wl_release,
+                                             point >> 32, point);
+   wl_surface_attach(chain->surface_wrapper, image->buffer, 0, 0);
+   if (wl_surface_get_version(chain->surface_wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
+      const VkRect2D *damage = &present->damage;
+      wl_surface_damage_buffer(chain->surface_wrapper, damage->offset.x, damage->offset.y,
+                               damage->extent.width, damage->extent.height);
+   } else {
+      wl_surface_damage(chain->surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
+   }
+   wl_surface_commit(chain->surface_wrapper);
+   image->release_point = point;
+   if (wl_display_flush(chain->surface->base.display) < 0 && errno != EAGAIN)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   return VK_SUCCESS;
+}
+
+static void
+pop_present(struct pie_chain *chain)
+{
+   struct pie_present *present = &chain->presents[chain->head];
+   chain->images[present->index].queued = false;
+   chain->head = (chain->head + 1) % chain->base.image_count;
+   chain->count--;
+}
+
+static void *
+present_thread(void *data)
+{
+   struct pie_chain *chain = data;
+   struct pie_surface *surface = chain->surface;
+   struct wsi_swapchain *base = &chain->base;
+   pthread_mutex_lock(&surface->lock);
+   while (chain_status(chain) == VK_SUCCESS) {
+      if (!chain->count) {
+         pthread_cond_wait(&chain->work, &surface->lock);
+         continue;
+      }
+
+      const struct pie_present *present = &chain->presents[chain->head];
+      pthread_mutex_unlock(&surface->lock);
+      VkResult result = base->wsi->WaitForFences(base->device, 1, &present->fence,
+                                                 VK_TRUE, 10000000);
+      if (result == VK_SUCCESS)
+         result = wait_for_frame(chain);
+      pthread_mutex_lock(&surface->lock);
+      if (chain_status(chain) != VK_SUCCESS)
+         break;
+      if (result == VK_TIMEOUT)
+         continue;
+      if (result == VK_SUCCESS)
+         result = commit_present(chain, present);
+      if (result != VK_SUCCESS) {
+         chain->status = result;
+         if (result == VK_ERROR_SURFACE_LOST_KHR)
+            surface->lost = true;
+         break;
+      }
+      pop_present(chain);
+   }
+
+   VkResult status = chain->status;
+   uint64_t id = chain->count ? chain->presents[chain->head].id : 0;
+   while (chain->count)
+      pop_present(chain);
+   pthread_mutex_unlock(&surface->lock);
+   if (status == VK_ERROR_DEVICE_LOST)
+      vk_device_set_lost(base->base.device, "PIE presentation failed for ID %llu",
+                         (unsigned long long)id);
+   return NULL;
+}
+
+static void
+finish_present_queue(struct pie_chain *chain)
+{
+   if (chain->frame)
+      wl_callback_destroy(chain->frame);
+   if (chain->sync_wrapper)
+      wl_proxy_wrapper_destroy(chain->sync_wrapper);
+   if (chain->surface_wrapper)
+      wl_proxy_wrapper_destroy(chain->surface_wrapper);
+   if (chain->queue)
+      wl_event_queue_destroy(chain->queue);
+   pthread_cond_destroy(&chain->work);
+}
+
+static VkResult
+start_present_thread(struct pie_chain *chain)
+{
+   struct pie_surface *surface = chain->surface;
+   if (pthread_cond_init(&chain->work, NULL))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   chain->queue = wl_display_create_queue(surface->base.display);
+   if (!chain->queue)
+      goto fail;
+   chain->surface_wrapper = wl_proxy_create_wrapper(surface->base.surface);
+   chain->sync_wrapper = wl_proxy_create_wrapper(surface->sync);
+   if (!chain->surface_wrapper || !chain->sync_wrapper)
+      goto fail;
+   wl_proxy_set_queue((struct wl_proxy *)chain->surface_wrapper, chain->queue);
+   wl_proxy_set_queue((struct wl_proxy *)chain->sync_wrapper, chain->queue);
+   if (pthread_create(&chain->thread, NULL, present_thread, chain))
+      goto fail;
+   return VK_SUCCESS;
+
+fail:
+   finish_present_queue(chain);
+   return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static void
+retire_chain(struct pie_chain *chain)
+{
+   if (chain->retired)
+      return;
+   chain->retired = true;
+   pthread_cond_signal(&chain->work);
+   pthread_mutex_unlock(&chain->surface->lock);
+   pthread_join(chain->thread, NULL);
+   pthread_mutex_lock(&chain->surface->lock);
+   finish_present_queue(chain);
+}
+
+static VkResult
+chain_destroy(struct wsi_swapchain *base, const VkAllocationCallbacks *alloc)
+{
+   struct pie_chain *chain = (void *)base;
+   pthread_mutex_lock(&chain->surface->lock);
+   retire_chain(chain);
+   wl_list_remove(&chain->link);
+   surface_release_sync(chain->surface);
+   for (uint32_t i = 0; i < base->image_count; i++)
+      image_finish(chain, &chain->images[i]);
+   vk_free(&base->alloc, chain->images);
+   wsi_swapchain_finish(base);
+   pthread_mutex_unlock(&chain->surface->lock);
+   vk_free(alloc, chain);
+   return VK_SUCCESS;
+}
+
+static VkResult
+surface_support(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                   uint32_t queue, VkBool32 *supported)
+{
+   struct pie_surface *surface = to_surface(base);
+   pthread_mutex_lock(&surface->lock);
+   VkResult result = surface_prepare(surface);
+   *supported = result == VK_SUCCESS && queue < wsi->queue_family_count &&
+                (wsi->queue_supports_blit & BITFIELD64_BIT(queue));
+   pthread_mutex_unlock(&surface->lock);
+   return result;
+}
+
+static VkResult
+surface_capabilities(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                        const void *info_next, VkSurfaceCapabilities2KHR *caps)
+{
+   struct pie_surface *surface = to_surface(base);
+   pthread_mutex_lock(&surface->lock);
+   VkResult result = surface_prepare(surface);
+   uint32_t formats = surface->formats;
+   pthread_mutex_unlock(&surface->lock);
+   if (result != VK_SUCCESS)
+      return result;
+   caps->surfaceCapabilities = (VkSurfaceCapabilitiesKHR) {
+      .minImageCount = 3, .maxImageCount = PIE_MAX_IMAGES,
+      .currentExtent = { UINT32_MAX, UINT32_MAX },
+      .minImageExtent = { 1, 1 },
+      .maxImageExtent = { wsi->maxImageDimension2D, wsi->maxImageDimension2D },
+      .maxImageArrayLayers = 1,
+      .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .supportedCompositeAlpha =
+         ((formats & PIE_FORMAT_XRGB) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : 0) |
+         ((formats & PIE_FORMAT_ARGB) ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : 0),
+      .supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+         VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkSurfaceProtectedCapabilitiesKHR *protected =
+      vk_find_struct(caps->pNext, SURFACE_PROTECTED_CAPABILITIES_KHR);
+   if (protected)
+      protected->supportsProtected = VK_FALSE;
+   return VK_SUCCESS;
+}
+
+static VkResult
+surface_formats(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                   uint32_t *count, VkSurfaceFormatKHR *formats)
+{
+   struct pie_surface *surface = to_surface(base);
+   pthread_mutex_lock(&surface->lock);
+   VkResult result = surface_prepare(surface);
+   pthread_mutex_unlock(&surface->lock);
+   if (result != VK_SUCCESS)
+      return result;
+   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, formats, count);
+   const VkFormat choices[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+   for (unsigned i = 0; i < ARRAY_SIZE(choices); i++) {
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, format) {
+         *format = (VkSurfaceFormatKHR) { choices[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+      }
+   }
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+surface_formats2(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                    const void *info_next, uint32_t *count, VkSurfaceFormat2KHR *formats)
+{
+   VkSurfaceFormatKHR choices[2];
+   uint32_t n = ARRAY_SIZE(choices);
+   VkResult result = surface_formats(base, wsi, &n, choices);
+   if (result != VK_SUCCESS)
+      return result;
+   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, formats, count);
+   for (uint32_t i = 0; i < n; i++) {
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, format) {
+         format->surfaceFormat = choices[i];
+      }
+   }
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+surface_modes(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                 uint32_t *count, VkPresentModeKHR *modes)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, modes, count);
+   vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
+      *mode = VK_PRESENT_MODE_FIFO_KHR;
+   }
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+surface_rectangles(VkIcdSurfaceBase *base, struct wsi_device *wsi,
+                      uint32_t *count, VkRect2D *rectangles)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, rectangles, count);
+   vk_outarray_append_typed(VkRect2D, &out, rectangle) {
+      *rectangle = (VkRect2D) { .extent = { UINT32_MAX, UINT32_MAX } };
+   }
+   return vk_outarray_status(&out);
+}
+
+static VkResult
+surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device *wsi,
+                        const VkSwapchainCreateInfoKHR *create,
+                        const VkAllocationCallbacks *alloc,
+                        struct wsi_swapchain **out)
+{
+   struct pie_surface *surface = to_surface(base);
+   if ((create->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
+        create->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
+       create->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (create->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+       create->minImageCount < 3 || create->minImageCount > PIE_MAX_IMAGES ||
+       create->imageArrayLayers != 1 || create->flags ||
+       !create->imageExtent.width || !create->imageExtent.height)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   pthread_mutex_lock(&surface->lock);
+   if (create->oldSwapchain) {
+      VK_FROM_HANDLE(wsi_swapchain, old, create->oldSwapchain);
+      retire_chain((struct pie_chain *)old);
+   }
+   VkResult result = pie_drm_device_error() ? VK_ERROR_DEVICE_LOST : surface_prepare(surface);
+   if (result != VK_SUCCESS)
+      goto done;
+   result = surface_dispatch(surface, 0);
+   if (result != VK_SUCCESS)
+      goto done;
+   if (!surface->sync) {
+      surface->sync = pie_iosurface_manager_v1_get_surface(surface->manager,
+                                                            surface->surface_wrapper);
+      if (!surface->sync) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto done;
+      }
+   }
+   const uint32_t format = create->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ?
+                          DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
+   if (!(surface->formats & format_bit(format))) {
+      result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+      goto done;
+   }
+   uint64_t now = os_time_get_nano();
+   bool scanout = surface_scanout(surface, format, now);
+   for (unsigned attempt = 0; attempt < 2; attempt++) {
+      struct pie_chain *chain = vk_zalloc(alloc, sizeof(*chain), 8,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!chain) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto done;
+      }
+      chain->surface = surface;
+      chain->format = format;
+      chain->scanout = scanout;
+      wl_list_init(&chain->link);
+      const struct wsi_base_image_params params = { .image_type = WSI_IMAGE_TYPE_PIE };
+      result = wsi_swapchain_init(wsi, &chain->base, device, create, &params, alloc);
+      if (result != VK_SUCCESS) {
+         vk_free(alloc, chain);
+         goto done;
+      }
+      chain->base.image_count = create->minImageCount;
+      chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+      chain->base.destroy = chain_destroy;
+      chain->base.get_wsi_image = chain_image;
+      chain->base.acquire_next_image = chain_acquire;
+      chain->base.release_images = chain_release_images;
+      chain->base.queue_present = chain_present;
+      chain->images = vk_zalloc(alloc, sizeof(*chain->images) * chain->base.image_count, 8,
+                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!chain->images) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      } else {
+         for (uint32_t i = 0; i < chain->base.image_count; i++) {
+            result = image_init(chain, &chain->images[i]);
+            if (result != VK_SUCCESS)
+               break;
+         }
+      }
+      if (result == VK_SUCCESS &&
+          wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0)
+         result = VK_ERROR_SURFACE_LOST_KHR;
+      if (result == VK_SUCCESS)
+         result = start_present_thread(chain);
+      if (result == VK_SUCCESS) {
+         if (chain->scanout)
+            pie_wsi_scanout_retry_reset(&surface->scanout_retry);
+         chain->suboptimal = chain->scanout != surface_scanout(surface, chain->format, now);
+         wl_list_insert(&surface->chains, &chain->link);
+         *out = &chain->base;
+         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s linear scanout=%u cached=%u images=%u FIFO",
+            create->imageExtent.width, create->imageExtent.height,
+            format == DRM_FORMAT_XRGB8888 ? "XRGB8888" : "ARGB8888",
+            chain->scanout, !chain->scanout, chain->base.image_count);
+         goto done;
+      }
+      if (chain->images) {
+         for (uint32_t i = 0; i < chain->base.image_count; i++)
+            image_finish(chain, &chain->images[i]);
+      }
+      vk_free(alloc, chain->images);
+      wsi_swapchain_finish(&chain->base);
+      vk_free(alloc, chain);
+      if (!scanout || result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+         goto done;
+      uint64_t retry = pie_wsi_scanout_retry_failed(&surface->scanout_retry, now);
+      scanout = false;
+      if (retry)
+         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces, retry in %llu s",
+                   (unsigned long long)(retry / 1000000000ULL));
+      else
+         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces until scan-out is offered again");
+   }
+done:
+   surface_release_sync(surface);
+   pthread_mutex_unlock(&surface->lock);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wsi_CreateWaylandSurfaceKHR(VkInstance instance_handle,
+                              const VkWaylandSurfaceCreateInfoKHR *create,
+                              const VkAllocationCallbacks *alloc, VkSurfaceKHR *out)
+{
+   VK_FROM_HANDLE(vk_instance, instance, instance_handle);
+   struct pie_surface *surface = vk_zalloc2(&instance->alloc, alloc, sizeof(*surface),
+                                              8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!surface)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   surface->base = (VkIcdSurfaceWayland) {
+      .base.platform = VK_ICD_WSI_PLATFORM_WAYLAND,
+      .display = create->display, .surface = create->surface,
+   };
+   wl_list_init(&surface->chains);
+   if (pthread_mutex_init(&surface->lock, NULL)) {
+      vk_free2(&instance->alloc, alloc, surface);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   *out = VkIcdSurfaceBase_to_handle(&surface->base.base);
+   return VK_SUCCESS;
+}
+
+void
+wsi_wl_surface_destroy(VkIcdSurfaceBase *base, VkInstance instance_handle,
+                         const VkAllocationCallbacks *alloc)
+{
+   VK_FROM_HANDLE(vk_instance, instance, instance_handle);
+   struct pie_surface *surface = to_surface(base);
+   surface_finish(surface);
+   pthread_mutex_destroy(&surface->lock);
+   vk_free2(&instance->alloc, alloc, surface);
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL
+wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physical,
+                                                    uint32_t queue,
+                                                    struct wl_display *display)
+{
+   VK_FROM_HANDLE(vk_physical_device, device, physical);
+   struct wsi_device *wsi = device->wsi_device;
+   if (queue >= wsi->queue_family_count ||
+       !(wsi->queue_supports_blit & BITFIELD64_BIT(queue)))
+      return VK_FALSE;
+   struct pie_surface surface = { .base.display = display };
+   wl_list_init(&surface.chains);
+   VkResult result = surface_prepare(&surface);
+   surface_finish(&surface);
+   return result == VK_SUCCESS;
+}
+
+VkResult
+wsi_wl_init_wsi(struct wsi_device *wsi, const VkAllocationCallbacks *alloc,
+                  VkPhysicalDevice physical)
+{
+   struct wsi_interface *interface = vk_zalloc(alloc, sizeof(*interface), 8,
+                                                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+   if (!interface)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   *interface = (struct wsi_interface) {
+      .get_support = surface_support,
+      .get_capabilities2 = surface_capabilities,
+      .get_formats = surface_formats,
+      .get_formats2 = surface_formats2,
+      .get_present_modes = surface_modes,
+      .get_present_rectangles = surface_rectangles,
+      .create_swapchain = surface_create_chain,
+   };
+   wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND] = interface;
+   return VK_SUCCESS;
+}
+
+void
+wsi_wl_finish_wsi(struct wsi_device *wsi, const VkAllocationCallbacks *alloc)
+{
+   vk_free(alloc, wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND]);
+   wsi->wsi[VK_ICD_WSI_PLATFORM_WAYLAND] = NULL;
+}

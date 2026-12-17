@@ -3803,6 +3803,35 @@ Files: src/util/u_mm.c
 Copyright: 1999 Wittawat Yamwong
 License: MIT-Wittawat-Yamwong
 
+Files: debian/src/pie/libdrm/xf86drm.h
+Copyright: 1999, 2000 Precision Insight, Inc., Cedar Park, Texas.
+ 2000 VA Linux Systems, Inc., Sunnyvale, California.
+License: MIT-Precision-Insight
+
+Files: debian/src/pie/libdrm/xf86drmMode.h
+Copyright: 2007-2008 Tungsten Graphics, Inc., Cedar Park, Texas.
+ 2007-2008 Dave Airlie <airlied@linux.ie>
+ 2007-2008 Jakob Bornecrantz <wallbraker@gmail.com>
+License: MIT
+
+Files: debian/src/pie/meson.build
+ debian/src/pie/pie_drm.c
+ debian/src/pie/pie_drm.h
+ debian/src/pie/pie_gpu.c
+ debian/src/pie/pie_gpu.h
+ debian/src/pie/pie_gpu_import.h
+ debian/src/pie/pie_protocol.h
+ debian/src/pie/pie_sync.c
+ debian/src/pie/pie_sync.h
+ debian/src/pie/pie_sync_observe.c
+ debian/src/pie/pie_sync_observe.h
+ debian/src/pie/pie_wsi.h
+ debian/src/pie/pie_wsi_feedback.h
+ debian/src/pie/pie_wsi_memory.h
+ debian/src/pie/pie_wsi_wayland.c
+Copyright: 2026 The Blueberry Pie OS Authors
+License: MIT
+
 Files: debian/patches/0001-build-profiles.patch
 Copyright: 2017 Eric Engestrom
  2017 Intel Corporation
@@ -3820,41 +3849,29 @@ Copyright: 2017 Eric Engestrom
  2026 The Blueberry Pie OS Authors
 License: MIT
 
-Files: debian/patches/0002-libdrm-api.patch
-Copyright: 1999, 2000 Precision Insight, Inc., Cedar Park, Texas.
- 2000 VA Linux Systems, Inc., Sunnyvale, California.
-License: MIT-Precision-Insight
-
-Files: debian/patches/0003-libdrm-mode.patch
-Copyright: 2007-2008 Dave Airlie <airlied@linux.ie>
- 2007-2008 Jakob Bornecrantz <wallbraker@gmail.com>
- 2007-2008 Tungsten Graphics, Inc., Cedar Park, Texas.
-License: MIT
-
-Files: debian/patches/0004-pie-transport.patch
-Copyright: 2026 The Blueberry Pie OS Authors
-License: MIT
-
-Files: debian/patches/0005-native-cache.patch
+Files: debian/patches/0002-native-cache.patch
 Copyright: 2025 Collabora Ltd.
  2025 Collabora Ltd. and Igalia S.L.
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
-Files: debian/patches/0006-vulkan-runtime.patch
+Files: debian/patches/0003-vulkan-runtime.patch
 Copyright: 2023 Collabora, Ltd.
  2021 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
-Files: debian/patches/0007-v3dv.patch
+Files: debian/patches/0004-v3dv.patch
 Copyright: 2019 Raspberry Pi Ltd
+ 2026 Raspberry Pi Ltd
  2020 Raspberry Pi Ltd
+ 2014-2017 Broadcom
  2015 Intel Corporation
+ 2021 Raspberry Pi Ltd
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
-Files: debian/patches/0008-panvk.patch
+Files: debian/patches/0005-panvk.patch
 Copyright: 2023 Collabora
  2023 Collabora, Ltd.
  2026 Arm Ltd.
@@ -3872,17 +3889,17 @@ Copyright: 2023 Collabora
  2026 The Blueberry Pie OS Authors
 License: MIT
 
-Files: debian/patches/0009-wayland-protocol.patch
+Files: debian/patches/0006-wayland-protocol.patch
 Copyright: 2017 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT
 
-Files: debian/patches/0010-wayland-wsi.patch
+Files: debian/patches/0007-wayland-wsi.patch
 Copyright: 2017 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
-Files: debian/patches/0011-vulkan-dispatch.patch
+Files: debian/patches/0008-vulkan-dispatch.patch
 Copyright: 2020 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-VMware

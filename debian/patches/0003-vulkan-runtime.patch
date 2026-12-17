@@ -1,9 +1,10 @@
 Description: Track native synchronization and image modifiers in Vulkan
  Also include the Android native buffer header only on Android, and give the EXT
  cooperative matrix features their own names.
+ Check the PIE GPU session before submitting work.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-13
+Last-Update: 2026-12-15
 ---
 --- a/src/vulkan/runtime/vk_android.h
 +++ b/src/vulkan/runtime/vk_android.h
@@ -168,15 +169,21 @@ Last-Update: 2026-12-13
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
-@@ -20,6 +20,7 @@
+@@ -20,8 +20,13 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-15: Report GPU session errors before queue submission. */
 +/* Modified 2026-12-13: Report failed PIE submissions to timeline waiters. */
 
  #include "vk_queue.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#endif
 
-@@ -649,8 +650,13 @@
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_debug.h"
+@@ -649,8 +654,13 @@
        vk_queue_unlock(queue);
     }
 
@@ -191,6 +198,17 @@ Last-Update: 2026-12-13
 
     if (submit->_signal_points) {
        for (uint32_t i = 0; i < submit->signal_count; i++) {
+@@ -1283,6 +1293,10 @@
+
+    if (vk_device_is_lost(queue->base.device))
+       return VK_ERROR_DEVICE_LOST;
++#ifdef HAVE_PIE_GPU
++   if (pie_drm_device_error())
++      return vk_device_set_lost(queue->base.device, "GPU session failed before submit");
++#endif
+
+    if (submitCount == 0) {
+       if (fence == NULL) {
 --- a/src/vulkan/runtime/vk_semaphore.c
 +++ b/src/vulkan/runtime/vk_semaphore.c
 @@ -20,6 +20,7 @@

@@ -1,3 +1,23 @@
+mesa (26.2.5+ds1-2) blueberry-pie-os; urgency=medium
+
+  * Grow the GPU buffer table to the session limit.
+  * Report 4096 Vulkan allocations for sessions with 16384 buffers.
+  * Report device memory exhaustion while recording V3DV commands.
+  * Queue Wayland presents on a thread per swapchain.
+    Commit frames only after successful rendering.
+  * Wait for the oldest GPU job when the session fills.
+    Limit submit retries to 20 seconds between job retirements.
+    Preserve submit errors in V3DV diagnostics.
+  * Keep GPU error checks independent of buffer waits.
+  * Keep submits and sync waits tied to their original GPU session.
+  * Use VkPresentRegionKHR to set Wayland damage.
+  * Grow merged sync payloads past 64 points as needed.
+  * Reset the V3DV push constant offset for each new uniform buffer.
+    Check that the next write fits before advancing the offset.
+  * Check the GPU session before submitting work to a Vulkan queue.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 00:00:00 +0000
+
 mesa (26.2.5+ds1-1) blueberry-pie-os; urgency=medium
 
   * Mesa 26.2.5
