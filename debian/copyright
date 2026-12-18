@@ -3803,6 +3803,29 @@ Files: src/util/u_mm.c
 Copyright: 1999 Wittawat Yamwong
 License: MIT-Wittawat-Yamwong
 
+Files: debian/src/pie/iosurface.xml
+ debian/src/pie/meson.build
+ debian/src/pie/pie_drm.c
+ debian/src/pie/pie_drm.h
+ debian/src/pie/pie_gpu.c
+ debian/src/pie/pie_gpu.h
+ debian/src/pie/pie_gpu_import.h
+ debian/src/pie/pie_iosurface.h
+ debian/src/pie/pie_protocol.h
+ debian/src/pie/pie_sync.c
+ debian/src/pie/pie_sync.h
+ debian/src/pie/pie_sync_observe.c
+ debian/src/pie/pie_sync_observe.h
+ debian/src/pie/pie_vk_sync.c
+ debian/src/pie/pie_vk_sync.h
+ debian/src/pie/pie_wsi.h
+ debian/src/pie/pie_wsi_feedback.h
+ debian/src/pie/pie_wsi_wayland.c
+ debian/src/pie/vulkan/vulkan_pie.h
+ debian/src/tests/iosurface.c
+Copyright: 2026 The Blueberry Pie OS Authors
+License: MIT
+
 Files: debian/src/pie/libdrm/xf86drm.h
 Copyright: 1999, 2000 Precision Insight, Inc., Cedar Park, Texas.
  2000 VA Linux Systems, Inc., Sunnyvale, California.
@@ -3812,24 +3835,6 @@ Files: debian/src/pie/libdrm/xf86drmMode.h
 Copyright: 2007-2008 Tungsten Graphics, Inc., Cedar Park, Texas.
  2007-2008 Dave Airlie <airlied@linux.ie>
  2007-2008 Jakob Bornecrantz <wallbraker@gmail.com>
-License: MIT
-
-Files: debian/src/pie/meson.build
- debian/src/pie/pie_drm.c
- debian/src/pie/pie_drm.h
- debian/src/pie/pie_gpu.c
- debian/src/pie/pie_gpu.h
- debian/src/pie/pie_gpu_import.h
- debian/src/pie/pie_protocol.h
- debian/src/pie/pie_sync.c
- debian/src/pie/pie_sync.h
- debian/src/pie/pie_sync_observe.c
- debian/src/pie/pie_sync_observe.h
- debian/src/pie/pie_wsi.h
- debian/src/pie/pie_wsi_feedback.h
- debian/src/pie/pie_wsi_memory.h
- debian/src/pie/pie_wsi_wayland.c
-Copyright: 2026 The Blueberry Pie OS Authors
 License: MIT
 
 Files: debian/patches/0001-build-profiles.patch
@@ -3903,6 +3908,29 @@ Files: debian/patches/0008-vulkan-dispatch.patch
 Copyright: 2020 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-VMware
+
+Files: debian/patches/0009-iosurface.patch
+Copyright: 2023 Collabora, Ltd.
+ 2018-2019 Alyssa Rosenzweig
+ 2019-2022 Collabora, Ltd.
+ 2019-2025 Collabora, Ltd.
+ 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2021 Collabora Ltd.
+ 2025 Arm Ltd.
+ 2026 Google LLC
+ 2017 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0010-iosurface-v3dv-runtime.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2026 Raspberry Pi Ltd
+ 2020 Intel Corporation
+ 2021 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
 
 License: Apache-2.0
  Apache License

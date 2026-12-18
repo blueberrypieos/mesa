@@ -1,0 +1,12 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright 2026 The Blueberry Pie OS Authors -->
+<registry>
+  <extensions>
+    <extension name="VK_PIE_iosurface" number="1000001" type="device" supported="vulkan" depends="VK_VERSION_1_2,VK_KHR_external_memory+VK_KHR_dedicated_allocation+VK_KHR_timeline_semaphore">
+      <require>
+        <enum value="1" name="VK_PIE_IOSURFACE_SPEC_VERSION"/>
+        <enum value="&quot;VK_PIE_iosurface&quot;" name="VK_PIE_IOSURFACE_EXTENSION_NAME"/>
+      </require>
+    </extension>
+  </extensions>
+</registry>

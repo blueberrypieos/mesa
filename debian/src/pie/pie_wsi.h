@@ -5,6 +5,8 @@
 
 #include <vulkan/vulkan_core.h>
 
+extern const VkBaseInStructure pie_wsi_import;
+
 struct wsi_swapchain;
 struct wsi_image_info;
 

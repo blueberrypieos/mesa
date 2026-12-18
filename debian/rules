@@ -80,7 +80,11 @@ $(OBJ)/target/build.ninja: $(OBJ)/helpers.ini $(MESON_CROSS) | $(OBJ)/target/inc
 		-Dpie-native=true -Dplatforms=wayland -Dvulkan-drivers=broadcom,panfrost \
 		-Dtools=[] -Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled -Dspirv-tools=disabled
 
-install: $(OBJ)/target/build.ninja
+$(OBJ)/iosurface-test: debian/src/tests/iosurface.c debian/src/pie/vulkan/vulkan_pie.h | $(OBJ)
+	$(CC) $(BASE_CFLAGS) -Idebian/src/pie $< $(BASE_LDFLAGS) -framework IOSurface -framework CoreFoundation -o $@
+
+install: $(OBJ)/target/build.ninja $(OBJ)/iosurface-test
+	install -Dm644 debian/src/pie/vulkan/vulkan_pie.h $(ROOT)/usr/include/vulkan/vulkan_pie.h
 	ninja -C $(OBJ)/target -j$(MESA_JOBS) -k 0 $(ICDS)
 	set -e; for driver in $(DRIVERS); do \
 		dir=$(OBJ)/target/src/$$driver/vulkan; \

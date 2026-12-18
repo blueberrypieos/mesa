@@ -33,3 +33,11 @@ Description: native Vulkan drivers for PIE
  upstream virtual sizes and allocate resident backing on demand.
  Wayland swapchains share linear IOSurfaces and timeline points.
  Offscreen rendering is also supported.
+
+Package: mesa-vulkan-drivers-dev
+Architecture: darwin-arm64
+Depends: mesa-vulkan-drivers (= ${binary:Version}), pieosurfaceframework-dev (>= 1),
+ vulkan-headers (>= 1.4.363.0+ds1-1)
+Description: Vulkan IOSurface extension header for PIE
+ Use VK_PIE_iosurface to share dedicated image memory and timeline
+ semaphores with the native Vulkan drivers.

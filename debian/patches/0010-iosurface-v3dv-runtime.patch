@@ -1,0 +1,1199 @@
+Description: Import dedicated IOSurfaces and timeline semaphores in V3DV and the Vulkan runtime on PIE
+ Check image layouts in V3DV. Allow CPU mapping.
+ Serialize shared handles and track mapping references per allocation.
+ Signal shared timelines after the queue completes rendering.
+ Retire submissions on device loss and bound native wait intervals.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -20,13 +20,14 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Validate IOSurface imports and track CPU maps. */
+ /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
+ /* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
+
+ #include <assert.h>
+ #ifdef HAVE_PIE_GPU
+ #include "pie_drm.h"
+-#include "pie_wsi_memory.h"
++#include "pie_iosurface.h"
+ #else
+ #define pie_drm_close close
+ #endif
+@@ -181,6 +182,9 @@ get_device_extensions(const struct v3dv_
+ #endif
+
+    *ext = (struct vk_device_extension_table) {
++#ifdef HAVE_PIE_GPU
++      .PIE_iosurface = true,
++#endif
+       .KHR_8bit_storage                     = true,
+       .KHR_16bit_storage                    = true,
+       .KHR_bind_memory2                     = true,
+@@ -801,6 +805,7 @@ physical_device_finish(struct v3dv_physi
+    v3d_compiler_free(device->compiler);
+
+    util_sparse_array_finish(&device->bo_map);
++   simple_mtx_destroy(&device->bo_table_lock);
+
+    if (device->perfcntr)
+       v3d_perfcntrs_fini(device->perfcntr);
+@@ -1620,6 +1625,7 @@ create_physical_device(struct v3dv_insta
+       goto fail;
+    }
+
++   simple_mtx_init(&device->bo_table_lock, mtx_plain);
+    mtx_init(&device->mutex, mtx_plain);
+
+    list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+@@ -2304,8 +2310,10 @@ device_free(struct v3dv_device *device,
+ static void
+ device_unmap(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
+-   assert(mem && mem->bo->map && mem->bo->map_size > 0);
+-   v3dv_bo_unmap(device, mem->bo);
++   if (mem->mapped) {
++      v3dv_bo_unmap(device, mem->bo);
++      mem->mapped = false;
++   }
+ }
+
+ static VkResult
+@@ -2313,55 +2321,45 @@ device_map(struct v3dv_device *device, s
+ {
+    assert(mem && mem->bo);
+
+-   /* From the spec:
+-    *
+-    *   "After a successful call to vkMapMemory the memory object memory is
+-    *   considered to be currently host mapped. It is an application error to
+-    *   call vkMapMemory on a memory object that is already host mapped."
+-    *
+-    * We are not concerned with this ourselves (validation layers should
+-    * catch these errors and warn users), however, the driver may internally
+-    * map things (for example for debug CLIF dumps or some CPU-side operations)
+-    * so by the time the user calls here the buffer might already been mapped
+-    * internally by the driver.
+-    */
+-   if (mem->bo->map) {
+-      assert(mem->bo->map_size == mem->bo->size);
+-      return VK_SUCCESS;
+-   }
+-
+-   bool ok = v3dv_bo_map(device, mem->bo, mem->bo->size);
+-   if (!ok)
++   if (mem->mapped || !v3dv_bo_map(device, mem->bo, mem->bo->size))
+       return VK_ERROR_MEMORY_MAP_FAILED;
+
++   mem->mapped = true;
+    return VK_SUCCESS;
+ }
+
+ #ifdef HAVE_PIE_GPU
+ static VkResult
+ device_import_iosurface(struct v3dv_device *device, IOSurfaceRef surface,
+-                           uint64_t size, struct v3dv_bo **bo)
++                        struct v3dv_bo **bo)
+ {
++   struct v3dv_physical_device *pdevice = device->pdevice;
+    uint32_t handle;
+    uint64_t address, actual;
+-   int context = device->pdevice->render_fd;
+-   if (!surface || IOSurfaceGetAllocSize(surface) < size)
+-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-   if (pie_drm_surface_import(context, surface, &handle, &address, &actual))
+-      return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+-                             : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-   *bo = v3dv_device_lookup_bo(device->pdevice, handle);
+-   if (!*bo) {
++   int context = pdevice->render_fd;
++   VkResult result = VK_SUCCESS;
++
++   simple_mtx_lock(&pdevice->bo_table_lock);
++   if (pie_drm_surface_import(context, surface, &handle, &address, &actual)) {
++      result = errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
++                               : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   } else if (actual > UINT32_MAX || address > UINT32_MAX) {
+       drmCloseBufferHandle(context, handle);
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   }
+-   if ((*bo)->refcnt == 0) {
+-      v3dv_bo_init_import(*bo, handle, actual, address, false);
++      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    } else {
+-      p_atomic_inc(&(*bo)->refcnt);
+-      drmCloseBufferHandle(context, handle);
++      *bo = v3dv_device_lookup_bo(pdevice, handle);
++      if (!*bo) {
++         drmCloseBufferHandle(context, handle);
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      } else if (p_atomic_read(&(*bo)->refcnt) == 0) {
++         v3dv_bo_init_import(*bo, handle, actual, address, false);
++      } else {
++         p_atomic_inc(&(*bo)->refcnt);
++         drmCloseBufferHandle(context, handle);
++      }
+    }
+-   return VK_SUCCESS;
++   simple_mtx_unlock(&pdevice->bo_table_lock);
++   return result;
+ }
+ #endif
+
+@@ -2383,27 +2381,33 @@ device_import_bo(struct v3dv_device *dev
+
+    int ret;
+    uint32_t handle;
++   simple_mtx_lock(&device->pdevice->bo_table_lock);
+    ret = drmPrimeFDToHandle(render_fd, fd, &handle);
+    if (ret)
+-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      goto fail_import;
+
+    struct drm_v3d_get_bo_offset get_offset = {
+       .handle = handle,
+    };
+    ret = v3d_ioctl(render_fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &get_offset);
+    if (ret)
+-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      goto fail_import;
+    assert(get_offset.offset != 0);
+
+    *bo = v3dv_device_lookup_bo(device->pdevice, handle);
+    assert(*bo);
+
+-   if ((*bo)->refcnt == 0)
++   if (p_atomic_read(&(*bo)->refcnt) == 0)
+       v3dv_bo_init_import(*bo, handle, size, get_offset.offset, false);
+    else
+       p_atomic_inc(&(*bo)->refcnt);
+
++   simple_mtx_unlock(&device->pdevice->bo_table_lock);
+    return VK_SUCCESS;
++
++fail_import:
++   simple_mtx_unlock(&device->pdevice->bo_table_lock);
++   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ }
+
+ static VkResult
+@@ -2485,8 +2489,7 @@ free_memory(struct v3dv_device *device,
+    if (mem == NULL)
+       return;
+
+-   if (mem->bo->map)
+-      device_unmap(device, mem);
++   device_unmap(device, mem);
+
+    if (mem->is_for_device_address) {
+       mtx_lock(&device->queue_mutex);
+@@ -2521,6 +2524,14 @@ v3dv_AllocateMemory(VkDevice _device,
+
+    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+
++#ifdef HAVE_PIE_GPU
++   const VkImportMemoryIOSurfaceInfoPIE *pie_info =
++      pie_find_import_memory(pAllocateInfo->pNext);
++   if (pie_info &&
++       pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++#endif
++
+    const VkDeviceSize alloc_size = align64(pAllocateInfo->allocationSize, 4096);
+    /* Our memory requirements pad TRANSFER_SRC resources with
+     * V3D_TFU_READAHEAD_SIZE (and UBO/SSBO with 4 bytes for ldunifa), so
+@@ -2583,12 +2594,11 @@ v3dv_AllocateMemory(VkDevice _device,
+    }
+
+    VkResult result;
++   int imported_fd = -1;
+
+ #ifdef HAVE_PIE_GPU
+-   const struct pie_import_memory_info *pie_info = pie_find_import_memory(pAllocateInfo->pNext);
+    if (pie_info) {
+-      result = device_import_iosurface(device, pie_info->surface,
+-                                         pAllocateInfo->allocationSize, &mem->bo);
++      result = device_import_iosurface(device, pie_info->ioSurface, &mem->bo);
+    } else
+ #endif
+    if (wsi_info) {
+@@ -2599,7 +2609,7 @@ v3dv_AllocateMemory(VkDevice _device,
+       result = device_import_bo(device, pAllocator,
+                                 fd_info->fd, pAllocateInfo->allocationSize, &mem->bo);
+       if (result == VK_SUCCESS)
+-         close(fd_info->fd);
++         imported_fd = fd_info->fd;
+    } else if (mem->vk.ahardware_buffer) {
+ #if DETECT_OS_ANDROID
+       const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+@@ -2639,6 +2649,8 @@ v3dv_AllocateMemory(VkDevice _device,
+       device_add_device_address_bo(device, mem->bo);
+    }
+
++   if (imported_fd >= 0)
++      close(imported_fd);
+    *pMem = v3dv_device_memory_to_handle(mem);
+    return result;
+ }
+@@ -2719,7 +2731,7 @@ get_image_memory_requirements(struct v3d
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
+       .memoryTypeBits = 0x1,
+       .alignment = image->planes[0].alignment,
+-      .size = image->non_disjoint_size ? image->non_disjoint_size + readahead : 0
++      .size = image->non_disjoint_size ? (uint64_t)image->non_disjoint_size + readahead : 0
+    };
+
+    if (planeAspect != VK_IMAGE_ASPECT_NONE) {
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Use threaded submission for IOSurface timelines. */
+
+ #include "vk_device.h"
+
+@@ -231,6 +232,10 @@ vk_device_init(struct vk_device *device,
+
+    case VK_DEVICE_TIMELINE_MODE_EMULATED:
+       device->submit_mode = VK_QUEUE_SUBMIT_MODE_DEFERRED;
++#ifdef HAVE_PIE_GPU
++      if (device->enabled_extensions.PIE_iosurface)
++         device->submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
++#endif
+       break;
+
+    case VK_DEVICE_TIMELINE_MODE_ASSISTED:
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -20,12 +20,14 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Retire submissions and bridge IOSurface timelines. */
+ /* Modified 2026-12-15: Report GPU session errors before queue submission. */
+ /* Modified 2026-12-13: Report failed PIE submissions to timeline waiters. */
+
+ #include "vk_queue.h"
+ #ifdef HAVE_PIE_GPU
+ #include "pie_drm.h"
++#include "pie_vk_sync.h"
+ #endif
+
+ #include "util/perf/cpu_trace.h"
+@@ -63,8 +65,6 @@ vk_queue_init(struct vk_queue *queue, st
+
+    simple_mtx_init(&queue->lock, mtx_plain);
+
+-   list_addtail(&queue->link, &device->queues);
+-
+    queue->flags = pCreateInfo->flags;
+    queue->queue_family_index = pCreateInfo->queueFamilyIndex;
+
+@@ -78,19 +78,19 @@ vk_queue_init(struct vk_queue *queue, st
+    list_inithead(&queue->submit.submits);
+
+    ret = mtx_init(&queue->submit.mutex, mtx_plain);
+-   if (ret == thrd_error) {
++   if (ret != thrd_success) {
+       result = vk_errorf(queue, VK_ERROR_UNKNOWN, "mtx_init failed");
+       goto fail_mutex;
+    }
+
+    ret = cnd_init(&queue->submit.push);
+-   if (ret == thrd_error) {
++   if (ret != thrd_success) {
+       result = vk_errorf(queue, VK_ERROR_UNKNOWN, "cnd_init failed");
+       goto fail_push;
+    }
+
+    ret = cnd_init(&queue->submit.pop);
+-   if (ret == thrd_error) {
++   if (ret != thrd_success) {
+       result = vk_errorf(queue, VK_ERROR_UNKNOWN, "cnd_init failed");
+       goto fail_pop;
+    }
+@@ -103,6 +103,7 @@ vk_queue_init(struct vk_queue *queue, st
+
+    queue->labels = UTIL_DYNARRAY_INIT;
+    queue->region_begin = true;
++   list_addtail(&queue->link, &device->queues);
+
+    return VK_SUCCESS;
+
+@@ -113,6 +114,8 @@ fail_pop:
+ fail_push:
+    mtx_destroy(&queue->submit.mutex);
+ fail_mutex:
++   simple_mtx_destroy(&queue->lock);
++   vk_object_base_finish(&queue->base);
+    return result;
+ }
+
+@@ -523,7 +526,8 @@ vk_queue_submits_merge(struct vk_queue *
+           first->_image_bind_entry_count + second->_image_bind_entry_count);
+
+    merged->_has_binary_permanent_semaphore_wait =
+-      first->_has_binary_permanent_semaphore_wait;
++      first->_has_binary_permanent_semaphore_wait ||
++      second->_has_binary_permanent_semaphore_wait;
+
+    typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
+    typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
+@@ -548,14 +552,22 @@ vk_queue_submits_merge(struct vk_queue *
+    return merged;
+ }
+
+-static void
++static VkResult
+ vk_queue_push_submit(struct vk_queue *queue,
+                      struct vk_queue_submit *submit)
+ {
+    mtx_lock(&queue->submit.mutex);
++   if (vk_device_is_lost_no_report(queue->base.device) ||
++       (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
++        !queue->submit.thread_run)) {
++      mtx_unlock(&queue->submit.mutex);
++      vk_queue_submit_destroy(queue, submit);
++      return VK_ERROR_DEVICE_LOST;
++   }
+    list_addtail(&submit->link, &queue->submit.submits);
+    cnd_signal(&queue->submit.push);
+    mtx_unlock(&queue->submit.mutex);
++   return VK_SUCCESS;
+ }
+
+ static VkResult
+@@ -565,20 +577,16 @@ vk_queue_drain(struct vk_queue *queue)
+
+    mtx_lock(&queue->submit.mutex);
+    while (!list_is_empty(&queue->submit.submits)) {
+-      if (vk_device_is_lost(queue->base.device)) {
+-         result = VK_ERROR_DEVICE_LOST;
+-         break;
+-      }
+-
+       int ret = cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+-      if (ret == thrd_error) {
++      if (ret != thrd_success) {
+          result = vk_queue_set_lost(queue, "cnd_wait failed");
+          break;
+       }
+    }
+    mtx_unlock(&queue->submit.mutex);
+
+-   return result;
++   return vk_device_is_lost_no_report(queue->base.device) ?
++          VK_ERROR_DEVICE_LOST : result;
+ }
+
+ static VkResult
+@@ -599,15 +607,17 @@ vk_queue_submit_final(struct vk_queue *q
+       if (wait_point != NULL)
+          submit->_wait_points[i] = wait_point;
+       if (unlikely(result != VK_SUCCESS))
+-         result = vk_queue_set_lost(queue, "Failed to unwrap sync wait");
++         return vk_queue_set_lost(queue, "Failed to unwrap sync wait");
+
+       if (submit->waits[i].sync == NULL) {
+          /* We are about to lose track of this wait, if it has a temporary
+           * or a wait point, we need to destroy it now, as
+           * vk_queue_submit_cleanup will not know about it
+           */
+-         if (submit->_wait_temps[i] != NULL)
++         if (submit->_wait_temps[i] != NULL) {
+             vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
++            submit->_wait_temps[i] = NULL;
++         }
+          continue;
+       }
+
+@@ -618,8 +628,11 @@ vk_queue_submit_final(struct vk_queue *q
+       if (wait_count < i) {
+          submit->waits[wait_count] = submit->waits[i];
+          submit->_wait_temps[wait_count] = submit->_wait_temps[i];
+-         if (submit->_wait_points)
++         submit->_wait_temps[i] = NULL;
++         if (submit->_wait_points) {
+             submit->_wait_points[wait_count] = submit->_wait_points[i];
++            submit->_wait_points[i] = NULL;
++         }
+       }
+       wait_count++;
+    }
+@@ -634,7 +647,7 @@ vk_queue_submit_final(struct vk_queue *q
+       if (signal_point != NULL)
+          submit->_signal_points[i] = signal_point;
+       if (unlikely(result != VK_SUCCESS))
+-         result = vk_queue_set_lost(queue, "Failed to unwrap sync signal");
++         return vk_queue_set_lost(queue, "Failed to unwrap sync signal");
+    }
+
+    /* For queues participating in emulation, redirect the submission to the
+@@ -739,25 +752,79 @@ done:
+    return result;
+ }
+
++#ifdef HAVE_PIE_GPU
++static const struct vk_sync_type *
++get_cpu_wait_type(struct vk_physical_device *pdevice);
++
++static VkResult
++pie_queue_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
++{
++   struct vk_device *device = queue->base.device;
++   uint32_t count = 0;
++   for (uint32_t i = 0; i < submit->wait_count; i++) {
++      if (submit->waits[i].sync->type == &pie_vk_sync_type)
++         continue;
++      submit->waits[count] = submit->waits[i];
++      submit->_wait_temps[count++] = submit->_wait_temps[i];
++   }
++   submit->wait_count = count;
++
++   struct vk_sync_signal *signals = submit->signals;
++   uint32_t signal_count = submit->signal_count;
++   for (uint32_t i = 0; i < signal_count; i++) {
++      if (signals[i].sync->type != &pie_vk_sync_type)
++         continue;
++
++      struct vk_sync_signal done = {
++         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++      };
++      VkResult result = vk_sync_create(device, get_cpu_wait_type(device->physical),
++                                       0, 0, &done.sync);
++      if (result != VK_SUCCESS)
++         return result;
++
++      submit->signals = &done;
++      submit->signal_count = 1;
++      result = vk_queue_submit_final(queue, submit);
++      submit->signals = signals;
++      submit->signal_count = signal_count;
++      if (result == VK_SUCCESS)
++         result = vk_sync_wait(device, done.sync, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++      vk_sync_destroy(device, done.sync);
++      if (result != VK_SUCCESS)
++         return result;
++
++      if (vk_device_is_lost_no_report(device))
++         return VK_ERROR_DEVICE_LOST;
++      return vk_sync_signal_many(device, signal_count, signals);
++   }
++   return vk_queue_submit_final(queue, submit);
++}
++#endif
++
+ static int
+ vk_queue_submit_thread_func(void *_data)
+ {
+    struct vk_queue *queue = _data;
+-   VkResult result;
++   VkResult result = VK_SUCCESS;
+
+    mtx_lock(&queue->submit.mutex);
+
+    while (queue->submit.thread_run) {
+       if (list_is_empty(&queue->submit.submits)) {
+          int ret = cnd_wait(&queue->submit.push, &queue->submit.mutex);
+-         if (ret == thrd_error) {
+-            mtx_unlock(&queue->submit.mutex);
+-            vk_queue_set_lost(queue, "cnd_wait failed");
+-            return 1;
++         if (ret != thrd_success) {
++            result = vk_queue_set_lost(queue, "cnd_wait failed");
++            break;
+          }
+          continue;
+       }
+
++      if (vk_device_is_lost_no_report(queue->base.device)) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++
+       struct vk_queue_submit *submit =
+          list_first_entry(&queue->submit.submits,
+                           struct vk_queue_submit, link);
+@@ -769,14 +836,20 @@ vk_queue_submit_thread_func(void *_data)
+                                  submit->wait_count, submit->waits,
+                                  VK_SYNC_WAIT_PENDING, UINT64_MAX);
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "Wait for time points failed");
+-         return 1;
++         result = vk_queue_set_lost(queue, "Wait for time points failed");
++         mtx_lock(&queue->submit.mutex);
++         break;
+       }
+
++#ifdef HAVE_PIE_GPU
++      result = pie_queue_submit(queue, submit);
++#else
+       result = vk_queue_submit_final(queue, submit);
++#endif
+       if (unlikely(result != VK_SUCCESS)) {
+-         vk_queue_set_lost(queue, "queue::driver_submit failed");
+-         return 1;
++         result = vk_queue_set_lost(queue, "queue::driver_submit failed");
++         mtx_lock(&queue->submit.mutex);
++         break;
+       }
+
+       /* Do all our cleanup of individual fences etc. outside the lock.
+@@ -797,8 +870,16 @@ vk_queue_submit_thread_func(void *_data)
+       cnd_broadcast(&queue->submit.pop);
+    }
+
++   queue->submit.thread_run = false;
++   while (!list_is_empty(&queue->submit.submits)) {
++      struct vk_queue_submit *submit =
++         list_first_entry(&queue->submit.submits, struct vk_queue_submit, link);
++      list_del(&submit->link);
++      vk_queue_submit_destroy(queue, submit);
++   }
++   cnd_broadcast(&queue->submit.pop);
+    mtx_unlock(&queue->submit.mutex);
+-   return 0;
++   return result != VK_SUCCESS;
+ }
+
+ static VkResult
+@@ -813,8 +894,10 @@ vk_queue_start_submit_thread(struct vk_q
+    ret = thrd_create(&queue->submit.thread,
+                      vk_queue_submit_thread_func,
+                      queue);
+-   if (ret == thrd_error)
++   if (ret != thrd_success) {
++      queue->submit.thread_run = false;
+       return vk_errorf(queue, VK_ERROR_UNKNOWN, "thrd_create failed");
++   }
+
+    return VK_SUCCESS;
+ }
+@@ -1144,7 +1227,9 @@ vk_queue_submit(struct vk_queue *queue,
+       return result;
+
+    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
+-      vk_queue_push_submit(queue, submit);
++      result = vk_queue_push_submit(queue, submit);
++      if (result != VK_SUCCESS)
++         return result;
+       return vk_device_flush(queue->base.device);
+
+    case VK_QUEUE_SUBMIT_MODE_THREADED:
+@@ -1152,9 +1237,7 @@ vk_queue_submit(struct vk_queue *queue,
+       if (unlikely(result != VK_SUCCESS))
+          goto fail;
+
+-      vk_queue_push_submit(queue, submit);
+-
+-      return VK_SUCCESS;
++      return vk_queue_push_submit(queue, submit);
+
+    case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
+       UNREACHABLE("Invalid vk_queue::submit.mode");
+@@ -1215,12 +1298,13 @@ vk_queue_signal_sync(struct vk_queue *qu
+       return result;
+
+    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
+-      vk_queue_push_submit(queue, submit);
++      result = vk_queue_push_submit(queue, submit);
++      if (result != VK_SUCCESS)
++         return result;
+       return vk_device_flush(queue->base.device);
+
+    case VK_QUEUE_SUBMIT_MODE_THREADED:
+-      vk_queue_push_submit(queue, submit);
+-      return VK_SUCCESS;
++      return vk_queue_push_submit(queue, submit);
+
+    case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
+       UNREACHABLE("Invalid vk_queue::submit.mode");
+@@ -1492,11 +1576,12 @@ vk_common_QueueWaitIdle(VkQueue _queue)
+       return result;
+
+    result = vk_queue_signal_sync(queue, sync, 0);
+-   if (unlikely(result != VK_SUCCESS))
+-      return result;
+-
+-   result = vk_sync_wait(queue->base.device, sync, 0,
+-                         VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++   if (likely(result == VK_SUCCESS)) {
++      result = vk_sync_wait(queue->base.device, sync, 0,
++                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++      if (result != VK_SUCCESS && queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
++         vk_queue_drain(queue);
++   }
+
+    vk_sync_destroy(queue->base.device, sync);
+
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Import IOSurface timeline semaphores. */
+ /* Modified 2026-12-13: Report observations after a failed semaphore wait. */
+
+ #include "vk_semaphore.h"
+@@ -38,6 +39,8 @@
+ #include "vk_log.h"
+ #ifdef HAVE_PIE_GPU
+ #include "pie_sync_observe.h"
++#include "pie_vk_sync.h"
++#include "pie_wsi.h"
+ #endif
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+@@ -161,6 +164,20 @@ vk_common_CreateSemaphore(VkDevice _devi
+
+    const struct vk_sync_type *sync_type =
+       get_semaphore_sync_type(device->physical, semaphore_type, handle_types);
++#ifdef HAVE_PIE_GPU
++   const VkImportSemaphoreIOSurfaceTimelineInfoPIE *pie =
++      __vk_find_struct((void *)pCreateInfo->pNext,
++                       VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_IOSURFACE_TIMELINE_INFO_PIE);
++   if (pie) {
++      if ((pie->pNext != &pie_wsi_import &&
++          (!device->enabled_extensions.PIE_iosurface ||
++           !device->enabled_features.timelineSemaphore)) ||
++          semaphore_type != VK_SEMAPHORE_TYPE_TIMELINE || initial_value || handle_types ||
++          !pie->timeline || CFGetTypeID(pie->timeline) != IOSurfaceTimelineGetTypeID())
++         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      sync_type = &pie_vk_sync_type;
++   }
++#endif
+    if (sync_type == NULL) {
+       /* We should always be able to get a semaphore type for internal */
+       assert(get_semaphore_sync_type(device->physical, semaphore_type, 0) != NULL);
+@@ -217,6 +234,12 @@ vk_common_CreateSemaphore(VkDevice _devi
+    }
+ #endif
+
++#ifdef HAVE_PIE_GPU
++   if (pie) {
++      struct pie_vk_sync *sync = (struct pie_vk_sync *)&semaphore->permanent;
++      sync->timeline = (IOSurfaceTimelineRef)CFRetain(pie->timeline);
++   }
++#endif
+    *pSemaphore = vk_semaphore_to_handle(semaphore);
+
+    return VK_SUCCESS;
+--- a/src/broadcom/vulkan/v3dv_bo.c
++++ b/src/broadcom/vulkan/v3dv_bo.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Share IOSurface BOs and track CPU maps. */
+ /* Modified 2026-12-15: Clear the mapping after a failed map. */
+ /* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
+
+@@ -129,12 +130,8 @@ bo_from_cache(struct v3dv_device *device
+ }
+
+ static bool
+-bo_free(struct v3dv_device *device,
+-        struct v3dv_bo *bo)
++bo_free_locked(struct v3dv_device *device, struct v3dv_bo *bo)
+ {
+-   if (!bo)
+-      return true;
+-
+    assert(p_atomic_read(&bo->refcnt) == 0);
+    assert(bo->map == NULL);
+
+@@ -158,6 +155,7 @@ bo_free(struct v3dv_device *device,
+     * otherwise there is a chance the application creates another BO in a
+     * different thread and gets the same array entry, causing a race.
+     */
++   simple_mtx_destroy(&bo->map_lock);
+    memset(bo, 0, sizeof(*bo));
+
+    struct drm_gem_close c;
+@@ -170,6 +168,15 @@ bo_free(struct v3dv_device *device,
+    return ret == 0;
+ }
+
++static bool
++bo_free(struct v3dv_device *device, struct v3dv_bo *bo)
++{
++   simple_mtx_lock(&device->pdevice->bo_table_lock);
++   bool ok = bo_free_locked(device, bo);
++   simple_mtx_unlock(&device->pdevice->bo_table_lock);
++   return ok;
++}
++
+ static void
+ bo_cache_free_all(struct v3dv_device *device,
+                        bool with_lock)
+@@ -201,6 +208,8 @@ v3dv_bo_init(struct v3dv_bo *bo,
+    bo->handle_bit = 1ull << (handle % 64);
+    bo->size = size;
+    bo->offset = offset;
++   simple_mtx_init(&bo->map_lock, mtx_plain);
++   bo->map_refs = 0;
+    bo->map = NULL;
+    bo->map_size = 0;
+    bo->name = name;
+@@ -265,10 +274,12 @@ retry:
+    assert(create.offset % page_align == 0);
+    assert((create.offset & 0xffffffff) == create.offset);
+
++   simple_mtx_lock(&device->pdevice->bo_table_lock);
+    bo = v3dv_device_lookup_bo(device->pdevice, create.handle);
+    assert(bo && bo->handle == 0);
+
+    v3dv_bo_init(bo, create.handle, size, create.offset, name, private);
++   simple_mtx_unlock(&device->pdevice->bo_table_lock);
+
+    device->bo_count++;
+    device->bo_size += bo->size;
+@@ -280,15 +291,26 @@ retry:
+    return bo;
+ }
+
+-bool
+-v3dv_bo_map_unsynchronized(struct v3dv_device *device,
+-                           struct v3dv_bo *bo,
+-                           uint32_t size)
++static void
++bo_unmap(void *map, uint32_t size)
+ {
+-   assert(bo != NULL && size <= bo->size);
++#ifdef HAVE_PIE_GPU
++   pie_drm_unmap(map, size);
++#else
++   munmap(map, size);
++#endif
++}
+
+-   if (bo->map)
+-      return bo->map;
++static bool
++bo_map_locked(struct v3dv_device *device, struct v3dv_bo *bo, uint32_t size)
++{
++   if (bo->map) {
++      if (size > bo->map_size || bo->map_refs == UINT32_MAX ||
++          !v3dv_bo_wait(device, bo, OS_TIMEOUT_INFINITE))
++         return false;
++      bo->map_refs++;
++      return true;
++   }
+
+    struct drm_v3d_mmap_bo map;
+    memset(&map, 0, sizeof(map));
+@@ -301,17 +323,24 @@ v3dv_bo_map_unsynchronized(struct v3dv_d
+    }
+
+ #ifdef HAVE_PIE_GPU
+-   bo->map = pie_drm_map(device->pdevice->render_fd,bo->handle,size);
++   void *ptr = pie_drm_map(device->pdevice->render_fd, bo->handle, size);
+ #else
+-   bo->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+-                  device->pdevice->render_fd, map.offset);
++   void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                    device->pdevice->render_fd, map.offset);
+ #endif
+-   if (bo->map == MAP_FAILED) {
+-      bo->map = NULL;
++   if (ptr == MAP_FAILED) {
+       mesa_loge("mmap of bo %d (offset 0x%016llx, size %d) failed\n",
+                 bo->handle, (long long)map.offset, (uint32_t)bo->size);
+       return false;
+    }
++   if (!v3dv_bo_wait(device, bo, OS_TIMEOUT_INFINITE)) {
++      bo_unmap(ptr, size);
++      mesa_loge("memory wait for map failed\n");
++      return false;
++   }
++
++   bo->map = ptr;
++   bo->map_refs = 1;
+    VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, false));
+
+    bo->map_size = size;
+@@ -338,32 +367,32 @@ v3dv_bo_map(struct v3dv_device *device,
+ {
+    assert(bo && size <= bo->size);
+
+-   bool ok = v3dv_bo_map_unsynchronized(device, bo, size);
+-   if (!ok)
+-      return false;
++   simple_mtx_lock(&bo->map_lock);
++   bool ok = bo_map_locked(device, bo, bo->size);
++   simple_mtx_unlock(&bo->map_lock);
++   return ok;
++}
+
+-   ok = v3dv_bo_wait(device, bo, OS_TIMEOUT_INFINITE);
+-   if (!ok) {
+-      mesa_loge("memory wait for map failed\n");
+-      return false;
++static void
++bo_clear_map(struct v3dv_bo *bo)
++{
++   if (bo->map) {
++      bo_unmap(bo->map, bo->map_size);
++      VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
++      bo->map = NULL;
++      bo->map_size = 0;
++      bo->map_refs = 0;
+    }
+-
+-   return true;
+ }
+
+ void
+ v3dv_bo_unmap(struct v3dv_device *device, struct v3dv_bo *bo)
+ {
+-   assert(bo && bo->map && bo->map_size > 0);
+-
+-#ifdef HAVE_PIE_GPU
+-   pie_drm_unmap(bo->map,bo->map_size);
+-#else
+-   munmap(bo->map, bo->map_size);
+-#endif
+-   VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+-   bo->map = NULL;
+-   bo->map_size = 0;
++   simple_mtx_lock(&bo->map_lock);
++   assert(bo->map && bo->map_refs);
++   if (--bo->map_refs == 0)
++      bo_clear_map(bo);
++   simple_mtx_unlock(&bo->map_lock);
+ }
+
+ static bool
+@@ -483,26 +512,34 @@ v3dv_bo_free(struct v3dv_device *device,
+    if (!bo)
+       return true;
+
++   if (!bo->private) {
++      bool ok = true;
++      simple_mtx_lock(&device->pdevice->bo_table_lock);
++      if (p_atomic_dec_zero(&bo->refcnt)) {
++         bo_clear_map(bo);
++         ok = bo_free_locked(device, bo);
++      }
++      simple_mtx_unlock(&device->pdevice->bo_table_lock);
++      return ok;
++   }
++
+    if (!p_atomic_dec_zero(&bo->refcnt))
+       return true;
+
+-   if (bo->map)
+-      v3dv_bo_unmap(device, bo);
++   bo_clear_map(bo);
+
+    struct timespec time;
+    struct v3dv_bo_cache *cache = &device->bo_cache;
+    uint32_t page_index = bo->size / 4096 - 1;
+
+-   if (bo->private &&
+-       bo->size > cache->max_cache_size - cache->cache_size) {
++   if (bo->size > cache->max_cache_size - cache->cache_size) {
+       clock_gettime(CLOCK_MONOTONIC, &time);
+       mtx_lock(&cache->lock);
+       free_stale_bos(device, time.tv_sec);
+       mtx_unlock(&cache->lock);
+    }
+
+-   if (!bo->private ||
+-       bo->size > cache->max_cache_size - cache->cache_size) {
++   if (bo->size > cache->max_cache_size - cache->cache_size) {
+       return bo_free(device, bo);
+    }
+
+--- a/src/broadcom/vulkan/v3dv_bo.h
++++ b/src/broadcom/vulkan/v3dv_bo.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Track V3DV BO map references. */
+
+ #ifndef V3DV_BO_H
+ #define V3DV_BO_H
+@@ -28,6 +29,7 @@
+ #include <stdint.h>
+ #include <time.h>
+ #include "util/list.h"
++#include "util/simple_mtx.h"
+
+ struct v3dv_device;
+
+@@ -39,6 +41,8 @@ struct v3dv_bo {
+    uint32_t size;
+    uint32_t offset;
+
++   simple_mtx_t map_lock;
++   uint32_t map_refs;
+    uint32_t map_size;
+    void *map;
+
+@@ -83,8 +87,6 @@ bool v3dv_bo_free(struct v3dv_device *de
+
+ bool v3dv_bo_wait(struct v3dv_device *device, struct v3dv_bo *bo, uint64_t timeout_ns);
+
+-bool v3dv_bo_map_unsynchronized(struct v3dv_device *device, struct v3dv_bo *bo, uint32_t size);
+-
+ bool v3dv_bo_map(struct v3dv_device *device, struct v3dv_bo *bo, uint32_t size);
+
+ void v3dv_bo_unmap(struct v3dv_device *device, struct v3dv_bo *bo);
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Serialize shared BO handles and track memory maps. */
+ #ifndef V3DV_DEVICE_H
+ #define V3DV_DEVICE_H
+
+@@ -115,6 +116,7 @@ struct v3dv_physical_device {
+     * only self-imported BOs will ever have a refcnt > 1.
+     */
+    struct util_sparse_array bo_map;
++   simple_mtx_t bo_table_lock;
+
+    bool merge_jobs;
+    bool is_shim;
+@@ -381,6 +383,7 @@ struct v3dv_device_memory {
+
+    struct v3dv_bo *bo;
+    const VkMemoryType *type;
++   bool mapped;
+    bool is_for_wsi;
+    bool is_for_device_address;
+ };
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Validate explicit IOSurface image layouts. */
+
+ #include "v3dv_device.h"
+ #include "v3dv_image.h"
+@@ -147,10 +148,13 @@ v3d_setup_plane_slices(struct v3dv_devic
+     * plane layout we will return false to fail image creation with appropriate
+     * error code.
+     */
+-   uint32_t offset;
++   uint64_t offset;
+    if (plane_layouts) {
+       offset = plane_layouts[plane].offset;
+-      if (offset % 64 != 0)
++      if (offset < plane_offset || offset > UINT32_MAX || offset % 64 != 0 ||
++          plane_layouts[plane].rowPitch > UINT32_MAX ||
++          plane_layouts[plane].arrayPitch > UINT32_MAX ||
++          plane_layouts[plane].depthPitch > UINT32_MAX)
+          return false;
+    } else {
+       offset = plane_offset;
+@@ -228,7 +232,10 @@ v3d_setup_plane_slices(struct v3dv_devic
+       }
+
+       slice->offset = offset;
+-      slice->stride = level_width * image->planes[plane].cpp;
++      uint64_t stride = (uint64_t)level_width * image->planes[plane].cpp;
++      if (stride > UINT32_MAX)
++         return false;
++      slice->stride = stride;
+
+       /* We assume that rowPitch in the plane layout refers to level 0 */
+       if (plane_layouts && i == 0) {
+@@ -260,8 +267,13 @@ v3d_setup_plane_slices(struct v3dv_devic
+       }
+ #endif
+
+-      slice->size = level_height * slice->stride;
+-      uint32_t slice_total_size = slice->size * level_depth;
++      uint64_t slice_size = (uint64_t)level_height * slice->stride;
++      if (slice_size > UINT32_MAX)
++         return false;
++      slice->size = slice_size;
++      uint64_t slice_total_size = slice_size * level_depth;
++      if (slice_total_size > UINT32_MAX)
++         return false;
+
+       /* The HW aligns level 1's base to a page if any of level 1 or
+        * below could be UIF XOR.  The lower levels then inherit the
+@@ -271,9 +283,11 @@ v3d_setup_plane_slices(struct v3dv_devic
+       if (i == 1 &&
+           level_width > 4 * uif_block_w &&
+           level_height > PAGE_CACHE_MINUS_1_5_UB_ROWS * uif_block_h) {
+-         slice_total_size = align(slice_total_size, V3D_UIFCFG_PAGE_SIZE);
++         slice_total_size = align64(slice_total_size, V3D_UIFCFG_PAGE_SIZE);
+       }
+
++      if (slice_total_size > UINT32_MAX - offset)
++         return false;
+       offset += slice_total_size;
+    }
+
+@@ -299,11 +313,14 @@ v3d_setup_plane_slices(struct v3dv_devic
+             64 : image->planes[plane].cpp;
+    }
+
+-   uint32_t align_offset =
+-      align(image->planes[plane].slices[0].offset,
+-            image->planes[plane].alignment) -
+-            image->planes[plane].slices[0].offset;
++   uint64_t align_offset =
++      align64(image->planes[plane].slices[0].offset,
++              image->planes[plane].alignment) -
++              image->planes[plane].slices[0].offset;
+    if (align_offset) {
++      if (plane_layouts || align_offset > UINT32_MAX - offset)
++         return false;
++      offset += align_offset;
+       image->planes[plane].size += align_offset;
+       for (int i = 0; i < image->vk.mip_levels; i++)
+          image->planes[plane].slices[i].offset += align_offset;
+@@ -314,9 +331,10 @@ v3d_setup_plane_slices(struct v3dv_devic
+     * we need to program the stride between slices of miplevel 0.
+     */
+    if (image->vk.image_type != VK_IMAGE_TYPE_3D) {
+-      image->planes[plane].cube_map_stride =
+-         align(image->planes[plane].slices[0].offset +
+-               image->planes[plane].slices[0].size, 64);
++      uint64_t cube_stride = align64(offset, 64);
++      if (cube_stride > UINT32_MAX)
++         return false;
++      image->planes[plane].cube_map_stride = cube_stride;
+
+       if (plane_layouts && image->vk.array_layers > 1) {
+          if (plane_layouts[plane].arrayPitch % 64 != 0)
+@@ -328,8 +346,11 @@ v3d_setup_plane_slices(struct v3dv_devic
+          image->planes[plane].cube_map_stride = plane_layouts[plane].arrayPitch;
+       }
+
+-      image->planes[plane].size += image->planes[plane].cube_map_stride *
+-                                   (image->vk.array_layers - 1);
++      uint64_t extra = (uint64_t)image->planes[plane].cube_map_stride *
++                       (image->vk.array_layers - 1);
++      if (extra > UINT32_MAX - offset)
++         return false;
++      image->planes[plane].size += extra;
+    } else {
+       image->planes[plane].cube_map_stride = image->planes[plane].slices[0].size;
+       if (plane_layouts) {
+@@ -354,10 +375,10 @@ v3d_setup_slices(struct v3dv_device *dev
+    uint64_t offset = 0;
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       offset = disjoint ? 0 : offset;
+-      if (!v3d_setup_plane_slices(device, image, plane, offset, plane_layouts)) {
+-         assert(plane_layouts);
+-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+-      }
++      if (offset > UINT32_MAX ||
++          !v3d_setup_plane_slices(device, image, plane, offset, plane_layouts))
++         return plane_layouts ? VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
++                              : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       offset += align64(image->planes[plane].size, 64);
+    }
+
+@@ -395,8 +416,10 @@ v3dv_update_image_layout(struct v3dv_dev
+                          bool disjoint,
+                          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod_info)
+ {
+-   assert(!explicit_mod_info ||
+-          image->plane_count == explicit_mod_info->drmFormatModifierPlaneCount);
++   if (explicit_mod_info &&
++       (!explicit_mod_info->pPlaneLayouts ||
++        image->plane_count != explicit_mod_info->drmFormatModifierPlaneCount))
++      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+    assert(!explicit_mod_info ||
+           modifier == explicit_mod_info->drmFormatModifier);
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Bound native GPU waits after device loss. */
+ /* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
+
+ #include "vk_drm_syncobj.h"
+@@ -290,18 +291,41 @@ vk_drm_syncobj_wait_many(struct vk_devic
+                          uint64_t abs_timeout_ns)
+ {
+ #ifdef HAVE_PIE_GPU
+-   if(wait_flags & VK_SYNC_WAIT_PENDING){
+-      STACK_ARRAY(uint32_t,handles,wait_count);
+-      if(!handles)return vk_error(device,VK_ERROR_OUT_OF_HOST_MEMORY);
+-      for(uint32_t i=0;i<wait_count;i++)handles[i]=to_drm_syncobj(waits[i].sync)->syncobj;
+-      unsigned flags=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT|DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+-      if(!(wait_flags&VK_SYNC_WAIT_ANY))flags|=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+-      int error=device->sync->wait(device->sync,handles,wait_count,MIN2(abs_timeout_ns,(uint64_t)INT64_MAX),flags,NULL);
+-      STACK_ARRAY_FINISH(handles);
+-      if(!error)return VK_SUCCESS;
+-      return errno==ETIME?VK_TIMEOUT:vk_error(device,VK_ERROR_DEVICE_LOST);
++   if (!wait_count)
++      return VK_SUCCESS;
++
++   STACK_ARRAY(uint32_t, handles, wait_count);
++   if (!handles)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   for (uint32_t i = 0; i < wait_count; i++)
++      handles[i] = to_drm_syncobj(waits[i].sync)->syncobj;
++
++   uint32_t flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++   if (wait_flags & VK_SYNC_WAIT_PENDING)
++      flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++   if (!(wait_flags & VK_SYNC_WAIT_ANY))
++      flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++
++   const uint64_t deadline = MIN2(abs_timeout_ns, (uint64_t)INT64_MAX);
++   VkResult result = VK_ERROR_DEVICE_LOST;
++   while (!vk_device_is_lost_no_report(device)) {
++      const uint64_t until = MIN2(deadline, (uint64_t)os_time_get_nano() + 10000000ull);
++      if (!device->sync->wait(device->sync, handles, wait_count, until, flags, NULL)) {
++         result = VK_SUCCESS;
++         break;
++      }
++      if (errno != ETIME) {
++         result = vk_device_set_lost(device, "Native GPU wait failed: %m");
++         break;
++      }
++      if (until == deadline) {
++         result = VK_TIMEOUT;
++         break;
++      }
+    }
+-#endif
++   STACK_ARRAY_FINISH(handles);
++   return result;
++#else
+    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
+        !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
+       /* Sadly, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE was never implemented
+@@ -373,15 +397,12 @@ vk_drm_syncobj_wait_many(struct vk_devic
+    if (err && errno == ETIME) {
+       return VK_TIMEOUT;
+    } else if (err) {
+-#ifdef HAVE_PIE_GPU
+-      return vk_device_set_lost(device, "Native GPU wait failed: %m");
+-#else
+       return vk_errorf(device, VK_ERROR_UNKNOWN,
+                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
+-#endif
+    }
+
+    return VK_SUCCESS;
++#endif
+ }
+
+ static VkResult

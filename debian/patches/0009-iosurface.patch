@@ -1,0 +1,633 @@
+Description: Import dedicated IOSurfaces in PanVK on PIE
+ Check image layouts, explicit plane spans and import chains in PanVK.
+ Allow CPU mapping. Report imported IOSurfaces in memory events.
+ Build the VK_PIE_iosurface sources.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2023 Collabora, Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Share imported IOSurface BOs and allow CPU mapping. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+ #include <string.h>
+@@ -129,21 +130,11 @@ pan_kmod_bo_put(struct pan_kmod_bo *bo)
+    if (!bo)
+       return;
+
+-   int32_t refcnt = p_atomic_dec_return(&bo->refcnt);
+-
+-   assert(refcnt >= 0);
+-
+-   if (refcnt)
+-      return;
+-
+    struct pan_kmod_dev *dev = bo->dev;
+-
+    simple_mtx_lock(&dev->handle_to_bo.lock);
+-
+-   /* If some import took a ref on this BO while we were trying to acquire the
+-    * lock, skip the destruction.
+-    */
+-   if (!p_atomic_read(&bo->refcnt)) {
++   int32_t refcnt = p_atomic_dec_return(&bo->refcnt);
++   assert(refcnt >= 0);
++   if (!refcnt) {
+       struct pan_kmod_bo **slot = (struct pan_kmod_bo **)util_sparse_array_get(
+          &dev->handle_to_bo.array, bo->handle);
+
+@@ -180,7 +171,6 @@ pan_kmod_bo_import_iosurface(struct pan_
+          drmCloseBufferHandle(dev->fd, handle);
+          goto done;
+       }
+-      bo->flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
+       *slot = bo;
+    }
+ done:
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Route threaded queue idle through the common path. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+ #include "genxml/gen_macros.h"
+@@ -28,6 +29,7 @@
+ #include "vk_drm_syncobj.h"
+ #ifdef HAVE_PIE_GPU
+ #include "pie_drm.h"
++#include "vk_common_entrypoints.h"
+ #endif
+ #include "vk_framebuffer.h"
+
+@@ -420,7 +422,10 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _q
+    VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+-   /* we need to use vk_common_QueueWaitIdle if we ever go threaded */
++#ifdef HAVE_PIE_GPU
++   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
++      return vk_common_QueueWaitIdle(_queue);
++#endif
+    assert(queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED);
+
+    if (vk_device_is_lost(&dev->vk)) {
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -2,12 +2,13 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Validate IOSurface imports and track mapped memory. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+ #ifdef HAVE_PIE_GPU
+ #include <errno.h>
+ #include "pie_drm.h"
+-#include "pie_wsi_memory.h"
++#include "pie_iosurface.h"
+ #else
+ #define pie_drm_unmap os_munmap
+ #endif
+@@ -49,13 +50,14 @@ panvk_memory_emit_report(struct panvk_de
+       return;
+    }
+
++   const bool imported = mem->vk.import_handle_type || mem->imported_iosurface;
+    VkDeviceMemoryReportEventTypeEXT type;
+    if (alloc_info) {
+-      type = mem->vk.import_handle_type
++      type = imported
+                 ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT
+                 : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
+    } else {
+-      type = mem->vk.import_handle_type
++      type = imported
+                 ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT
+                 : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
+    }
+@@ -73,11 +75,6 @@ panvk_AllocateMemory(VkDevice _device,
+                      const VkAllocationCallbacks *pAllocator,
+                      VkDeviceMemory *pMem)
+ {
+-   if (panvk_android_is_ahb_memory(pAllocateInfo)) {
+-      return panvk_android_allocate_ahb_memory(_device, pAllocateInfo,
+-                                               pAllocator, pMem);
+-   }
+-
+    VK_FROM_HANDLE(panvk_device, device, _device);
+    struct panvk_physical_device *physical_device =
+       to_panvk_physical_device(device->vk.physical);
+@@ -87,6 +84,19 @@ panvk_AllocateMemory(VkDevice _device,
+
+    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+
++#ifdef HAVE_PIE_GPU
++   const VkImportMemoryIOSurfaceInfoPIE *pie_info =
++      pie_find_import_memory(pAllocateInfo->pNext);
++   if (pie_info &&
++       pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS)
++      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++#endif
++
++   if (panvk_android_is_ahb_memory(pAllocateInfo)) {
++      return panvk_android_allocate_ahb_memory(_device, pAllocateInfo,
++                                               pAllocator, pMem);
++   }
++
+    const VkMemoryType *type =
+       &physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
+
+@@ -112,20 +122,17 @@ panvk_AllocateMemory(VkDevice _device,
+
+    if (fd_info && !fd_info->handleType)
+       fd_info = NULL;
++   bool imported_fd = false;
+
+ #ifdef HAVE_PIE_GPU
+-   const struct pie_import_memory_info *pie_info = pie_find_import_memory(pAllocateInfo->pNext);
+    if (pie_info) {
+-      if (!pie_info->surface || IOSurfaceGetAllocSize(pie_info->surface) < pAllocateInfo->allocationSize) {
+-         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         goto err_destroy_mem;
+-      }
+-      mem->bo = pan_kmod_bo_import_iosurface(device->kmod.dev, pie_info->surface);
++      mem->bo = pan_kmod_bo_import_iosurface(device->kmod.dev, pie_info->ioSurface);
+       if (!mem->bo) {
+          result = errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                   : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          goto err_destroy_mem;
+       }
++      mem->imported_iosurface = true;
+    } else
+ #endif
+    if (fd_info) {
+@@ -138,6 +145,7 @@ panvk_AllocateMemory(VkDevice _device,
+          result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+          goto err_destroy_mem;
+       }
++      imported_fd = true;
+    } else {
+       uint32_t bo_flags = 0;
+
+@@ -218,7 +226,7 @@ panvk_AllocateMemory(VkDevice _device,
+                                 pan_kmod_bo_size(mem->bo),
+                                 VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+
+-   if (fd_info) {
++   if (imported_fd) {
+       /* From the Vulkan spec:
+        *
+        *    "Importing memory from a file descriptor transfers ownership of
+@@ -371,6 +379,12 @@ panvk_MapMemory2KHR(VkDevice _device, co
+       return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                           "Memory object already mapped.");
+
++#ifdef HAVE_PIE_GPU
++   if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
++      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                          "Placed memory mapping is unavailable on PIE.");
++#endif
++
+    void *host_addr = NULL;
+    int map_flags = MAP_SHARED;
+
+@@ -403,6 +417,12 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+    VK_FROM_HANDLE(panvk_device, device, _device);
+    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
+
++#ifdef HAVE_PIE_GPU
++   if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT)
++      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                          "Reserved memory unmapping is unavailable on PIE.");
++#endif
++
+    if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
+       void *reserved =
+          os_mmap(mem->addr.host, pan_kmod_bo_size(mem->bo), PROT_NONE,
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Advertise IOSurface imports and gate placed mapping. */
+ /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+@@ -49,6 +50,9 @@ panvk_per_arch(get_physical_device_exten
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
+
+    *ext = (struct vk_device_extension_table){
++#ifdef HAVE_PIE_GPU
++      .PIE_iosurface = true,
++#endif
+       .KHR_8bit_storage = true,
+       .KHR_16bit_storage = true,
+       .KHR_shader_atomic_int64 = PAN_ARCH >= 9,
+@@ -721,9 +725,11 @@ panvk_per_arch(get_physical_device_featu
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+
+       /* VK_EXT_map_memory_placed */
++#ifndef HAVE_PIE_GPU
+       .memoryMapPlaced = true,
+-      .memoryMapRangePlaced = false,
+       .memoryUnmapReserve = true,
++#endif
++      .memoryMapRangePlaced = false,
+
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-18: Build IOSurface timeline sync support.
+ # Modified 2026-12-13: Select Vulkan include paths and shader generators for PIE.
+
+ # Mesa-local imports in the Python files must be declared here for correct
+@@ -55,6 +56,10 @@ vulkan_lite_runtime_deps = [
+   idep_vulkan_util,
+ ]
+
++if with_pie_gpu
++  vulkan_lite_runtime_files += files('../../../debian/src/pie/pie_vk_sync.c')
++endif
++
+ if dep_libdrm.found()
+   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+   vulkan_lite_runtime_deps += dep_libdrm
+--- a/src/vulkan/util/meson.build
++++ b/src/vulkan/util/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-18: Generate the PIE IOSurface extension table.
+
+ # Mesa-local imports in the Python files must be declared here for correct
+ # dependency tracking.
+@@ -110,14 +111,19 @@ vk_struct_type_cast = custom_target(
+   depend_files : vk_struct_type_cast_depend_files,
+ )
+
++pie_ext_xml = []
++if with_pie_gpu
++  pie_ext_xml = files('../../../debian/src/pie/iosurface.xml')
++endif
++
+ vk_extensions = custom_target(
+   'vk_extensions',
+-  input : [vk_extensions_gen, vk_api_xml],
++  input : [vk_extensions_gen, vk_api_xml, pie_ext_xml],
+   output : ['vk_extensions.c', 'vk_extensions.h'],
+   command : [
+     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
+     '--out-c', '@OUTPUT0@', '--out-h', '@OUTPUT1@'
+-  ],
++  ] + (with_pie_gpu ? ['--xml', '@INPUT2@'] : []),
+   depend_files : vk_extensions_gen_depend_files,
+ )
+
+--- a/src/panfrost/lib/pan_layout.c
++++ b/src/panfrost/lib/pan_layout.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2018-2019 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Check image layout arithmetic for overflow. */
+
+ #include "pan_layout.h"
+ #include "util/log.h"
+@@ -123,12 +124,17 @@ pan_image_layout_init(
+                                           &layout_constraints, slayout))
+          return false;
+
++      if (slayout->size_B > UINT64_MAX - layout_constraints.offset_B)
++         return false;
+       layout_constraints.offset_B += slayout->size_B;
+
+       /* Add a CRC buffer at level 0 if necessary */
+       if (l == 0 && props->crc) {
+          init_slice_crc_info(arch, slayout, mip_extent_px.width,
+                              mip_extent_px.height, layout_constraints.offset_B);
++         if (slayout->crc.size_B > UINT64_MAX - layout_constraints.offset_B ||
++             slayout->crc.size_B > UINT64_MAX - slayout->size_B)
++            return false;
+          layout_constraints.offset_B += slayout->crc.size_B;
+          slayout->size_B += slayout->crc.size_B;
+       }
+@@ -139,8 +145,12 @@ pan_image_layout_init(
+    }
+
+    /* Arrays and cubemaps have the entire miptree duplicated */
+-   layout->array_stride_B =
+-      ALIGN_POT(layout_constraints.offset_B - layout->slices[0].offset_B, 64);
++   if (layout_constraints.offset_B < layout->slices[0].offset_B)
++      return false;
++   uint64_t span = layout_constraints.offset_B - layout->slices[0].offset_B;
++   if (span > UINT64_MAX - 63)
++      return false;
++   layout->array_stride_B = ALIGN_POT(span, 64);
+
+    if (use_explicit_layout) {
+       layout->data_size_B =
+@@ -153,6 +163,9 @@ pan_image_layout_init(
+       assert(!explicit_layout_constraints ||
+              explicit_layout_constraints->offset_B ==
+                 layout->slices[0].offset_B);
++      if (props->array_size &&
++          layout->array_stride_B > (UINT64_MAX - 4095) / props->array_size)
++         return false;
+       layout->data_size_B = ALIGN_POT(
+          (uint64_t)layout->array_stride_B * (uint64_t)props->array_size, 4096);
+    }
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2018-2019 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Check modifier layout arithmetic for overflow. */
+
+ #include "pan_mod.h"
+ #include "pan_afbc.h"
+@@ -15,6 +16,7 @@
+ #include "pan_texture.h"
+
+ #include "util/format/u_format.h"
++#include "util/u_math.h"
+
+ static bool
+ pan_mod_afbc_match(uint64_t mod)
+@@ -100,9 +102,11 @@ pan_mod_afbc_init_slice_layout(
+    };
+
+    if (use_explicit_layout) {
+-      unsigned afbc_tile_payload_row_stride_B =
+-         layout_constraints->wsi_row_pitch_B *
++      uint64_t afbc_tile_payload_row_stride_B =
++         (uint64_t)layout_constraints->wsi_row_pitch_B *
+          pan_afbc_superblock_height(props->modifier);
++      if (afbc_tile_payload_row_stride_B > UINT32_MAX)
++         return false;
+
+       /* For quite some time, we've been accepting WSI row pitch that
+        * didn't match exactly the image size and have been assuming tightly
+@@ -116,11 +120,12 @@ pan_mod_afbc_init_slice_layout(
+          return false;
+       }
+
+-      unsigned width_from_wsi_row_stride =
++      uint64_t width_from_wsi_row_stride =
+          (afbc_tile_payload_row_stride_B / afbc_tile_payload_size_B) *
+          pan_afbc_superblock_width(props->modifier);
+
+-      if (width_from_wsi_row_stride < mip_extent_px.width) {
++      if (width_from_wsi_row_stride > UINT32_MAX ||
++          width_from_wsi_row_stride < mip_extent_px.width) {
+          mesa_loge("WSI pitch too small");
+          return false;
+       }
+@@ -157,23 +162,29 @@ pan_mod_afbc_init_slice_layout(
+    const unsigned row_stride_sb = pan_afbc_stride_blocks(props->format,
+                                                          props->modifier,
+                                                          slayout->afbc.header.row_stride_B);
+-   const unsigned surface_stride_sb =
+-      row_stride_sb * (aligned_extent_px.height / afbc_tile_extent_px.height);
++   const uint64_t surface_stride_sb =
++      (uint64_t)row_stride_sb * (aligned_extent_px.height / afbc_tile_extent_px.height);
++   if (surface_stride_sb > UINT32_MAX / AFBC_HEADER_BYTES_PER_TILE)
++      return false;
+
+    uint64_t hdr_surf_size_B =
+       (uint64_t)surface_stride_sb * AFBC_HEADER_BYTES_PER_TILE;
+    uint64_t body_offset_B =
+-      pan_afbc_body_offset(PAN_ARCH, props->modifier, hdr_surf_size_B);
++      align64(hdr_surf_size_B, pan_afbc_body_align(PAN_ARCH, props->modifier));
++   if (body_offset_B > UINT32_MAX)
++      return false;
++   if (surface_stride_sb &&
++       afbc_tile_payload_size_B > (UINT64_MAX - body_offset_B) / surface_stride_sb)
++      return false;
+    uint64_t surf_stride_B =
+       body_offset_B + ((uint64_t)surface_stride_sb * afbc_tile_payload_size_B);
++   if (mip_extent_px.depth && surf_stride_B > UINT64_MAX / mip_extent_px.depth)
++      return false;
+
+    slayout->afbc.header.surface_size_B = hdr_surf_size_B;
+    slayout->afbc.surface_stride_B = surf_stride_B;
+    slayout->size_B = surf_stride_B * mip_extent_px.depth;
+
+-   if (hdr_surf_size_B > UINT32_MAX)
+-      return false;
+-
+    return true;
+ }
+
+@@ -357,8 +368,11 @@ pan_mod_afrc_init_slice_layout(
+    };
+
+    if (use_explicit_layout) {
+-      slayout->tiled_or_linear.row_stride_B =
+-         layout_constraints->wsi_row_pitch_B * tile_extent_px.height;
++      uint64_t stride = (uint64_t)layout_constraints->wsi_row_pitch_B *
++                        tile_extent_px.height;
++      if (stride > UINT32_MAX)
++         return false;
++      slayout->tiled_or_linear.row_stride_B = stride;
+       if (slayout->tiled_or_linear.row_stride_B & align_mask) {
+          mesa_loge("WSI pitch not properly aligned");
+          return false;
+@@ -373,11 +387,12 @@ pan_mod_afrc_init_slice_layout(
+       unsigned afrc_blk_size_B =
+          pan_afrc_block_size_from_modifier(props->modifier) *
+          AFRC_CLUMPS_PER_TILE;
+-      unsigned width_from_wsi_row_stride =
+-         (slayout->tiled_or_linear.row_stride_B / afrc_blk_size_B) *
++      uint64_t width_from_wsi_row_stride =
++         (uint64_t)(slayout->tiled_or_linear.row_stride_B / afrc_blk_size_B) *
+          tile_extent_px.width;
+
+-      if (width_from_wsi_row_stride < mip_extent_px.width) {
++      if (width_from_wsi_row_stride > UINT32_MAX ||
++          width_from_wsi_row_stride < mip_extent_px.width) {
+          mesa_loge("WSI pitch too small");
+          return false;
+       }
+@@ -402,10 +417,15 @@ pan_mod_afrc_init_slice_layout(
+    uint64_t surf_stride_B =
+       (uint64_t)slayout->tiled_or_linear.row_stride_B *
+       (aligned_extent_px.height / tile_extent_px.height);
++   if (aligned_extent_px.depth &&
++       surf_stride_B > UINT64_MAX / aligned_extent_px.depth)
++      return false;
++   uint64_t size_B = surf_stride_B * aligned_extent_px.depth;
++   if (props->nr_samples && size_B > UINT64_MAX / props->nr_samples)
++      return false;
+
+    slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
+-   slayout->size_B =
+-      surf_stride_B * aligned_extent_px.depth * props->nr_samples;
++   slayout->size_B = size_B * props->nr_samples;
+
+    return true;
+ }
+@@ -505,18 +525,22 @@ pan_mod_u_tiled_init_slice_layout(
+    }
+
+    if (use_explicit_layout) {
+-      slayout->tiled_or_linear.row_stride_B =
+-         layout_constraints->wsi_row_pitch_B * tile_extent_el.height;
++      uint64_t stride = (uint64_t)layout_constraints->wsi_row_pitch_B *
++                        tile_extent_el.height;
++      if (stride > UINT32_MAX)
++         return false;
++      slayout->tiled_or_linear.row_stride_B = stride;
+       if (slayout->tiled_or_linear.row_stride_B & align_mask) {
+          mesa_loge("WSI pitch not properly aligned");
+          return false;
+       }
+
+-      const unsigned width_from_wsi_row_stride =
+-         (slayout->tiled_or_linear.row_stride_B / tile_size_B) *
++      const uint64_t width_from_wsi_row_stride =
++         (uint64_t)(slayout->tiled_or_linear.row_stride_B / tile_size_B) *
+          tile_extent_el.width;
+
+-      if (width_from_wsi_row_stride < mip_extent_el.width) {
++      if (width_from_wsi_row_stride > UINT32_MAX ||
++          width_from_wsi_row_stride < mip_extent_el.width) {
+          mesa_loge("WSI pitch too small");
+          return false;
+       }
+@@ -541,10 +565,17 @@ pan_mod_u_tiled_init_slice_layout(
+    uint64_t surf_stride_B =
+       (uint64_t)slayout->tiled_or_linear.row_stride_B *
+       DIV_ROUND_UP(mip_extent_el.height, tile_extent_el.height);
++   if (surf_stride_B > UINT64_MAX - align_mask)
++      return false;
+    surf_stride_B = ALIGN_POT(surf_stride_B, (uint64_t)align_mask + 1);
++   if (mip_extent_el.depth && surf_stride_B > UINT64_MAX / mip_extent_el.depth)
++      return false;
++   uint64_t size_B = surf_stride_B * mip_extent_el.depth;
++   if (props->nr_samples && size_B > UINT64_MAX / props->nr_samples)
++      return false;
+
+    slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
+-   slayout->size_B = surf_stride_B * mip_extent_el.depth * props->nr_samples;
++   slayout->size_B = size_B * props->nr_samples;
+
+    return true;
+ }
+@@ -732,13 +763,14 @@ pan_mod_linear_init_slice_layout(
+    }
+
+    if (use_explicit_layout) {
+-      unsigned width_from_wsi_row_stride =
++      uint64_t width_from_wsi_row_stride =
+          layout_constraints->wsi_row_pitch_B / fmt_blksize_B;
+
+       if (!util_format_is_compressed(props->format))
+          width_from_wsi_row_stride *= util_format_get_blockwidth(props->format);
+
+-      if (width_from_wsi_row_stride < mip_extent_el.width) {
++      if (width_from_wsi_row_stride > UINT32_MAX ||
++          width_from_wsi_row_stride < mip_extent_el.width) {
+          mesa_loge("WSI pitch too small");
+          return false;
+       }
+@@ -768,10 +800,17 @@ pan_mod_linear_init_slice_layout(
+
+    uint64_t surf_stride_B =
+       (uint64_t)slayout->tiled_or_linear.row_stride_B * mip_extent_el.height;
++   if (surf_stride_B > UINT64_MAX - align_mask)
++      return false;
+    surf_stride_B = ALIGN_POT(surf_stride_B, (uint64_t)align_mask + 1);
++   if (mip_extent_el.depth && surf_stride_B > UINT64_MAX / mip_extent_el.depth)
++      return false;
++   uint64_t size_B = surf_stride_B * mip_extent_el.depth;
++   if (props->nr_samples && size_B > UINT64_MAX / props->nr_samples)
++      return false;
+
+    slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
+-   slayout->size_B = surf_stride_B * mip_extent_el.depth * props->nr_samples;
++   slayout->size_B = size_B * props->nr_samples;
+    return true;
+ }
+
+--- a/src/panfrost/vulkan/panvk_device_memory.h
++++ b/src/panfrost/vulkan/panvk_device_memory.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Track imported IOSurface memory. */
+
+ #ifndef PANVK_DEVICE_MEMORY_H
+ #define PANVK_DEVICE_MEMORY_H
+@@ -15,6 +16,7 @@ struct panvk_priv_bo;
+ struct panvk_device_memory {
+    struct vk_device_memory vk;
+    struct pan_kmod_bo *bo;
++   bool imported_iosurface;
+    struct {
+       uint64_t dev;
+       void *host;
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -10,6 +10,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-18: Validate explicit IOSurface image layouts. */
+
+ #include "pan_afbc.h"
+ #include "pan_props.h"
+@@ -476,14 +477,24 @@ panvk_image_init_layouts(struct panvk_im
+
+    /* initialize plane layout */
+    const bool use_strict_import = strict_import(image);
++   if (explicit_info &&
++       (!explicit_info->pPlaneLayouts ||
++        explicit_info->drmFormatModifierPlaneCount != image->plane_count))
++      return panvk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
++   const uint64_t limit = panvk_get_max_resource_size(phys_dev);
+    struct pan_image_layout_constraints plane_layout = {
+       .offset_B = 0,
+    };
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       if (explicit_info) {
++         const VkSubresourceLayout *layout = &explicit_info->pPlaneLayouts[plane];
++         if (layout->offset > limit || !layout->rowPitch ||
++             layout->rowPitch > UINT32_MAX || layout->arrayPitch > limit ||
++             layout->depthPitch > limit)
++            return panvk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+          plane_layout = (struct pan_image_layout_constraints){
+-            .offset_B = explicit_info->pPlaneLayouts[plane].offset,
+-            .wsi_row_pitch_B = explicit_info->pPlaneLayouts[plane].rowPitch,
++            .offset_B = layout->offset,
++            .wsi_row_pitch_B = layout->rowPitch,
+             .strict = use_strict_import,
+          };
+       }
+@@ -497,8 +508,11 @@ panvk_image_init_layouts(struct panvk_im
+                             VK_ERROR_INITIALIZATION_FAILED);
+       }
+
++      uint64_t size = image->planes[plane].plane.layout.data_size_B;
++      if (plane_layout.offset_B > limit || size > limit - plane_layout.offset_B)
++         return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       if (!is_disjoint(image) && !explicit_info)
+-         plane_layout.offset_B += image->planes[plane].plane.layout.data_size_B;
++         plane_layout.offset_B += size;
+    }
+
+    return VK_SUCCESS;

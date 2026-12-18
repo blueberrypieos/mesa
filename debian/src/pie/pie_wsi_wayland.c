@@ -3,7 +3,7 @@
 
 #include "pie_wsi.h"
 #include "pie_wsi_feedback.h"
-#include "pie_wsi_memory.h"
+#include <vulkan/vulkan_pie.h>
 #include "pie_drm.h"
 #include "pie_protocol.h"
 
@@ -27,6 +27,7 @@
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_util.h"
+#include "vk_semaphore.h"
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 
@@ -62,7 +63,7 @@ struct pie_surface {
 struct pie_image {
    struct wsi_image base;
    IOSurfaceRef surface;
-   IOSurfaceTimelineRef acquire, release;
+   VkSemaphore acquire, release;
    struct pie_iosurface_timeline_v1 *wl_acquire, *wl_release;
    struct wl_buffer *buffer;
    uint64_t release_point;
@@ -473,18 +474,19 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
        (chain->scanout && !IOSurfacePIEIsScanout(image->surface)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   const VkImportMemoryIOSurfaceInfoPIE import = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE,
+      .pNext = &pie_wsi_import,
+      .ioSurface = image->surface,
+   };
    const VkMemoryDedicatedAllocateInfo dedicated = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = &import,
       .image = image->base.image,
-   };
-   const struct pie_import_memory_info import = {
-      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE,
-      .pNext = &dedicated,
-      .surface = image->surface,
    };
    VkMemoryAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &import,
+      .pNext = &dedicated,
       .allocationSize = req.size,
       .memoryTypeIndex = wsi_select_device_memory_type(wsi, req.memoryTypeBits),
    };
@@ -542,15 +544,55 @@ image_finish(struct pie_chain *chain, struct pie_image *image)
       pie_iosurface_timeline_v1_destroy(image->wl_acquire);
    if (image->wl_release)
       pie_iosurface_timeline_v1_destroy(image->wl_release);
+   const struct wsi_swapchain *base = &chain->base;
    if (image->acquire)
-      CFRelease(image->acquire);
+      base->wsi->DestroySemaphore(base->device, image->acquire, &base->alloc);
    if (image->release)
-      CFRelease(image->release);
+      base->wsi->DestroySemaphore(base->device, image->release, &base->alloc);
    if (image->valid)
       wsi_destroy_image(&chain->base, &image->base);
    if (image->surface)
       CFRelease(image->surface);
    memset(image, 0, sizeof(*image));
+}
+
+static VkResult
+image_timeline(struct pie_chain *chain, VkSemaphore *semaphore,
+               struct pie_iosurface_timeline_v1 **proxy)
+{
+   const struct wsi_swapchain *base = &chain->base;
+   IOSurfaceTimelineRef timeline = IOSurfaceTimelineCreate(0);
+   if (!timeline)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   const VkImportSemaphoreIOSurfaceTimelineInfoPIE import = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_IOSURFACE_TIMELINE_INFO_PIE,
+      .pNext = &pie_wsi_import,
+      .timeline = timeline,
+   };
+   const VkSemaphoreTypeCreateInfo type = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+      .pNext = &import,
+      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+   };
+   const VkSemaphoreCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &type,
+   };
+   VkResult result = base->wsi->CreateSemaphore(base->device, &info, &base->alloc, semaphore);
+   if (result == VK_SUCCESS) {
+      *proxy = import_port(chain->surface, PIE_REGISTER_TIMELINE,
+                           IOSurfaceTimelineCreateMachPort(timeline));
+      if (!*proxy)
+         result = VK_ERROR_SURFACE_LOST_KHR;
+   }
+   CFRelease(timeline);
+   return result;
+}
+
+static struct vk_sync *
+image_sync(VkSemaphore semaphore)
+{
+   return vk_semaphore_get_active_sync(vk_semaphore_from_handle(semaphore));
 }
 
 static VkResult
@@ -560,18 +602,16 @@ image_init(struct pie_chain *chain, struct pie_image *image)
    if (result != VK_SUCCESS)
       return result;
    image->valid = true;
-   image->acquire = IOSurfaceTimelineCreate(0);
-   image->release = IOSurfaceTimelineCreate(0);
-   if (!image->acquire || !image->release)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    image->buffer = import_port(chain->surface, PIE_REGISTER_SURFACE,
                                 IOSurfaceCreateMachPort(image->surface));
-   image->wl_acquire = import_port(chain->surface, PIE_REGISTER_TIMELINE,
-                                    IOSurfaceTimelineCreateMachPort(image->acquire));
-   image->wl_release = import_port(chain->surface, PIE_REGISTER_TIMELINE,
-                                    IOSurfaceTimelineCreateMachPort(image->release));
-   if (!image->buffer || !image->wl_acquire || !image->wl_release)
+   if (!image->buffer)
       return VK_ERROR_SURFACE_LOST_KHR;
+   result = image_timeline(chain, &image->acquire, &image->wl_acquire);
+   if (result != VK_SUCCESS)
+      return result;
+   result = image_timeline(chain, &image->release, &image->wl_release);
+   if (result != VK_SUCCESS)
+      return result;
    wl_buffer_add_listener(image->buffer, &buffer_listener, image);
    return VK_SUCCESS;
 }
@@ -628,20 +668,19 @@ chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
       result = surface_dispatch(surface, 0);
       if (result != VK_SUCCESS)
          break;
-      IOSurfaceTimelineRef timelines[PIE_MAX_IMAGES];
-      uint64_t values[PIE_MAX_IMAGES];
+      struct vk_sync_wait waits[PIE_MAX_IMAGES];
       unsigned count = 0;
       for (uint32_t n = 0; n < base->image_count; n++) {
          uint32_t i = (chain->next_image + n) % base->image_count;
          struct pie_image *image = &chain->images[i];
          if (image->held || image->queued)
             continue;
-         kern_return_t status = IOSurfaceTimelineWait(image->release, image->release_point, 0, 0);
-         if (status != KERN_SUCCESS && status != kIOReturnTimeout) {
-            result = VK_ERROR_DEVICE_LOST;
+         struct vk_sync *sync = image_sync(image->release);
+         result = vk_sync_wait(base->base.device, sync, image->release_point,
+                               VK_SYNC_WAIT_COMPLETE, 0);
+         if (result != VK_SUCCESS && result != VK_TIMEOUT)
             goto done;
-         }
-         if (status == KERN_SUCCESS) {
+         if (result == VK_SUCCESS) {
             if (base->fences[i] != VK_NULL_HANDLE) {
                result = base->wsi->GetFenceStatus(base->device, base->fences[i]);
                if (result == VK_NOT_READY)
@@ -655,8 +694,10 @@ chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
             result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
             goto done;
          }
-         timelines[count] = image->release;
-         values[count++] = image->release_point;
+         waits[count++] = (struct vk_sync_wait) {
+            .sync = sync,
+            .wait_value = image->release_point,
+         };
       }
       now = os_time_get_nano();
       if (now >= deadline) {
@@ -666,12 +707,11 @@ chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
       uint64_t delay = MIN2(deadline - now, 1000000);
       if (count) {
          pthread_mutex_unlock(&surface->lock);
-         kern_return_t kr = IOSurfaceTimelineWaitMultiple(timelines, values, count, 0, delay, NULL);
+         result = vk_sync_wait_many(base->base.device, count, waits, VK_SYNC_WAIT_ANY,
+                                    os_time_get_absolute_timeout(delay));
          pthread_mutex_lock(&surface->lock);
-         if (kr != KERN_SUCCESS && kr != kIOReturnTimeout) {
-            result = VK_ERROR_DEVICE_LOST;
+         if (result != VK_SUCCESS && result != VK_TIMEOUT)
             break;
-         }
       } else {
          struct timespec pause = { 0, delay };
          pthread_mutex_unlock(&surface->lock);
@@ -792,7 +832,7 @@ commit_present(struct pie_chain *chain, const struct pie_present *present)
    chain->frame = wl_surface_frame(chain->surface_wrapper);
    if (!chain->frame)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (IOSurfaceTimelineSignal(image->acquire, point) != KERN_SUCCESS) {
+   if (vk_sync_signal(chain->base.base.device, image_sync(image->acquire), point) != VK_SUCCESS) {
       wl_callback_destroy(chain->frame);
       chain->frame = NULL;
       return VK_ERROR_DEVICE_LOST;

@@ -6,3 +6,5 @@
 0006-wayland-protocol.patch
 0007-wayland-wsi.patch
 0008-vulkan-dispatch.patch
+0009-iosurface.patch
+0010-iosurface-v3dv-runtime.patch

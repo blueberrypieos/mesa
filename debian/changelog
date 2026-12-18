@@ -1,3 +1,14 @@
+mesa (26.2.5+ds1-3) blueberry-pie-os; urgency=medium
+
+  * Ship vulkan_pie.h in mesa-vulkan-drivers-dev.
+  * Expose VK_PIE_iosurface in V3DV and PanVK.
+  * Check the format, modifier, dimensions, layout and size of imported images.
+  * Allow mapping imported IOSurface memory.
+  * Share Vulkan timeline semaphores with IOSurfaceTimeline.
+  * Use the public imports for Wayland swapchains.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 00:00:00 +0000
+
 mesa (26.2.5+ds1-2) blueberry-pie-os; urgency=medium
 
   * Grow the GPU buffer table to the session limit.

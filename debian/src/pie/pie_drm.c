@@ -27,7 +27,7 @@ enum bo_index { BY_HANDLE, BY_MAP };
 struct bo_record {
    struct pie_gpu_bo bo;
    unsigned refs, maps;
-   bool locked, private_heap, imported;
+   bool locked, private_heap;
    uint32_t create_flags;
    uint64_t pending_jobs;
    void *map;
@@ -395,7 +395,6 @@ int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uin
          if (pie_gpu_bo_release(active_session->gpu, &imported)) drop_bo_resources(&imported);
       } else {
          record = insert_bo(imported);
-         record->imported = true;
       }
       if(!error){*handle=record->bo.handle;*address=record->bo.address;*size=record->bo.size;}
    }
@@ -407,7 +406,7 @@ void *pie_drm_map(int context,uint32_t handle,uint64_t length)
    if(context!=CONTEXT_TOKEN||!device.refs){pthread_mutex_unlock(&lock);errno=EBADF;return MAP_FAILED;}
    struct bo_record *record=find_bo(handle);int error=0;void *map=MAP_FAILED;
    if(!record||!length||length>record->bo.size)error=EINVAL;
-   else if(record->private_heap||record->imported)error=ENOTSUP;
+   else if(record->private_heap)error=ENOTSUP;
    else{
       if(!record->locked){error=pie_gpu_bo_cpu_begin(&record->bo);if(!error)record->locked=true;}
       if (!error && !record->maps) {
@@ -833,7 +832,7 @@ static int ioctl_locked(unsigned long command, void *argument, struct submit_wai
       struct drm_panfrost_mmap_bo *mali = argument;
       struct bo_record *bo = find_bo(pan ? mali->handle : v3d->handle);
       if (!bo) return ENOENT;
-      if (bo->private_heap || bo->imported) return ENOTSUP;
+      if (bo->private_heap) return ENOTSUP;
       if (pan) mali->offset = mali->handle;
       else v3d->offset = v3d->handle;
       return 0;
