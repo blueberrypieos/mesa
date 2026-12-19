@@ -222,10 +222,6 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
    if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
       image_usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
 
-   VkSwapchainFlagsSurfaceCapabilitiesEXT *surface_caps = vk_find_struct(caps, SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT);
-   if (surface_caps && pdevice->supported_extensions.EXT_multisampled_render_to_swapchain)
-      surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
-
    VkImageUsageFlags2CreateInfoKHR *usage2 =
       vk_find_struct(caps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
    if (usage2) {
@@ -252,8 +248,8 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
       wsi_win32_surface_get_capabilities(surface, wsi_device,
                                          caps);
 
-   vk_foreach_struct(ext, caps->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, caps->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
          VkSurfaceProtectedCapabilitiesKHR *protected_cap = (VkSurfaceProtectedCapabilitiesKHR *)ext;
          protected_cap->supportsProtected = VK_FALSE;
@@ -301,6 +297,28 @@ wsi_win32_surface_get_capabilities2(VkIcdSurfaceBase *surface,
          wait->presentAtRelativeTimeSupported = VK_FALSE;
          break;
       }
+
+      case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT: {
+         VkSwapchainFlagsSurfaceCapabilitiesEXT *surface_caps = (VkSwapchainFlagsSurfaceCapabilitiesEXT*)ext;
+         VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
+
+         if (pdevice->supported_extensions.EXT_multisampled_render_to_swapchain)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+         if (pdevice->supported_extensions.KHR_bind_memory2)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT_KHR;
+         if (pdevice->supported_extensions.KHR_present_id2)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+         if (pdevice->supported_extensions.KHR_present_wait2)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+         if (pdevice->supported_extensions.KHR_swapchain_mutable_format)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+         if (pdevice->supported_extensions.EXT_present_timing)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+         if (pdevice->supported_extensions.KHR_swapchain_maintenance1 ||
+             pdevice->supported_extensions.EXT_swapchain_maintenance1)
+            surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT;
+      }
+      break;
 
       default:
          /* Ignored */
@@ -471,9 +489,31 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    if (chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
       return VK_SUCCESS;
 
+   struct wsi_image_create_info blit_wsi = {
+      VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      nullptr,
+      info->wsi.scanout,
+      false,
+   };
+   const VkImageUsageFlags2CreateInfoKHR blit_usage2 = {
+      VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      &blit_wsi,
+      (info->usage2.usage & ~VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) |
+         VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR,
+   };
+
    VkImageCreateInfo create = info->create;
 
-   create.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+   create.pNext = &blit_usage2;
+   create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+   create.usage = (create.usage & ~VK_IMAGE_USAGE_STORAGE_BIT) |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if (chain->base.blit.queue) {
+      create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      create.queueFamilyIndexCount = 0;
+      create.pQueueFamilyIndices = nullptr;
+   }
    create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
    result = wsi->CreateImage(chain->base.device, &create,
@@ -492,7 +532,7 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
       VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
       nullptr,
-      image->blit.image,
+      image->image,
       VK_NULL_HANDLE,
    };
    const VkMemoryAllocateInfo memory_info = {

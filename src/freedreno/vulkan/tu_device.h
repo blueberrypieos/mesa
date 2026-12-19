@@ -13,11 +13,11 @@
 #include "tu_common.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
-#include "radix_sort/radix_sort_vk.h"
 #include "util/rwlock.h"
 #include "util/u_vector.h"
 #include "util/vma.h"
 #include "vk_device_memory.h"
+#include "vk_memory.h"
 #include "vk_meta.h"
 
 #include "common/fd6_gmem_cache.h"
@@ -50,6 +50,8 @@ enum global_shader {
    GLOBAL_SH_VS_CLEAR,
    GLOBAL_SH_FS_BLIT,
    GLOBAL_SH_FS_BLIT_ZSCALE,
+   GLOBAL_SH_FS_BLIT_SWAP_COORDS,
+   GLOBAL_SH_FS_BLIT_ZSCALE_SWAP_COORDS,
    GLOBAL_SH_FS_COPY_MS,
    GLOBAL_SH_FS_RESOLVE_MS2,
    GLOBAL_SH_FS_RESOLVE_MS4,
@@ -61,16 +63,8 @@ enum global_shader {
 
 struct tu_memory_heap {
    /* Standard bits passed on to the client */
-   VkDeviceSize      size;
+   VkDeviceSize size;
    VkMemoryHeapFlags flags;
-
-   /** Copied from ANV:
-    *
-    * Driver-internal book-keeping.
-    *
-    * Align it to 64 bits to make atomic operations faster on 32 bit platforms.
-    */
-   alignas(8) VkDeviceSize used;
 };
 
 enum tu_kgsl_dma_type
@@ -135,6 +129,8 @@ struct tu_physical_device
    bool has_sparse_prr;
    /* Whether lazy allocations are supported. */
    bool has_lazy_bos;
+   /* Whether allocations can be aligned. */
+   bool has_iova_align;
    uint64_t va_start;
    uint64_t va_size;
 
@@ -155,8 +151,14 @@ struct tu_physical_device
    /* Whether performance counter selector registers can be written by userspace CSes. */
    bool is_perf_cntr_selectable;
 
-   bool enable_texel_buffer_emulation;
-   bool enable_ssbo_emulation;
+   struct {
+      bool enable_texel_buffer_emulation : 1;
+      bool enable_ssbo_emulation : 1;
+      bool allow_oob_indirect_ubo_loads : 1;
+      bool no_multi_pos : 1;
+      bool compute_round_robin : 1;
+      uint32_t padding : 27;
+   } compiler_options;
 
    struct {
       uint32_t non_lazy_type_count;
@@ -181,6 +183,8 @@ struct tu_physical_device
    uint32_t submitqueue_priority_count;
 
    struct tu_memory_heap heap;
+   /* Heap usage, shared with other instances using the same device */
+   struct vk_memory_budget *memory_budget;
 
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_type;
@@ -322,9 +326,6 @@ struct tu_device
    struct nir_shader *float64_shader;
    mtx_t softfloat_mutex;
 
-   radix_sort_vk_t *radix_sort;
-   mtx_t radix_sort_mutex;
-
 #define MIN_SCRATCH_BO_SIZE_LOG2 12 /* A page */
 
    /* Currently the kernel driver uses a 32-bit GPU address space, but it
@@ -432,7 +433,7 @@ struct tu_device
    /* Command streams to set pass index to a scratch reg */
    struct tu_cs_entry *perfcntrs_pass_cs_entries;
 
-   struct tu_cs_entry cmdbuf_start_a725_quirk_entry;
+   struct tu_cs_entry cmdbuf_QCTDD09112208_cmdbuf_start_cs_entry;
 
    struct tu_cs_entry bin_preamble_entry, bin_preamble_bv_entry;
 
@@ -492,6 +493,9 @@ struct tu_device
 
    uint32_t vis_stream_count;
    uint32_t vis_stream_size;
+
+   /* Monotonically increasing counter assigned to each tu_image at creation. */
+   uint64_t next_image_id;
 };
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
@@ -715,13 +719,25 @@ tu_bo_init_new_cached(struct tu_device *dev, struct vk_object_base *base,
                       enum tu_bo_alloc_flags flags, const char *name)
 {
    return tu_bo_init_new_explicit_iova(
-      dev, base, out_bo, size, 0,
+      dev, base, out_bo, size, 0, 0,
       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
          (dev->physical_device->has_cached_coherent_memory ? 
           VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0),
       flags, NULL, name);
+}
+
+/* Return BO flags necessary for IBs */
+static inline enum tu_bo_alloc_flags
+tu_bo_ib_flags(struct tu_device *dev)
+{
+   (void)dev; /* TODO don't do this workaround when newer FW comes out */
+   /* All known firmwares have a bug where preemption can cause the wrong IB
+    * contents to be fetched if there is 32B rollover (i.e. the IB crosses a
+    * 4GB boundary). Avoid rollover here to workaround it.
+    */
+   return TU_BO_ALLOC_NO_32B_ROLLOVER;
 }
 
 #endif /* TU_DEVICE_H */

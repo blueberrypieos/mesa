@@ -570,6 +570,8 @@ apple_glx_context_surface_changed(unsigned int uid, pthread_t caller)
                                  uid);
 
             xp_update_gl_context(ac->context_obj);
+            /* Workaround for a macOS 26 bug.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523 */
+            apple_glx_surface_fix_position(&ac->drawable->types.surface, ac->context_obj);
          }
          else {
             ac->need_update = true;
@@ -603,6 +605,9 @@ apple_glx_context_update(Display * dpy, void *ptr)
 
    if (ac->need_update) {
       xp_update_gl_context(ac->context_obj);
+      /* Workaround for a macOS 26 bug.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523 */
+      if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type)
+         apple_glx_surface_fix_position(&ac->drawable->types.surface, ac->context_obj);
       ac->need_update = false;
 
       apple_glx_log_debug("%s: updating context %p", __func__, ptr);
@@ -641,4 +646,46 @@ apple_glx_context_uses_stereo(void *ptr)
    struct apple_glx_context *ac = ptr;
 
    return ac->uses_stereo;
+}
+
+bool
+apple_glx_context_set_swap_interval(void *ptr, int interval)
+{
+   struct apple_glx_context *ac = ptr;
+   GLint value = interval;
+   CGLError error;
+
+   if (!ac)
+      return false;
+
+   error = apple_cgl.set_parameter(ac->context_obj, kCGLCPSwapInterval, &value);
+   if (kCGLNoError != error) {
+      apple_glx_log_error("%s: CGLSetParameter failed: %s", __func__,
+                          apple_cgl.error_string(error));
+      return false;
+   }
+
+   return true;
+}
+
+bool
+apple_glx_context_get_swap_interval(void *ptr, int *interval)
+{
+   struct apple_glx_context *ac = ptr;
+   GLint value = 0;
+   CGLError error;
+
+   if (!ac)
+      return false;
+
+   error = apple_cgl.get_parameter(ac->context_obj, kCGLCPSwapInterval, &value);
+   if (kCGLNoError != error) {
+      apple_glx_log_error("%s: CGLGetParameter failed: %s", __func__,
+                          apple_cgl.error_string(error));
+      return false;
+   }
+
+   *interval = value;
+
+   return true;
 }
