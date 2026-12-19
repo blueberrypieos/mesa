@@ -5,6 +5,7 @@
 #include "nvk_image.h"
 
 #include "nvk_device.h"
+#include "nvk_instance.h"
 #include "nvk_device_memory.h"
 #include "nvk_entrypoints.h"
 #include "nvk_format.h"
@@ -61,12 +62,12 @@ nvk_get_image_plane_format_features(const struct nvk_physical_device *pdev,
    if (nil_format_supports_texturing(&pdev->info, p_format)) {
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
       features |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+      if (pdev->info.cls_eng3d >= MAXWELL_B)
+         features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
    }
 
    if (nil_format_supports_filtering(&pdev->info, p_format)) {
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-      if (pdev->info.cls_eng3d >= MAXWELL_B)
-         features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
    }
 
    /* TODO: VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT */
@@ -88,6 +89,7 @@ nvk_get_image_plane_format_features(const struct nvk_physical_device *pdev,
          return 0;
 
       features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+      features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
    }
 
    if (nvk_format_supports_storage(pdev, p_format)) {
@@ -183,6 +185,14 @@ nvk_get_image_format_features(const struct nvk_physical_device *pdev,
 
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+
+   /* At least advertise support for NV12. This is incomplete. */
+   const struct nvk_instance *instance = nvk_physical_device_instance(pdev);
+   if (vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+       nvk_video_enabled(instance, &pdev->info)) {
+      features |= VK_FORMAT_FEATURE_VIDEO_DECODE_OUTPUT_BIT_KHR;
+      features |= VK_FORMAT_FEATURE_VIDEO_DECODE_DPB_BIT_KHR;
+   }
 
    return features;
 }
@@ -641,10 +651,10 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
       .maxResourceSize = UINT32_MAX, /* TODO */
    };
 
-   vk_foreach_struct(s, pImageFormatProperties->pNext) {
-      switch (s->sType) {
+   vk_foreach_struct(sType, s, pImageFormatProperties->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {
-         VkExternalImageFormatProperties *p = (void *)s;
+         VkExternalImageFormatProperties *p = s;
          /* From the Vulkan 1.3.256 spec:
           *
           *    "If handleType is 0, vkGetPhysicalDeviceImageFormatProperties2
@@ -659,18 +669,18 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
          break;
       }
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
-         VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = (void *) s;
+         VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = s;
          ycbcr_props->combinedImageSamplerDescriptorCount = plane_count;
          break;
       }
       case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT: {
-         VkHostImageCopyDevicePerformanceQueryEXT *host_props = (void *) s;
+         VkHostImageCopyDevicePerformanceQueryEXT *host_props = s;
          host_props->optimalDeviceAccess = true;
          host_props->identicalMemoryLayout = true;
          break;
       }
       default:
-         vk_debug_ignored_stype(s->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }
@@ -687,6 +697,21 @@ vk_image_type_to_nil_dim(VkImageType type)
    case VK_IMAGE_TYPE_3D:  return NIL_IMAGE_DIM_3D;
    default:
       UNREACHABLE("Invalid image type");
+   }
+}
+
+static enum VkResult
+nil_image_error_to_vk_result(nil_image_error e)
+{
+   switch (e) {
+   case NIL_IMAGE_ERROR_SUCCESS:
+      return VK_SUCCESS;
+   case NIL_IMAGE_ERROR_INVALID_STRIDE:
+      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+   case NIL_IMAGE_ERROR_UNKNOWN:
+      return VK_ERROR_UNKNOWN;
+   default:
+      UNREACHABLE("Invalid nil_image_error");
    }
 }
 
@@ -943,18 +968,31 @@ nvk_image_init(struct nvk_device *dev,
             explicit_offsets_B[plane] = mod_explicit_info->pPlaneLayouts[plane].offset;
          }
       } else {
-         /* Non-linear modifiers are not supported with YCbCr */
-         assert(image->plane_count == 1);
          const struct VkImageDrmFormatModifierListCreateInfoEXT *mod_list_info =
             vk_find_struct_const(pCreateInfo->pNext,
                                  IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
 
-         enum pipe_format p_format =
-            nvk_format_to_pipe_format(image->vk.format);
-         image->vk.drm_format_mod =
-            nil_select_best_drm_format_mod(&pdev->info, nil_format(p_format),
-                                           mod_list_info->drmFormatModifierCount,
-                                           mod_list_info->pDrmFormatModifiers);
+         if (ycbcr_info != NULL) {
+            /* Multi-planar formats only ever advertise LINEAR (see
+             * nvk_get_drm_format_properties()), and nil has no format for the
+             * combined multi-planar format, so pick LINEAR out of the list
+             * rather than asking nil to choose.
+             */
+            image->vk.drm_format_mod = DRM_FORMAT_MOD_INVALID;
+            for (uint32_t i = 0; i < mod_list_info->drmFormatModifierCount; i++) {
+               if (mod_list_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR) {
+                  image->vk.drm_format_mod = DRM_FORMAT_MOD_LINEAR;
+                  break;
+               }
+            }
+         } else {
+            enum pipe_format p_format =
+               nvk_format_to_pipe_format(image->vk.format);
+            image->vk.drm_format_mod =
+               nil_select_best_drm_format_mod(&pdev->info, nil_format(p_format),
+                                              mod_list_info->drmFormatModifierCount,
+                                              mod_list_info->pDrmFormatModifiers);
+         }
          assert(image->vk.drm_format_mod != DRM_FORMAT_MOD_INVALID);
       }
 
@@ -982,11 +1020,12 @@ nvk_image_init(struct nvk_device *dev,
                .usage = usage & ~NIL_IMAGE_USAGE_LINEAR_BIT,
             };
 
-            bool ok = nil_image_init(&pdev->info,
-                                     &image->linear_tiled_shadows[plane].nil,
-                                     &tiled_shadow_nil_info);
-            if (!ok)
-               return vk_errorf(dev, VK_ERROR_UNKNOWN,
+            nil_image_error err =
+               nil_image_init(&pdev->info,
+                              &image->linear_tiled_shadows[plane].nil,
+                              &tiled_shadow_nil_info);
+            if (err)
+               return vk_errorf(dev, nil_image_error_to_vk_result(err),
                                 "Invalid image creation parameters");
 
             /* These are always allocated by the driver so the offset
@@ -1044,21 +1083,21 @@ nvk_image_init(struct nvk_device *dev,
    if (usage & NIL_IMAGE_USAGE_VIDEO_BIT) {
       assert(!image->disjoint);
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-         bool ok = nil_image_init_planar(&pdev->info,
-                                         &image->planes[plane].nil,
-                                         nil_info, plane,
-                                         image->plane_count);
-         if (!ok)
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         nil_image_error err = nil_image_init_planar(&pdev->info,
+                                                     &image->planes[plane].nil,
+                                                     nil_info, plane,
+                                                     image->plane_count);
+         if (err)
+            return vk_errorf(dev, nil_image_error_to_vk_result(err),
                              "Invalid image creation parameters");
       }
    } else {
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-         bool ok = nil_image_init(&pdev->info,
-                                  &image->planes[plane].nil,
-                                  &nil_info[plane]);
-         if (!ok)
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         nil_image_error err = nil_image_init(&pdev->info,
+                                              &image->planes[plane].nil,
+                                              &nil_info[plane]);
+         if (err)
+            return vk_errorf(dev, nil_image_error_to_vk_result(err),
                              "Invalid image creation parameters");
       }
    }
@@ -1104,11 +1143,11 @@ nvk_image_init(struct nvk_device *dev,
          .usage = usage,
       };
 
-      bool ok = nil_image_init(&pdev->info,
-                               &image->stencil_copy_temp.nil,
-                               &stencil_nil_info);
-      if (!ok)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+      nil_image_error nil_err = nil_image_init(&pdev->info,
+                                               &image->stencil_copy_temp.nil,
+                                               &stencil_nil_info);
+      if (nil_err)
+         return vk_errorf(dev, nil_image_error_to_vk_result(nil_err),
                           "Invalid image creation parameters");
 
       image->stencil_copy_temp.plane_align_B =
@@ -1128,7 +1167,10 @@ nvk_image_init(struct nvk_device *dev,
       image->image_align_B = MAX2(plane_align_B, image->image_align_B);
 
       if (explicit_offsets_B[plane] >= 0) {
-         assert(explicit_offsets_B[plane] % plane_align_B == 0);
+         if (explicit_offsets_B[plane] % plane_align_B != 0)
+            return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                             "Unaligned image offset");
+
          image->planes[plane].plane_offset_B = explicit_offsets_B[plane];
          image->image_size_B =
             MAX2((explicit_offsets_B[plane] + image->planes[plane].nil.size_B),
@@ -1354,10 +1396,10 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
    pMemoryRequirements->memoryRequirements.alignment = align_B;
    pMemoryRequirements->memoryRequirements.size = size_B;
 
-   vk_foreach_struct_const(ext, pMemoryRequirements->pNext) {
-      switch (ext->sType) {
+   vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+      switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
-         VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         VkMemoryDedicatedRequirements *dedicated = ext;
          if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
              image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
             dedicated->prefersDedicatedAllocation = true;
@@ -1379,7 +1421,7 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
          break;
       }
       default:
-         vk_debug_ignored_stype(ext->sType);
+         vk_debug_ignored_stype(sType);
          break;
       }
    }

@@ -174,7 +174,7 @@ pan_afbc_superblock_size(uint64_t modifier)
    }
 }
 
-/* Same as pan_afbc_superblock_size_el() but counted in block elements
+/* Same as pan_afbc_superblock_size() but counted in block elements
  * instead of pixels. For anything non-YUV this is the same. */
 static inline struct pan_image_block_size
 pan_afbc_superblock_size_el(enum pipe_format format, uint64_t modifier)
@@ -188,6 +188,41 @@ pan_afbc_superblock_size_el(enum pipe_format format, uint64_t modifier)
       .width = sb_size_px.width / util_format_get_blockwidth(format),
       .height = sb_size_px.height / util_format_get_blockheight(format),
    };
+}
+
+/* Same as pan_afbc_superblock_size_el() but counted in bytes
+ * instead of pixels. This could involve some alignment
+ * padding for some YUV formats; we also need to know the plane
+ * we're dealing with to know the blocksize */
+static inline uint32_t
+pan_afbc_superblock_size_B(enum pipe_format format, uint64_t modifier,
+                           unsigned plane_idx)
+{
+   struct pan_image_block_size sb_size_el =
+      pan_afbc_superblock_size_el(format, modifier);
+   uint32_t size_B = sb_size_el.width * sb_size_el.height *
+      pan_format_get_plane_blocksize(format, plane_idx);
+
+   /* For sparse or tiled formats, each superblock payload must be
+    * rounded up to a multiple of 128 bytes. For most formats this
+    * will happen naturally, but for a few 10 bit ones it won't.
+    * Add an assert so we see if anything unexpected happens.
+    */
+   switch (format) {
+   case PIPE_FORMAT_R10G10B10_420_UNORM_PACKED:
+   case PIPE_FORMAT_R10_G10B10_420_UNORM:
+   case PIPE_FORMAT_R10_G10B10_422_UNORM:
+      /* expected not to already be aligned */
+      break;
+   default:
+      /* verify that they are aligned */
+      assert(size_B % 128 == 0);
+      break;
+   }
+   if (modifier & (AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_TILED))
+      size_B = ALIGN_POT(size_B, 128);
+
+   return size_B;
 }
 
 /*
@@ -472,6 +507,8 @@ pan_afbc_unswizzled_format(unsigned arch, enum pipe_format format)
       return PIPE_FORMAT_R5G6B5_UNORM;
 
    case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_B5G5R5X1_UNORM:
+   case PIPE_FORMAT_R5G5B5X1_UNORM:
       return PIPE_FORMAT_R5G5B5A1_UNORM;
 
    case PIPE_FORMAT_R10G10B10X2_UNORM:
@@ -480,10 +517,15 @@ pan_afbc_unswizzled_format(unsigned arch, enum pipe_format format)
       return PIPE_FORMAT_R10G10B10A2_UNORM;
 
    case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_B4G4R4X4_UNORM:
+   case PIPE_FORMAT_R4G4B4X4_UNORM:
       return PIPE_FORMAT_R4G4B4A4_UNORM;
    case PIPE_FORMAT_A4B4G4R4_UNORM:
       /* v7 can only support AFBC for RGB and BGR */
       return arch == 7 ? format : PIPE_FORMAT_R4G4B4A4_UNORM;
+
+   case PIPE_FORMAT_R16G16B16X16_UNORM:
+      return PIPE_FORMAT_R16G16B16A16_UNORM;
 
    default:
       return format;
@@ -558,6 +600,7 @@ pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
    case PIPE_FORMAT_R16G16_UNORM:
    case PIPE_FORMAT_R16G16B16_UNORM:
    case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16G16B16X16_UNORM:
       if (arch < 10)
          return PAN_AFBC_MODE_INVALID;
       else

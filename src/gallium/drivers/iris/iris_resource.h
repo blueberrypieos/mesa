@@ -161,7 +161,7 @@ struct iris_resource {
  */
 struct iris_state_ref {
    struct pipe_resource *res;
-   uint32_t offset;
+   uint64_t offset;
 };
 
 /**
@@ -505,4 +505,35 @@ void iris_resource_finish_render(struct iris_context *ice,
                                  enum isl_aux_usage aux_usage);
 
 void iris_surface_destroy(struct iris_surface *surf);
+
+static inline void
+iris_u_upload_alloc_ref_to_iris_state_ref(struct u_upload_mgr *upload,
+                                          unsigned min_out_offset,
+                                          unsigned size,
+                                          unsigned alignment,
+                                          struct iris_state_ref *state_ref,
+                                          void **ptr)
+{
+   uint32_t offset;
+
+   u_upload_alloc_ref(upload, min_out_offset, size, alignment, &offset,
+                      &state_ref->res, ptr);
+   state_ref->offset = offset;
+}
+
+static inline void
+iris_u_upload_data_ref_to_iris_state_ref(struct u_upload_mgr *upload,
+                                         unsigned min_out_offset,
+                                         unsigned size,
+                                         unsigned alignment,
+                                         const void *data,
+                                         struct iris_state_ref *state_ref)
+{
+   uint32_t offset;
+
+   u_upload_data_ref(upload, min_out_offset, size, alignment, data, &offset,
+                     &state_ref->res);
+   state_ref->offset = offset;
+}
+
 #endif

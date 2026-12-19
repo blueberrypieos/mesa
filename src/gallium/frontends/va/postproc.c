@@ -295,6 +295,8 @@ vlVaPostProc(vlVaDriver *drv, vlVaContext *context, struct pipe_video_buffer *sr
             .entrypoint = PIPE_VIDEO_ENTRYPOINT_PROCESSING,
          };
          drv->proc = vl_create_proc(drv->pipe, &templat);
+         if (drv->proc)
+            pipe_reference_init(&drv->proc->reference, 1);
       }
       proc = drv->proc;
    }
@@ -310,8 +312,17 @@ vlVaPostProc(vlVaDriver *drv, vlVaContext *context, struct pipe_video_buffer *sr
 
    proc->process_frame(proc, src, param);
 
-   if (!context && proc->end_frame(proc, dst, &param->base) != 0)
-      return VA_STATUS_ERROR_OPERATION_FAILED;
+   if (!context) {
+      if (proc->end_frame(proc, dst, &param->base) != 0)
+         return VA_STATUS_ERROR_OPERATION_FAILED;
+
+      if (proc->flush &&
+          drv->pipe->screen->get_video_param(drv->pipe->screen,
+                                             proc->profile,
+                                             proc->entrypoint,
+                                             PIPE_VIDEO_CAP_REQUIRES_FLUSH_ON_END_FRAME))
+         proc->flush(proc);
+   }
 
    return VA_STATUS_SUCCESS;
 }
@@ -629,7 +640,8 @@ vlVaHandleVAProcPipelineParameterBufferType(vlVaDriver *drv, vlVaContext *contex
       vpp.base.out_fence = &dst_surface->fence;
       context->proc.vpp = vpp;
       context->proc.dst_surface = dst_surface;
-      vlVaSetSurfaceContext(drv, dst_surface, context);
+      dst_surface->entrypoint = context->templat.entrypoint;
+      pipe_video_codec_reference(&dst_surface->codec, context->decoder);
       return VA_STATUS_SUCCESS;
    }
 

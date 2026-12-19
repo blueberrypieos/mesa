@@ -184,6 +184,8 @@ struct lp_build_nir_soa_context
    struct lp_build_context scalar_int64_bld;
    struct lp_build_context scalar_bool_bld;
 
+   bool is_callee;
+
    LLVMValueRef *ssa_defs;
    struct hash_table *regs;
    struct hash_table *vars;
@@ -374,6 +376,9 @@ lp_exec_mask_is_nz(struct lp_build_nir_soa_context *bld)
    if (bld->shader->info.stage == MESA_SHADER_FRAGMENT && bld->shader->info.fs.uses_discard)
       return false;
 
+   if (bld->is_callee)
+      return false;
+
    return !bld->exec_mask.has_mask;
 }
 
@@ -385,6 +390,9 @@ invocation_0_must_be_active(struct lp_build_nir_soa_context *bld)
     * lp_build_tgsi_params.mask setup in draw_llvm.c and lp_state_*.c)
     */
    if (bld->shader->info.stage == MESA_SHADER_FRAGMENT)
+      return false;
+
+   if (bld->is_callee)
       return false;
 
    /* If we're in some control flow right now, then invocation 0 may be
@@ -727,11 +735,15 @@ static void emit_load_var(struct lp_build_nir_soa_context *bld,
             LLVMValueRef result2;
 
             result[i] = bld->gs_iface->fetch_input(bld->gs_iface, &bld->base,
-                                                   false, vertex_index_val, 0, attrib_index_val, swizzle_index_val);
+                                                   indir_vertex_index ? true : false,
+                                                   indir_vertex_index ? indir_vertex_index : vertex_index_val,
+                                                   0, attrib_index_val, swizzle_index_val);
             if (bit_size == 64) {
                LLVMValueRef swizzle_index_val = lp_build_const_int32(gallivm, idx + 1);
                result2 = bld->gs_iface->fetch_input(bld->gs_iface, &bld->base,
-                                                    false, vertex_index_val, 0, attrib_index_val, swizzle_index_val);
+                                                    indir_vertex_index ? true : false,
+                                                    indir_vertex_index ? indir_vertex_index : vertex_index_val,
+                                                    0, attrib_index_val, swizzle_index_val);
                result[i] = emit_fetch_64bit(bld, result[i], result2);
             }
          } else if (bld->tes_iface) {
@@ -1291,7 +1303,7 @@ ssbo_base_pointer(struct lp_build_nir_soa_context *bld,
 
    LLVMValueRef ssbo_idx = invocation ? LLVMBuildExtractElement(gallivm->builder, index, invocation, "") : index;
 
-   if (!invocation_0_must_be_active(bld) &&
+   if (!lp_exec_mask_is_nz(bld) &&
        LLVMGetTypeKind(LLVMTypeOf(ssbo_idx)) == LLVMIntegerTypeKind &&
        LLVMGetIntTypeWidth(LLVMTypeOf(ssbo_idx)) == 64) {
       LLVMValueRef exec_mask = mask_vec_with_helpers(bld);
@@ -2371,13 +2383,21 @@ static void emit_reduce(struct lp_build_nir_soa_context *bld, LLVMValueRef src,
    struct lp_build_context *vec_bld = is_flt ? get_flt_bld(bld, bit_size, true) :
       get_int_bld(bld, is_unsigned, bit_size, true);
 
+   /* x86 lacks native FP16 arithmetic (without AVX512-FP16) and LLVM has no
+    * software runtime libcall for f16 fminnum/fmaxnum, leading to a fatal
+    * error during SelectionDAG. Fall back to the element-wise reduction loop
+    * unless AVX512-FP16 is supported. */
+   bool f16_minmax_supported = util_get_cpu_caps()->has_avx512fp16;
+   bool is_f16_minmax = is_flt && bit_size == 16 &&
+                        (reduction_op == nir_op_fmin || reduction_op == nir_op_fmax);
    /*
     * For a reduce operation with the correct cluster size, the llvm
     * intrinsics can be used as long as the exec_mask is taken into account.
     * Values are defaulted in disabled lanes depending on the operation.
     */
    if (instr->intrinsic == nir_intrinsic_reduce &&
-       cluster_size == bld->int_bld.type.length) {
+       cluster_size == bld->int_bld.type.length &&
+       (f16_minmax_supported || !is_f16_minmax)) {
       char intrinsic[64];
       uint32_t length = vec_bld->type.length;
       uint32_t src_width = bit_size;
@@ -3330,6 +3350,7 @@ do_alu_action(struct lp_build_nir_soa_context *bld,
       result = lp_build_abs(float_bld, src[0]);
       break;
    case nir_op_fadd:
+   case nir_op_fadd_rtne:
       result = lp_build_add(float_bld, src[0], src[1]);
       break;
    case nir_op_fceil:
@@ -3777,9 +3798,17 @@ get_deref_offset(struct lp_build_nir_soa_context *bld, nir_deref_instr *instr,
 
    if (vertex_index_out != NULL || vertex_index_ref != NULL) {
       if (vertex_index_ref) {
-         *vertex_index_ref = get_src(bld, &path.path[idx_lvl]->arr.index, 0);
-         if (vertex_index_out)
-            *vertex_index_out = 0;
+         nir_src src = path.path[idx_lvl]->arr.index;
+         if (vertex_index_out && nir_src_is_const(src)) {
+            *vertex_index_ref = NULL;
+            *vertex_index_out = nir_src_as_uint(src);
+         } else {
+            LLVMValueRef idx_src = get_src(bld, &src, 0);
+            idx_src = cast_type(bld, idx_src, nir_type_uint, 32);
+            *vertex_index_ref = idx_src;
+            if (vertex_index_out)
+               *vertex_index_out = 0;
+         }
       } else {
          *vertex_index_out = nir_src_as_uint(path.path[idx_lvl]->arr.index);
       }
@@ -4042,7 +4071,7 @@ visit_load_var(struct lp_build_nir_soa_context *bld,
 
       get_deref_offset(bld, deref, vs_in,
                    gs_in ? &vertex_index : NULL,
-                   (tcs_in || tcs_out || tes_in) ? &indir_vertex_index : NULL,
+                   (gs_in || tcs_in || tcs_out || tes_in) ? &indir_vertex_index : NULL,
                    &const_index, &indir_index);
 
       /* Return undef for loads definitely outside of the array bounds
@@ -4233,6 +4262,21 @@ visit_get_ssbo_size(struct lp_build_nir_soa_context *bld,
    ssbo_base_pointer(bld, 8, idx, lp_value_is_divergent(idx) ? first_active_invocation(bld, true) : NULL, &size);
 
    result[0] = size;
+}
+
+static void
+visit_load_ssbo_address(struct lp_build_nir_soa_context *bld,
+                        nir_intrinsic_instr *instr,
+                        LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
+{
+   struct gallivm_state *gallivm = bld->base.gallivm;
+   LLVMValueRef idx = get_src(bld, &instr->src[0], 0);
+   idx = cast_type(bld, idx, nir_type_uint, nir_src_bit_size(instr->src[0]));
+
+   LLVMValueRef addr = ssbo_base_pointer(bld, 0, idx, lp_value_is_divergent(idx) ? first_active_invocation(bld, true) : NULL, NULL);
+
+   addr = LLVMBuildPtrToInt(gallivm->builder, addr, bld->int64_bld.elem_type, "");
+   result[0] = addr;
 }
 
 static void
@@ -5064,6 +5108,9 @@ visit_intrinsic(struct lp_build_nir_soa_context *bld,
       break;
    case nir_intrinsic_get_ssbo_size:
       visit_get_ssbo_size(bld, instr, result);
+      break;
+   case nir_intrinsic_load_ssbo_address:
+      visit_load_ssbo_address(bld, instr, result);
       break;
    case nir_intrinsic_load_vertex_id:
    case nir_intrinsic_load_primitive_id:
@@ -5991,6 +6038,7 @@ void lp_build_nir_soa_func(struct gallivm_state *gallivm,
    bld.fns = params->fns;
    bld.func = params->current_func;
    bld.mask = params->mask;
+   bld.is_callee = !impl->function->is_entrypoint;
    bld.inputs = params->inputs;
    bld.outputs = outputs;
    bld.consts_ptr = params->consts_ptr;

@@ -291,7 +291,9 @@ v3dv_CreateQueryPool(VkDevice _device,
       /* After the counters we store avalability data, 1 byte/query */
       pool->occlusion.avail_offset = bo_size;
       bo_size += pool->query_count;
-      pool->occlusion.bo = v3dv_bo_alloc(device, bo_size, "query:o", true);
+      pool->occlusion.bo = v3dv_bo_alloc(device, bo_size, "query:o", true,
+                                         VK_OBJECT_TYPE_QUERY_POOL,
+                                         vk_object_to_u64_handle(&pool->base));
       if (!pool->occlusion.bo) {
          result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail;
@@ -324,7 +326,9 @@ v3dv_CreateQueryPool(VkDevice _device,
        * timestamps tightly packed first in the buffer.
        */
       const uint32_t bo_size = pool->query_count * 8;
-      pool->timestamp.bo = v3dv_bo_alloc(device, bo_size, "query:t", true);
+      pool->timestamp.bo = v3dv_bo_alloc(device, bo_size, "query:t", true,
+                                         VK_OBJECT_TYPE_QUERY_POOL,
+                                         vk_object_to_u64_handle(&pool->base));
       if (!pool->timestamp.bo) {
          result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail;
@@ -393,9 +397,9 @@ fail:
    }
 
    if (pool->occlusion.bo)
-      v3dv_bo_free(device, pool->occlusion.bo);
+      v3dv_bo_free(device, pool->occlusion.bo, 0);
    if (pool->timestamp.bo)
-      v3dv_bo_free(device, pool->timestamp.bo);
+      v3dv_bo_free(device, pool->timestamp.bo, 0);
    if (pool->queries)
       vk_free2(&device->vk.alloc, pAllocator, pool->queries);
    pool_destroy_meta_resources(device, pool);
@@ -416,10 +420,10 @@ v3dv_DestroyQueryPool(VkDevice _device,
       return;
 
    if (pool->occlusion.bo)
-      v3dv_bo_free(device, pool->occlusion.bo);
+      v3dv_bo_free(device, pool->occlusion.bo, 0);
 
    if (pool->timestamp.bo)
-      v3dv_bo_free(device, pool->timestamp.bo);
+      v3dv_bo_free(device, pool->timestamp.bo, 0);
 
    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
       for (uint32_t i = 0; i < pool->query_count; i++)
@@ -502,7 +506,6 @@ query_wait_available(struct v3dv_device *device,
                                  &device->query_mutex,
                                  &timeout);
          if (ret != thrd_success) {
-            mtx_unlock(&device->query_mutex);
             result = vk_device_set_lost(&device->vk, "Query wait failed");
             break;
          }
@@ -511,15 +514,14 @@ query_wait_available(struct v3dv_device *device,
 
       if (result != VK_SUCCESS)
          return result;
+   }
 
-      /* For performance queries, we also need to wait for the relevant syncobj
-       * to be signaled to ensure completion of the GPU work.
-       */
-      if (pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR &&
-          vk_sync_wait(&device->vk, q->perf.last_job_sync,
-                       0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS) {
-        return vk_device_set_lost(&device->vk, "Query job wait failed");
-      }
+   /* For performance queries, we also need to wait for the relevant syncobj
+    * to be signaled to ensure completion of the GPU work.
+    */
+   if (vk_sync_wait(&device->vk, q->perf.last_job_sync,
+                    0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS) {
+      return vk_device_set_lost(&device->vk, "Query job wait failed");
    }
 
    return result;

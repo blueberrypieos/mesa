@@ -1834,7 +1834,7 @@ static void si_upload_bindless_descriptors(struct si_context *sctx)
    /* Wait for graphics/compute to be idle before updating the resident
     * descriptors directly in memory, in case the GPU is using them.
     */
-   si_emit_barrier_direct(sctx, SI_BARRIER_SYNC_PS | SI_BARRIER_SYNC_CS);
+   si_emit_barrier_direct(sctx, AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS);
 
    util_dynarray_foreach (&sctx->resident_tex_handles, struct si_texture_handle *, tex_handle) {
       unsigned desc_slot = (*tex_handle)->desc_slot;
@@ -1856,12 +1856,16 @@ static void si_upload_bindless_descriptors(struct si_context *sctx)
       (*img_handle)->desc_dirty = false;
    }
 
-   /* Invalidate scalar L0 because the cache doesn't know that L2 changed. */
-   sctx->barrier_flags |= SI_BARRIER_INV_SMEM;
+   /* Invalidate scalar L0 because the cache doesn't know that L2 changed.
+    * We don't need to dirty the barrier atom because if we reach this point
+    * it means the barrier emit function will be entered thanks to
+    * si_mark_bindless_descriptors_dirty.
+    */
+   sctx->barrier_flags |= AC_BARRIER_INV_SMEM;
 
    /* TODO: Range-invalidate GL2 */
    if (sctx->screen->info.cp_sdma_ge_use_system_memory_scope)
-      sctx->barrier_flags |= SI_BARRIER_INV_L2;
+      sctx->barrier_flags |= AC_BARRIER_INV_L2;
 
    sctx->bindless_descriptors_dirty = false;
 }
@@ -2657,7 +2661,11 @@ static void si_make_texture_handle_resident(struct pipe_context *ctx, uint64_t h
          struct si_texture *tex = (struct si_texture *)sview->base.texture;
 
          if (sctx->gfx_level < GFX12) {
-            if (depth_needs_decompression(tex, sview->is_stencil_sampler)) {
+            /* Unlike bound samplers, resident handles aren't updated when the texture is
+             * rendered to later, so always check depth textures for decompression. It does
+             * nothing while the texture isn't dirty.
+             */
+            if (tex->db_compatible) {
                util_dynarray_append(&sctx->resident_tex_needs_depth_decompress,
                                     tex_handle);
             }

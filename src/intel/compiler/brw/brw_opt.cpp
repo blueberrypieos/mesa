@@ -61,13 +61,6 @@ brw_optimize(brw_shader &s)
     */
    OPT(brw_insert_load_reg);
 
-   /* Track how much non-SSA at this point. */
-   {
-      const brw_def_analysis &defs = s.def_analysis.require();
-      s.shader_stats.non_ssa_registers_after_nir =
-         defs.count() - defs.ssa_count();
-   }
-
    do {
       progress = false;
       pass_num = 0;
@@ -91,6 +84,16 @@ brw_optimize(brw_shader &s)
 
    if (OPT(brw_opt_combine_convergent_txf))
       OPT(brw_opt_copy_propagation_defs);
+
+   /* Call this before brw_opt_combine_constants because it can eliminate some
+    * cases where constants would need to be combined.
+    *
+    * Also call it before brw_lower_load_payload because that pass (and the
+    * optimizations that follow) cause there to be orders of magnitude fewer
+    * defs in the shader for brw_opt_mac to use. This results in it making
+    * quite a bit less progress.
+    */
+   OPT(brw_opt_mac);
 
    if (OPT(brw_lower_load_reg)) {
       OPT(brw_opt_copy_propagation);
@@ -135,7 +138,7 @@ brw_optimize(brw_shader &s)
    if (!OPT(brw_opt_copy_propagation_defs))
       OPT(brw_opt_copy_propagation);
 
-   if (s.devinfo->ver >= 30)
+   if (s.devinfo->ver >= 30 && !s.key->use_efficient_64bit)
       OPT(brw_opt_send_to_send_gather);
 
    OPT(brw_opt_split_sends);
@@ -212,7 +215,8 @@ brw_optimize(brw_shader &s)
    if (s.devinfo->ver >= 30)
       OPT(brw_opt_send_gather_to_send);
 
-   OPT(brw_lower_uniform_pull_constant_loads);
+   if (!s.devinfo->has_lsc)
+      OPT(brw_lower_uniform_pull_constant_loads);
 
    /* Do this before brw_lower_send_descriptors. */
    OPT(brw_workaround_memory_fence_before_eot);
@@ -560,22 +564,10 @@ bool
 brw_opt_remove_extra_rounding_modes(brw_shader &s)
 {
    bool progress = false;
-   unsigned execution_mode = s.nir->info.float_controls_execution_mode;
-
-   brw_rnd_mode base_mode = BRW_RND_MODE_UNSPECIFIED;
-   if ((FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16 |
-        FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
-        FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP64) &
-       execution_mode)
-      base_mode = BRW_RND_MODE_RTNE;
-   if ((FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16 |
-        FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 |
-        FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP64) &
-       execution_mode)
-      base_mode = BRW_RND_MODE_RTZ;
 
    foreach_block (block, s.cfg) {
-      brw_rnd_mode prev_mode = base_mode;
+      /* A predecessor may have changed the rounding mode. */
+      brw_rnd_mode prev_mode = BRW_RND_MODE_UNSPECIFIED;
 
       foreach_inst_in_block_safe (brw_inst, inst, block) {
          if (inst->opcode == SHADER_OPCODE_RND_MODE) {
@@ -586,6 +578,12 @@ brw_opt_remove_extra_rounding_modes(brw_shader &s)
                progress = true;
             } else {
                prev_mode = mode;
+            }
+         } else if (inst->opcode == SHADER_OPCODE_FLOAT_CONTROL_MODE) {
+            assert(inst->src[0].file == IMM && inst->src[1].file == IMM);
+            if ((inst->src[1].ud & BRW_CR0_RND_MODE_MASK) == BRW_CR0_RND_MODE_MASK) {
+               prev_mode = (brw_rnd_mode) ((inst->src[0].ud & BRW_CR0_RND_MODE_MASK) >>
+                                           BRW_CR0_RND_MODE_SHIFT);
             }
          }
       }

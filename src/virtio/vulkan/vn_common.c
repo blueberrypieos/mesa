@@ -15,8 +15,8 @@
 #include "util/log.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
-#include "venus-protocol/vn_protocol_driver_info.h"
 #include "vk_enum_to_str.h"
+#include "vn_protocol_driver_info.h"
 
 #include "vn_instance.h"
 #include "vn_ring.h"
@@ -342,7 +342,10 @@ vn_tls_get_ring(struct vn_instance *instance)
    mtx_init(&tls_ring->mutex, mtx_plain);
    tls_ring->instance = instance;
    list_add(&tls_ring->tls_head, &tls->tls_rings);
+
+   simple_mtx_lock(&instance->ring.tls_rings_mutex);
    list_add(&tls_ring->vk_head, &instance->ring.tls_rings);
+   simple_mtx_unlock(&instance->ring.tls_rings_mutex);
 
    return tls_ring->ring;
 }
