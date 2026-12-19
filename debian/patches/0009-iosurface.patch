@@ -4,7 +4,7 @@ Description: Import dedicated IOSurfaces in PanVK on PIE
  Build the VK_PIE_iosurface sources.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-18
+Last-Update: 2026-12-19
 ---
 --- a/src/panfrost/lib/kmod/pan_kmod.c
 +++ b/src/panfrost/lib/kmod/pan_kmod.c
@@ -12,11 +12,11 @@ Last-Update: 2026-12-18
   * Copyright © 2023 Collabora, Ltd.
   * SPDX-License-Identifier: MIT
   */
-+/* Modified 2026-12-18: Share imported IOSurface BOs and allow CPU mapping. */
++/* Modified 2026-12-18: Share imported IOSurface BOs. */
  /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include <string.h>
-@@ -129,21 +130,11 @@ pan_kmod_bo_put(struct pan_kmod_bo *bo)
+@@ -138,21 +139,11 @@
     if (!bo)
        return;
 
@@ -41,14 +41,6 @@ Last-Update: 2026-12-18
        struct pan_kmod_bo **slot = (struct pan_kmod_bo **)util_sparse_array_get(
           &dev->handle_to_bo.array, bo->handle);
 
-@@ -180,7 +171,6 @@ pan_kmod_bo_import_iosurface(struct pan_
-          drmCloseBufferHandle(dev->fd, handle);
-          goto done;
-       }
--      bo->flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
-       *slot = bo;
-    }
- done:
 --- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 @@ -8,6 +8,7 @@
@@ -67,7 +59,7 @@ Last-Update: 2026-12-18
  #endif
  #include "vk_framebuffer.h"
 
-@@ -420,7 +422,10 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _q
+@@ -422,7 +424,10 @@
     VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
     struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
@@ -96,24 +88,18 @@ Last-Update: 2026-12-18
  #else
  #define pie_drm_unmap os_munmap
  #endif
-@@ -49,13 +50,14 @@ panvk_memory_emit_report(struct panvk_de
-       return;
-    }
+@@ -51,8 +52,9 @@
 
+    const uint32_t heap_index =
+       pdev->memory.types[mem->vk.memory_type_index].heapIndex;
 +   const bool imported = mem->vk.import_handle_type || mem->imported_iosurface;
-    VkDeviceMemoryReportEventTypeEXT type;
-    if (alloc_info) {
--      type = mem->vk.import_handle_type
-+      type = imported
-                 ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT
-                 : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
-    } else {
--      type = mem->vk.import_handle_type
-+      type = imported
-                 ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT
-                 : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
-    }
-@@ -73,11 +75,6 @@ panvk_AllocateMemory(VkDevice _device,
+    vk_device_memory_report_emit(
+-      &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
++      &device->vk, result, is_alloc, imported,
+       mem->bo->handle, mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
+       (uintptr_t)(mem), heap_index);
+ }
+@@ -63,11 +65,6 @@
                       const VkAllocationCallbacks *pAllocator,
                       VkDeviceMemory *pMem)
  {
@@ -125,7 +111,7 @@ Last-Update: 2026-12-18
     VK_FROM_HANDLE(panvk_device, device, _device);
     struct panvk_physical_device *physical_device =
        to_panvk_physical_device(device->vk.physical);
-@@ -87,6 +84,19 @@ panvk_AllocateMemory(VkDevice _device,
+@@ -77,6 +74,19 @@
 
     assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
 
@@ -145,7 +131,7 @@ Last-Update: 2026-12-18
     const VkMemoryType *type =
        &physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
 
-@@ -112,20 +122,17 @@ panvk_AllocateMemory(VkDevice _device,
+@@ -102,20 +112,17 @@
 
     if (fd_info && !fd_info->handleType)
        fd_info = NULL;
@@ -169,7 +155,7 @@ Last-Update: 2026-12-18
     } else
  #endif
     if (fd_info) {
-@@ -138,6 +145,7 @@ panvk_AllocateMemory(VkDevice _device,
+@@ -128,6 +135,7 @@
           result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
           goto err_destroy_mem;
        }
@@ -177,7 +163,7 @@ Last-Update: 2026-12-18
     } else {
        uint32_t bo_flags = 0;
 
-@@ -218,7 +226,7 @@ panvk_AllocateMemory(VkDevice _device,
+@@ -207,7 +215,7 @@
                                  pan_kmod_bo_size(mem->bo),
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
 
@@ -186,7 +172,7 @@ Last-Update: 2026-12-18
        /* From the Vulkan spec:
         *
         *    "Importing memory from a file descriptor transfers ownership of
-@@ -371,6 +379,12 @@ panvk_MapMemory2KHR(VkDevice _device, co
+@@ -355,6 +363,12 @@
        return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                            "Memory object already mapped.");
 
@@ -199,7 +185,7 @@ Last-Update: 2026-12-18
     void *host_addr = NULL;
     int map_flags = MAP_SHARED;
 
-@@ -403,6 +417,12 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+@@ -387,6 +401,12 @@
     VK_FROM_HANDLE(panvk_device, device, _device);
     VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
 
@@ -214,15 +200,15 @@ Last-Update: 2026-12-18
           os_mmap(mem->addr.host, pan_kmod_bo_size(mem->bo), PROT_NONE,
 --- a/src/panfrost/vulkan/panvk_vX_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
-@@ -8,6 +8,7 @@
-  *
+@@ -9,6 +9,7 @@
   * SPDX-License-Identifier: MIT
   */
+ /* Modified 2026-12-19: Hide the incremental present extension on PIE. */
 +/* Modified 2026-12-18: Advertise IOSurface imports and gate placed mapping. */
  /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
  /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
-@@ -49,6 +50,9 @@ panvk_per_arch(get_physical_device_exten
+@@ -48,6 +49,9 @@
     bool has_gralloc = vk_android_get_ugralloc() != NULL;
 
     *ext = (struct vk_device_extension_table){
@@ -232,7 +218,7 @@ Last-Update: 2026-12-18
        .KHR_8bit_storage = true,
        .KHR_16bit_storage = true,
        .KHR_shader_atomic_int64 = PAN_ARCH >= 9,
-@@ -721,9 +725,11 @@ panvk_per_arch(get_physical_device_featu
+@@ -749,9 +753,11 @@
        .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
 
        /* VK_EXT_map_memory_placed */
@@ -254,7 +240,7 @@ Last-Update: 2026-12-18
  # Modified 2026-12-13: Select Vulkan include paths and shader generators for PIE.
 
  # Mesa-local imports in the Python files must be declared here for correct
-@@ -55,6 +56,10 @@ vulkan_lite_runtime_deps = [
+@@ -57,6 +58,10 @@
    idep_vulkan_util,
  ]
 
@@ -274,7 +260,7 @@ Last-Update: 2026-12-18
 
  # Mesa-local imports in the Python files must be declared here for correct
  # dependency tracking.
-@@ -110,14 +111,19 @@ vk_struct_type_cast = custom_target(
+@@ -110,14 +111,19 @@
    depend_files : vk_struct_type_cast_depend_files,
  )
 
@@ -298,15 +284,16 @@ Last-Update: 2026-12-18
 
 --- a/src/panfrost/lib/pan_layout.c
 +++ b/src/panfrost/lib/pan_layout.c
-@@ -3,6 +3,7 @@
+@@ -4,6 +4,8 @@
   * Copyright (C) 2018-2019 Alyssa Rosenzweig
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-19: Check CRC and explicit array layout arithmetic for overflow. */
 +/* Modified 2026-12-18: Check image layout arithmetic for overflow. */
 
  #include "pan_layout.h"
  #include "util/log.h"
-@@ -123,12 +124,17 @@ pan_image_layout_init(
+@@ -126,10 +128,14 @@
                                            &layout_constraints, slayout))
           return false;
 
@@ -316,15 +303,27 @@ Last-Update: 2026-12-18
 
        /* Add a CRC buffer at level 0 if necessary */
        if (l == 0 && props->crc) {
++         if (layout_constraints.offset_B > UINT64_MAX - 63)
++            return false;
+          uint64_t crc_start_B = ALIGN_POT(layout_constraints.offset_B, 64);
+          uint64_t crc_padding_B = crc_start_B - layout_constraints.offset_B;
+          layout_constraints.offset_B = crc_start_B;
+@@ -137,8 +143,14 @@
           init_slice_crc_info(arch, slayout, mip_extent_px.width,
                               mip_extent_px.height, layout_constraints.offset_B);
-+         if (slayout->crc.size_B > UINT64_MAX - layout_constraints.offset_B ||
-+             slayout->crc.size_B > UINT64_MAX - slayout->size_B)
+
++         if (slayout->crc.size_B > UINT64_MAX - PAN_CRC_HEADER_SIZE_B)
 +            return false;
-          layout_constraints.offset_B += slayout->crc.size_B;
-          slayout->size_B += slayout->crc.size_B;
+          uint64_t crc_alloc_size_B =
+             PAN_CRC_HEADER_SIZE_B + slayout->crc.size_B;
++         if (crc_alloc_size_B > UINT64_MAX - layout_constraints.offset_B ||
++             crc_alloc_size_B > UINT64_MAX - crc_padding_B ||
++             crc_padding_B + crc_alloc_size_B > UINT64_MAX - slayout->size_B)
++            return false;
+          layout_constraints.offset_B += crc_alloc_size_B;
+          slayout->size_B += crc_padding_B + crc_alloc_size_B;
        }
-@@ -139,8 +145,12 @@ pan_image_layout_init(
+@@ -149,8 +161,12 @@
     }
 
     /* Arrays and cubemaps have the entire miptree duplicated */
@@ -338,8 +337,17 @@ Last-Update: 2026-12-18
 +   layout->array_stride_B = ALIGN_POT(span, 64);
 
     if (use_explicit_layout) {
-       layout->data_size_B =
-@@ -153,6 +163,9 @@ pan_image_layout_init(
+       if (props->array_size > 1) {
+@@ -166,6 +182,8 @@
+             layout_constraints.offset_B -
+             explicit_layout_constraints->offset_B;
+       } else {
++         if (layout->array_stride_B > UINT64_MAX / props->array_size)
++            return false;
+          layout->data_size_B =
+             (uint64_t)layout->array_stride_B *
+             (uint64_t)props->array_size;
+@@ -178,6 +196,9 @@
        assert(!explicit_layout_constraints ||
               explicit_layout_constraints->offset_B ==
                  layout->slices[0].offset_B);
@@ -367,7 +375,7 @@ Last-Update: 2026-12-18
 
  static bool
  pan_mod_afbc_match(uint64_t mod)
-@@ -100,9 +102,11 @@ pan_mod_afbc_init_slice_layout(
+@@ -94,9 +96,11 @@
     };
 
     if (use_explicit_layout) {
@@ -381,7 +389,7 @@ Last-Update: 2026-12-18
 
        /* For quite some time, we've been accepting WSI row pitch that
         * didn't match exactly the image size and have been assuming tightly
-@@ -116,11 +120,12 @@ pan_mod_afbc_init_slice_layout(
+@@ -110,10 +114,15 @@
           return false;
        }
 
@@ -390,13 +398,15 @@ Last-Update: 2026-12-18
           (afbc_tile_payload_row_stride_B / afbc_tile_payload_size_B) *
           pan_afbc_superblock_width(props->modifier);
 
--      if (width_from_wsi_row_stride < mip_extent_px.width) {
-+      if (width_from_wsi_row_stride > UINT32_MAX ||
-+          width_from_wsi_row_stride < mip_extent_px.width) {
-          mesa_loge("WSI pitch too small");
-          return false;
-       }
-@@ -157,23 +162,29 @@ pan_mod_afbc_init_slice_layout(
++      if (width_from_wsi_row_stride > UINT32_MAX) {
++         mesa_loge("WSI pitch too large");
++         return false;
++      }
++
+       /* allow the user to skip this check with the driconf
+        *  pan_relax_afbc_yuv_imports=true
+        * this shouldn't be necessary, but allows recovery from
+@@ -156,23 +165,29 @@
     const unsigned row_stride_sb = pan_afbc_stride_blocks(props->format,
                                                           props->modifier,
                                                           slayout->afbc.header.row_stride_B);
@@ -432,7 +442,7 @@ Last-Update: 2026-12-18
     return true;
  }
 
-@@ -357,8 +368,11 @@ pan_mod_afrc_init_slice_layout(
+@@ -411,8 +426,11 @@
     };
 
     if (use_explicit_layout) {
@@ -446,7 +456,7 @@ Last-Update: 2026-12-18
        if (slayout->tiled_or_linear.row_stride_B & align_mask) {
           mesa_loge("WSI pitch not properly aligned");
           return false;
-@@ -373,11 +387,12 @@ pan_mod_afrc_init_slice_layout(
+@@ -427,11 +445,12 @@
        unsigned afrc_blk_size_B =
           pan_afrc_block_size_from_modifier(props->modifier) *
           AFRC_CLUMPS_PER_TILE;
@@ -462,7 +472,7 @@ Last-Update: 2026-12-18
           mesa_loge("WSI pitch too small");
           return false;
        }
-@@ -402,10 +417,15 @@ pan_mod_afrc_init_slice_layout(
+@@ -456,10 +475,15 @@
     uint64_t surf_stride_B =
        (uint64_t)slayout->tiled_or_linear.row_stride_B *
        (aligned_extent_px.height / tile_extent_px.height);
@@ -480,7 +490,7 @@ Last-Update: 2026-12-18
 
     return true;
  }
-@@ -505,18 +525,22 @@ pan_mod_u_tiled_init_slice_layout(
+@@ -615,18 +639,22 @@
     }
 
     if (use_explicit_layout) {
@@ -508,7 +518,7 @@ Last-Update: 2026-12-18
           mesa_loge("WSI pitch too small");
           return false;
        }
-@@ -541,10 +565,17 @@ pan_mod_u_tiled_init_slice_layout(
+@@ -651,10 +679,17 @@
     uint64_t surf_stride_B =
        (uint64_t)slayout->tiled_or_linear.row_stride_B *
        DIV_ROUND_UP(mip_extent_el.height, tile_extent_el.height);
@@ -527,7 +537,7 @@ Last-Update: 2026-12-18
 
     return true;
  }
-@@ -732,13 +763,14 @@ pan_mod_linear_init_slice_layout(
+@@ -951,13 +986,14 @@
     }
 
     if (use_explicit_layout) {
@@ -544,7 +554,7 @@ Last-Update: 2026-12-18
           mesa_loge("WSI pitch too small");
           return false;
        }
-@@ -768,10 +800,17 @@ pan_mod_linear_init_slice_layout(
+@@ -987,10 +1023,17 @@
 
     uint64_t surf_stride_B =
        (uint64_t)slayout->tiled_or_linear.row_stride_B * mip_extent_el.height;
@@ -573,7 +583,7 @@ Last-Update: 2026-12-18
 
  #ifndef PANVK_DEVICE_MEMORY_H
  #define PANVK_DEVICE_MEMORY_H
-@@ -15,6 +16,7 @@ struct panvk_priv_bo;
+@@ -15,6 +16,7 @@
  struct panvk_device_memory {
     struct vk_device_memory vk;
     struct pan_kmod_bo *bo;
@@ -583,15 +593,15 @@ Last-Update: 2026-12-18
        void *host;
 --- a/src/panfrost/vulkan/panvk_image.c
 +++ b/src/panfrost/vulkan/panvk_image.c
-@@ -10,6 +10,7 @@
-  *
+@@ -12,6 +12,7 @@
   * SPDX-License-Identifier: MIT
   */
+ /* Modified 2026-12-19: Unmap temporary CRC mappings through the PIE GPU service. */
 +/* Modified 2026-12-18: Validate explicit IOSurface image layouts. */
 
  #include "pan_afbc.h"
  #include "pan_props.h"
-@@ -476,14 +477,24 @@ panvk_image_init_layouts(struct panvk_im
+@@ -500,15 +501,25 @@
 
     /* initialize plane layout */
     const bool use_strict_import = strict_import(image);
@@ -613,12 +623,14 @@ Last-Update: 2026-12-18
           plane_layout = (struct pan_image_layout_constraints){
 -            .offset_B = explicit_info->pPlaneLayouts[plane].offset,
 -            .wsi_row_pitch_B = explicit_info->pPlaneLayouts[plane].rowPitch,
+-            .wsi_array_pitch_B = explicit_info->pPlaneLayouts[plane].arrayPitch,
 +            .offset_B = layout->offset,
 +            .wsi_row_pitch_B = layout->rowPitch,
++            .wsi_array_pitch_B = layout->arrayPitch,
              .strict = use_strict_import,
           };
        }
-@@ -497,8 +508,11 @@ panvk_image_init_layouts(struct panvk_im
+@@ -522,8 +533,11 @@
                              VK_ERROR_INITIALIZATION_FAILED);
        }
 
@@ -631,3 +643,21 @@ Last-Update: 2026-12-18
     }
 
     return VK_SUCCESS;
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2023 Collabora, Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-19: Allow CPU mapping of imported IOSurfaces. */
+ /* Modified 2026-12-19: Import IOSurfaces and map BOs in the Panfrost backend. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+@@ -548,7 +549,6 @@
+          drmCloseBufferHandle(dev->fd, handle);
+          goto done;
+       }
+-      bo->flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
+       *slot = bo;
+    }
+ done:

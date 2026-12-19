@@ -5,7 +5,7 @@ Description: Build the PIE shader tools and Vulkan drivers from one tree
  Read the PIE transport and libdrm headers from debian/src.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-15
+Last-Update: 2026-12-19
 ---
 --- a/bin/meson.build
 +++ b/bin/meson.build
@@ -22,18 +22,14 @@ Last-Update: 2026-12-15
    '--in_file', '@INPUT@', '--out_file', '@OUTPUT@',
 --- a/include/meson.build
 +++ b/include/meson.build
-@@ -1,8 +1,9 @@
+@@ -1,5 +1,6 @@
  # Copyright © 2017 Intel Corporation
  # SPDX-License-Identifier: MIT
 +# Modified 2026-12-13: Limit the PIE build to the selected API headers.
 
  inc_include = [include_directories('.')]
--inc_winddk = include_directories('winddk')
-+inc_winddk = with_pie_build ? [] : include_directories('winddk')
 
- # Most things assume that Android headers are in the default include
- # path when compiling for Android so add the stub headers to
-@@ -82,23 +83,26 @@
+@@ -81,23 +82,26 @@
    install_headers('GL/internal/dri_interface.h', subdir : 'GL/internal')
  endif
 
@@ -115,7 +111,7 @@ Last-Update: 2026-12-15
    libname_prefix = 'lib'
    libname_suffix = 'dylib'
  elif host_machine.system() == 'windows'
-@@ -159,7 +175,7 @@
+@@ -157,7 +173,7 @@
 
  with_any_opengl = with_opengl or with_gles1 or with_gles2
 
@@ -124,7 +120,7 @@ Last-Update: 2026-12-15
 
  gallium_drivers = get_option('gallium-drivers')
  if gallium_drivers.contains('auto')
-@@ -415,7 +431,10 @@
+@@ -428,7 +444,10 @@
  with_microsoft_clc = get_option('microsoft-clc').enabled()
  with_spirv_to_dxil = get_option('spirv-to-dxil')
 
@@ -136,7 +132,7 @@ Last-Update: 2026-12-15
    with_dri_platform = 'apple'
    pre_args += '-DBUILDING_MESA'
  elif ['windows', 'cygwin'].contains(host_machine.system())
-@@ -432,7 +451,7 @@
+@@ -445,7 +464,7 @@
  endif
 
  with_vulkan_beta = get_option('vulkan-beta')
@@ -145,7 +141,7 @@ Last-Update: 2026-12-15
    #macOS seems to need beta extensions to build for now:
    with_vulkan_beta = true
  endif
-@@ -1917,7 +1936,13 @@
+@@ -800,7 +819,13 @@
  allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
 
  with_gallium_drisw_kms = false
@@ -160,7 +156,7 @@ Last-Update: 2026-12-15
    dep_libdrm = dependency(
      'libdrm', version : '>=' + _drm_ver,
      required : with_dri2 or with_dri or with_gbm,
-@@ -2540,6 +2565,9 @@
+@@ -2560,6 +2585,9 @@
 
  subdir('include')
  subdir('bin')
@@ -265,7 +261,7 @@ Last-Update: 2026-12-15
 
  vtn_gather_types_c = custom_target(
    'vtn_gather_types.c',
-@@ -65,18 +66,20 @@
+@@ -66,18 +67,20 @@
    sources : [spirv_info_h],
  )
 
@@ -432,7 +428,7 @@ Last-Update: 2026-12-15
  # Copyright © 2018 Rob Clark
  # Copyright © 2019 Collabora
  # SPDX-License-Identifier: MIT
-+# Modified 2026-12-13: Select Panfrost components for the host and target.
++# Modified 2026-12-19: Select Panfrost components for the host and target.
 +
 +if with_pie_shader_tools and (with_gallium_panfrost or with_panfrost_vk)
 +   error('The PIE shader tools require a separate driver build')
@@ -442,7 +438,7 @@ Last-Update: 2026-12-15
     '.', 'shared', 'compiler', 'lib', 'libpan', 'model',
 @@ -36,7 +41,9 @@
 
- if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')
+ if with_any_panfrost
     subdir('genxml')
 -   subdir('lib')
 +   if not with_pie_shader_tools
@@ -451,7 +447,7 @@ Last-Update: 2026-12-15
  endif
 
  subdir('compiler')
-@@ -47,33 +54,37 @@
+@@ -47,10 +54,12 @@
 
  if with_gallium_panfrost or with_panfrost_vk
     subdir('libpan')
@@ -459,62 +455,14 @@ Last-Update: 2026-12-15
 +   if not with_pie_gpu or with_tools.contains('panfrost') or (with_perfetto and (with_datasources.contains('panfrost') or with_datasources.contains('auto')))
 +      subdir('perf')
 +   endif
-+endif
-+
-+if not with_pie_build or (with_pie_gpu and with_tools.contains('panfrost'))
-+  files_bifrost = files(
-+    'compiler/bifrost/cmdline.c',
-+  )
-+
-+  bifrost_compiler = executable(
-+    'bifrost_compiler',
-+    [files_bifrost],
-+    include_directories : [
-+      inc_include,
-+      inc_src,
-+      inc_panfrost,
-+    ],
-+    dependencies : [
-+      idep_nir,
-+      idep_mesautil,
-+      idep_bi_opcodes_h,
-+      dep_libdrm,
-+    ],
-+    link_with : [
-+      libpanfrost_compiler,
-+    ],
-+    build_by_default : with_tools.contains('panfrost')
-+  )
  endif
 
--files_bifrost = files(
--  'compiler/bifrost/cmdline.c',
--)
--
--bifrost_compiler = executable(
--  'bifrost_compiler',
--  [files_bifrost],
--  include_directories : [
--    inc_include,
--    inc_src,
--    inc_panfrost,
-- ],
--  dependencies : [
--    idep_nir,
--    idep_mesautil,
--    idep_bi_opcodes_h,
--    dep_libdrm,
--  ],
--  link_with : [
--    libpanfrost_compiler,
--  ],
--  build_by_default : with_tools.contains('panfrost')
--)
--
- if with_panfrost_vk
-   subdir('vulkan')
- endif
-@@ -86,6 +97,6 @@
+-if with_panfrost_disassemble
++if with_panfrost_disassemble and (not with_pie_build or (with_pie_gpu and with_tools.contains('panfrost')))
+   files_bifrost = files(
+     'compiler/bifrost/cmdline.c',
+   )
+@@ -88,6 +97,6 @@
    subdir('drm-shim')
  endif
 
@@ -524,15 +472,16 @@ Last-Update: 2026-12-15
  endif
 --- a/src/util/glheader.h
 +++ b/src/util/glheader.h
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,8 @@
   * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
   * OTHER DEALINGS IN THE SOFTWARE.
   */
++/* Modified 2026-12-19: Define the external Y2Y sampler enum in the PIE builds. */
 +/* Modified 2026-12-13: Use the external sampler enum in the PIE builds. */
 
 
  /**
-@@ -49,6 +50,11 @@
+@@ -49,6 +51,14 @@
  #include "GL/glext.h"
  #endif /* defined(_WIN32) && !defined(__CYGWIN__) */
 
@@ -540,11 +489,14 @@ Last-Update: 2026-12-15
 +#ifndef GL_SAMPLER_EXTERNAL_OES
 +#define GL_SAMPLER_EXTERNAL_OES                                  0x8D66
 +#endif
++#ifndef GL_SAMPLER_EXTERNAL_2D_Y2Y_EXT
++#define GL_SAMPLER_EXTERNAL_2D_Y2Y_EXT                           0x8BE7
++#endif
 +#else
  /**
   * Define GL_API, GL_APICALL and GL_APIENTRY to avoid MSVC/MinGW warnings
   * about different dllimport attributes for prototypes between
-@@ -77,6 +83,7 @@
+@@ -77,6 +87,7 @@
  #include "GLES2/gl2ext.h"
  #include "GLES/gl.h"
  #include "GLES/glext.h"
@@ -596,7 +548,7 @@ Last-Update: 2026-12-15
  libmesa_util_links = []
 
  if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc'
-@@ -286,8 +288,13 @@
+@@ -288,8 +290,13 @@
    capture : true,
  )
 
@@ -611,7 +563,7 @@ Last-Update: 2026-12-15
    output : 'shader_stats.h',
    command : [prog_python, '@INPUT@'],
    capture : true,
-@@ -431,19 +438,21 @@
+@@ -433,19 +440,21 @@
    link_with : _libxmlconfig,
  )
 
@@ -642,8 +594,8 @@ Last-Update: 2026-12-15
 +  )
 +endif
 
- if with_tests
-   # DRI_CONF macros use designated initializers (required for union
+ if with_any_rust
+   subdir('rust')
 --- a/src/util/process_shader_stats.py
 +++ b/src/util/process_shader_stats.py
 @@ -1,23 +1,26 @@
@@ -759,16 +711,16 @@ Last-Update: 2026-12-15
 
  # Mesa-local imports in the Python files must be declared here for correct
  # dependency tracking.
-@@ -276,7 +277,7 @@
+@@ -271,7 +272,7 @@
    idep_vtn,
  ]
 
 -if prog_glslang.found()
 +if prog_glslang.found() and not with_pie_build
    if with_bvh
-     subdir('radix_sort')
-     vulkan_runtime_files += radix_sort_files
-@@ -330,7 +331,7 @@
+     subdir('bvh')
+     vulkan_runtime_files += files('vk_acceleration_structure.c')
+@@ -324,7 +325,7 @@
 
  idep_vulkan_runtime_headers = [idep_vulkan_lite_runtime_headers]
  idep_vulkan_runtime_headers += declare_dependency(
@@ -817,43 +769,3 @@ Last-Update: 2026-12-15
 
      #ifdef __cplusplus
      extern "C" {
---- a/src/vulkan/util/vk_physical_device_spirv_caps_gen.py
-+++ b/src/vulkan/util/vk_physical_device_spirv_caps_gen.py
-@@ -4,6 +4,7 @@
-  * SPDX-License-Identifier: MIT
-  */
- """
-+# Modified 2026-12-13: Match Vulkan capabilities to the Mesa SPIR-V grammar.
-
- import argparse
- from vk_physical_device_features_gen import get_renamed_feature
-@@ -64,8 +65,20 @@
-     'ImageGatherLinearQCOM',
-     'ImageGatherExtendedModesQCOM',
-     'MultipleWaitQueuesQCOM',
-+    'Float4EXT',
-+    'Float6EXT',
-+    'Float8UnsignedE8M0EXT',
-+    'MXInt8EXT',
-+    'BitcastExtractEXT',
-+    'CooperativeMatrixConversionsEXT',
-+    'CooperativeMatrixGetCoordinateEXT',
- ]
-
-+CAP_ALIASES = {
-+    'CooperativeMatrixReductionsEXT': 'CooperativeMatrixReductionsNV',
-+    'CooperativeMatrixPerElementOperationsEXT': 'CooperativeMatrixPerElementOperationsNV',
-+}
-+
- def process_enable(enab):
-     attrib = enab.attrib
-
-@@ -92,7 +105,7 @@
-             continue
-
-         enables = cap.findall('enable')
--        lst = caps.setdefault(name, [])
-+        lst = caps.setdefault(CAP_ALIASES.get(name, name), [])
-         lst += [process_enable(x) for x in enables]
-
-     # Remove duplicates

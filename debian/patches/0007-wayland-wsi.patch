@@ -49,7 +49,7 @@ Last-Update: 2026-12-15
        const struct wsi_drm_image_params *drm_params =
           container_of(params, const struct wsi_drm_image_params, base);
 @@ -453,12 +462,16 @@
-    info->color_space = pCreateInfo->imageColorSpace;
+    info->image_type = params->image_type;
 
     switch (params->image_type) {
 +#if defined(HAVE_PIE_GPU) && defined(VK_USE_PLATFORM_WAYLAND_KHR)
@@ -75,7 +75,7 @@ Last-Update: 2026-12-15
     result = wsi_drm_init_swapchain_implicit_sync(chain);
     if (result != VK_SUCCESS)
        goto fail;
-@@ -911,7 +924,7 @@
+@@ -910,7 +923,7 @@
     }
 
     if (info->explicit_sync) {
@@ -84,7 +84,7 @@ Last-Update: 2026-12-15
        result = wsi_create_image_explicit_sync_drm(chain, image);
        if (result != VK_SUCCESS)
           goto fail;
-@@ -1027,7 +1040,7 @@
+@@ -1026,7 +1039,7 @@
  #endif
 
     if (image->explicit_sync[WSI_ES_ACQUIRE].semaphore) {
@@ -93,7 +93,7 @@ Last-Update: 2026-12-15
        wsi_destroy_image_explicit_sync_drm(chain, image);
  #endif
     }
-@@ -2226,7 +2239,7 @@
+@@ -2225,7 +2238,7 @@
 
     vk_semaphore_reset_temporary(device, semaphore);
 
@@ -102,7 +102,7 @@ Last-Update: 2026-12-15
     VkResult result = chain->image_info.explicit_sync ?
        wsi_create_sync_for_image_syncobj(chain, image,
                                          VK_SYNC_FEATURE_GPU_WAIT,
-@@ -2256,7 +2269,7 @@
+@@ -2255,7 +2268,7 @@
 
     vk_fence_reset_temporary(device, fence);
 
@@ -111,7 +111,7 @@ Last-Update: 2026-12-15
     VkResult result = chain->image_info.explicit_sync ?
        wsi_create_sync_for_image_syncobj(chain, image,
                                          VK_SYNC_FEATURE_CPU_WAIT,
-@@ -2290,27 +2303,41 @@
+@@ -2289,27 +2302,41 @@
        swapchain->get_wsi_image(swapchain, *pImageIndex);
 
     image->acquired = true;
@@ -157,7 +157,7 @@ Last-Update: 2026-12-15
  }
 
  VKAPI_ATTR VkResult VKAPI_CALL
-@@ -2465,12 +2492,17 @@
+@@ -2464,12 +2491,17 @@
           if (results[i] != VK_SUCCESS)
              continue;
        } else {
@@ -181,7 +181,7 @@ Last-Update: 2026-12-15
 
           results[i] = wsi->ResetFences(vk_device_to_handle(dev),
                                         1, &swapchain->fences[image_index]);
-@@ -2876,7 +2908,7 @@
+@@ -2875,7 +2907,7 @@
         * implicitly syncs on it.
         */
        if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {

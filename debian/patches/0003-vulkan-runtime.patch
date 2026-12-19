@@ -1,14 +1,13 @@
 Description: Track native synchronization and image modifiers in Vulkan
- Also include the Android native buffer header only on Android, and give the EXT
- cooperative matrix features their own names.
+ Also include the Android native buffer header only on Android.
  Check the PIE GPU session before submitting work.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-15
+Last-Update: 2026-12-19
 ---
 --- a/src/vulkan/runtime/vk_android.h
 +++ b/src/vulkan/runtime/vk_android.h
-@@ -20,13 +20,16 @@
+@@ -21,13 +21,16 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
@@ -130,7 +129,7 @@ Last-Update: 2026-12-15
  #include <drm-uapi/drm_fourcc.h>
  #endif
 
-@@ -105,7 +106,7 @@
+@@ -111,7 +112,7 @@
        vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
     image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
 
@@ -139,7 +138,7 @@ Last-Update: 2026-12-15
     image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
  #endif
 
-@@ -185,7 +186,7 @@
+@@ -196,7 +197,7 @@
     vk_object_free(device, alloc, image);
  }
 
@@ -158,7 +157,7 @@ Last-Update: 2026-12-15
  #ifndef VK_IMAGE_H
  #define VK_IMAGE_H
 
-@@ -77,7 +78,7 @@
+@@ -80,7 +81,7 @@
     /* wsi_image_create_info::scanout */
     bool wsi_legacy_scanout;
 
@@ -183,7 +182,7 @@ Last-Update: 2026-12-15
 
  #include "util/perf/cpu_trace.h"
  #include "util/u_debug.h"
-@@ -649,8 +654,13 @@
+@@ -652,8 +657,13 @@
        vk_queue_unlock(queue);
     }
 
@@ -198,7 +197,7 @@ Last-Update: 2026-12-15
 
     if (submit->_signal_points) {
        for (uint32_t i = 0; i < submit->signal_count; i++) {
-@@ -1283,6 +1293,10 @@
+@@ -1286,6 +1296,10 @@
 
     if (vk_device_is_lost(queue->base.device))
        return VK_ERROR_DEVICE_LOST;
@@ -417,25 +416,3 @@ Last-Update: 2026-12-15
 
     struct list_head pending_points;
     struct list_head free_points;
---- a/src/vulkan/util/vk_physical_device_features_gen.py
-+++ b/src/vulkan/util/vk_physical_device_features_gen.py
-@@ -21,6 +21,7 @@
-  * IN THE SOFTWARE.
-  */
- """
-+# Modified 2026-12-13: Distinguish EXT cooperative matrix features from NV features.
-
- import argparse
- from collections import OrderedDict
-@@ -156,6 +157,11 @@
-             RENAMED_FEATURES[rename] = flag
-
- def get_renamed_feature(c_type, feature):
-+    if c_type == 'VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT' and feature in (
-+        'cooperativeMatrixReductions', 'cooperativeMatrixConversions',
-+        'cooperativeMatrixPerElementOperations',
-+    ):
-+        return feature + 'EXT'
-     return RENAMED_FEATURES.get((c_type.removeprefix('VkPhysicalDevice'), feature), feature)
-
- @dataclass

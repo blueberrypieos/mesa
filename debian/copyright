@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: mesa
 Upstream-Contact: https://gitlab.freedesktop.org/mesa/mesa/-/issues
-Source: https://archive.mesa3d.org/mesa-26.2.5.tar.xz
+Source: https://archive.mesa3d.org/mesa-26.3.2.tar.xz
 Files-Excluded: *
 Files-Included:
  VERSION
@@ -30,7 +30,22 @@ Files-Included:
  src/android_stub/meson.build
  src/broadcom/cle/*
  src/broadcom/clif/*
- src/broadcom/common/*
+ src/broadcom/common/v3d_cpu_tiling.h
+ src/broadcom/common/v3d_csd.h
+ src/broadcom/common/v3d_debug.c
+ src/broadcom/common/v3d_debug.h
+ src/broadcom/common/v3d_device_info.c
+ src/broadcom/common/v3d_device_info.h
+ src/broadcom/common/v3d_limits.h
+ src/broadcom/common/v3d_macros.h
+ src/broadcom/common/v3d_performance_counters.h
+ src/broadcom/common/v3d_submit_util.c
+ src/broadcom/common/v3d_submit_util.h
+ src/broadcom/common/v3d_tfu.h
+ src/broadcom/common/v3d_tiling.c
+ src/broadcom/common/v3d_tiling.h
+ src/broadcom/common/v3d_util.c
+ src/broadcom/common/v3d_util.h
  src/broadcom/compiler/*
  src/broadcom/meson.build
  src/broadcom/perfcntrs/*
@@ -71,7 +86,10 @@ Files-Included:
  src/broadcom/vulkan/v3dv_query.c
  src/broadcom/vulkan/v3dv_query.h
  src/broadcom/vulkan/v3dv_queue.c
+ src/broadcom/vulkan/v3dv_tracepoints.py
  src/broadcom/vulkan/v3dv_uniforms.c
+ src/broadcom/vulkan/v3dv_utrace.c
+ src/broadcom/vulkan/v3dv_utrace.h
  src/broadcom/vulkan/v3dv_version_dispatch.h
  src/broadcom/vulkan/v3dv_wsi.c
  src/broadcom/vulkan/v3dvx_cmd_buffer.c
@@ -144,7 +162,6 @@ Files-Included:
  src/compiler/nir/nir_divergence_analysis.c
  src/compiler/nir/nir_dominance.c
  src/compiler/nir/nir_dominance_lca.c
- src/compiler/nir/nir_downgrade_pls_vars.c
  src/compiler/nir/nir_fixup_is_exported.c
  src/compiler/nir/nir_format_convert.c
  src/compiler/nir/nir_format_convert.h
@@ -281,6 +298,7 @@ Files-Included:
  src/compiler/nir/nir_lower_wpos_center.c
  src/compiler/nir/nir_lower_wpos_ytransform.c
  src/compiler/nir/nir_lower_wrmasks.c
+ src/compiler/nir/nir_lower_xfb_to_stores.c
  src/compiler/nir/nir_metadata.c
  src/compiler/nir/nir_mod_analysis.c
  src/compiler/nir/nir_move_output_stores_to_end.c
@@ -337,10 +355,12 @@ Files-Included:
  src/compiler/nir/nir_opt_reassociate_bfi.c
  src/compiler/nir/nir_opt_rematerialize_compares.c
  src/compiler/nir/nir_opt_remove_phis.c
+ src/compiler/nir/nir_opt_scalar_array_vars_to_vec.c
  src/compiler/nir/nir_opt_shared_vars_to_subgroup.c
  src/compiler/nir/nir_opt_shrink_stores.c
  src/compiler/nir/nir_opt_shrink_vectors.c
  src/compiler/nir/nir_opt_sink.c
+ src/compiler/nir/nir_opt_uadd_carry.c
  src/compiler/nir/nir_opt_undef.c
  src/compiler/nir/nir_opt_uniform_atomics.c
  src/compiler/nir/nir_opt_uniform_subgroup.c
@@ -412,6 +432,7 @@ Files-Included:
  src/compiler/spirv/vtn_bindgen2.c
  src/compiler/spirv/vtn_cfg.c
  src/compiler/spirv/vtn_cmat.c
+ src/compiler/spirv/vtn_constants.c
  src/compiler/spirv/vtn_debug.c
  src/compiler/spirv/vtn_gather_types_c.py
  src/compiler/spirv/vtn_generator_ids_h.py
@@ -506,6 +527,7 @@ Files-Included:
  src/panfrost/compiler/pan_nir_collect_varyings.c
  src/panfrost/compiler/pan_nir_fuse_io_cvt.c
  src/panfrost/compiler/pan_nir_lower_bool_to_bitsize.c
+ src/panfrost/compiler/pan_nir_lower_divergent_scratch.c
  src/panfrost/compiler/pan_nir_lower_framebuffer.c
  src/panfrost/compiler/pan_nir_lower_fs_inputs.c
  src/panfrost/compiler/pan_nir_lower_fs_outputs.c
@@ -519,9 +541,11 @@ Files-Included:
  src/panfrost/compiler/pan_nir_lower_tex.c
  src/panfrost/compiler/pan_nir_lower_var_special.c
  src/panfrost/compiler/pan_nir_lower_vertex_id.c
+ src/panfrost/compiler/pan_nir_lower_vs_inputs.c
  src/panfrost/compiler/pan_nir_lower_vs_outputs.c
- src/panfrost/compiler/pan_nir_lower_xfb.c
+ src/panfrost/compiler/pan_nir_opt_push_ubo.c
  src/panfrost/compiler/pan_nir_resize_varying_io.c
+ src/panfrost/compiler/pan_nir_xfb.c
  src/panfrost/genxml/common.xml
  src/panfrost/genxml/cs_builder.h
  src/panfrost/genxml/decode.c
@@ -534,6 +558,7 @@ Files-Included:
  src/panfrost/genxml/meson.build
  src/panfrost/genxml/pan_pack_helpers.h
  src/panfrost/genxml/v10.xml
+ src/panfrost/genxml/v11.xml
  src/panfrost/genxml/v12.xml
  src/panfrost/genxml/v13.xml
  src/panfrost/genxml/v14.xml
@@ -547,6 +572,7 @@ Files-Included:
  src/panfrost/lib/kmod/pan_kmod.h
  src/panfrost/lib/kmod/pan_kmod_backend.h
  src/panfrost/lib/kmod/panfrost_kmod.c
+ src/panfrost/lib/kmod/panfrost_kmod.h
  src/panfrost/lib/kmod/panthor_kmod.h
  src/panfrost/lib/meson.build
  src/panfrost/lib/pan_afbc.c
@@ -602,6 +628,8 @@ Files-Included:
  src/panfrost/vulkan/jm/*
  src/panfrost/vulkan/meson.build
  src/panfrost/vulkan/panvk_android.h
+ src/panfrost/vulkan/panvk_async_bind.c
+ src/panfrost/vulkan/panvk_bind_queue.c
  src/panfrost/vulkan/panvk_blend.h
  src/panfrost/vulkan/panvk_buffer.c
  src/panfrost/vulkan/panvk_buffer.h
@@ -634,6 +662,8 @@ Files-Included:
  src/panfrost/vulkan/panvk_mempool.c
  src/panfrost/vulkan/panvk_mempool.h
  src/panfrost/vulkan/panvk_meta.h
+ src/panfrost/vulkan/panvk_nir.h
+ src/panfrost/vulkan/panvk_nir_lower_cooperative_matrix.c
  src/panfrost/vulkan/panvk_nir_lower_tile_image.c
  src/panfrost/vulkan/panvk_physical_device.c
  src/panfrost/vulkan/panvk_physical_device.h
@@ -807,6 +837,7 @@ Files-Included:
  src/util/register_allocate_internal.h
  src/util/rgtc.c
  src/util/rgtc.h
+ src/util/ringbuffer.h
  src/util/rounding.h
  src/util/rwlock.c
  src/util/rwlock.h
@@ -946,6 +977,8 @@ Files-Included:
  src/vulkan/runtime/vk_fence.c
  src/vulkan/runtime/vk_fence.h
  src/vulkan/runtime/vk_format_info_gen.py
+ src/vulkan/runtime/vk_frame_pacer.c
+ src/vulkan/runtime/vk_frame_pacer.h
  src/vulkan/runtime/vk_framebuffer.c
  src/vulkan/runtime/vk_framebuffer.h
  src/vulkan/runtime/vk_graphics_state.c
@@ -957,6 +990,8 @@ Files-Included:
  src/vulkan/runtime/vk_limits.h
  src/vulkan/runtime/vk_log.c
  src/vulkan/runtime/vk_log.h
+ src/vulkan/runtime/vk_memory.c
+ src/vulkan/runtime/vk_memory.h
  src/vulkan/runtime/vk_meta.c
  src/vulkan/runtime/vk_meta.h
  src/vulkan/runtime/vk_meta_blit_resolve.c
@@ -1037,6 +1072,8 @@ Files-Included:
  subprojects/libxml2.wrap
  subprojects/log-0.4-rs.wrap
  subprojects/lua.wrap
+ subprojects/mach2-0.7-rs.wrap
+ subprojects/npu-model-zoo.wrap
  subprojects/once_cell-1-rs.wrap
  subprojects/paste-1-rs.wrap
  subprojects/perfetto-sdk.wrap
@@ -1055,6 +1092,7 @@ Files-Included:
  subprojects/thiserror-impl-2-rs.wrap
  subprojects/ucd-trie-0.1-rs.wrap
  subprojects/unicode-ident-1-rs.wrap
+ subprojects/venus-protocol.wrap
  subprojects/wayland-protocols.wrap
  subprojects/windows-link-0.2-rs.wrap
  subprojects/windows-sys-0.6-rs.wrap
@@ -1243,7 +1281,6 @@ Copyright: 2008 VMware, Inc.
 License: MIT
 
 Files: src/panfrost/lib/pan_format.h
- src/panfrost/lib/pan_layout.h
 Copyright: 2008 VMware, Inc.
  2014 Broadcom
  2018-2019 Alyssa Rosenzweig
@@ -1364,6 +1401,7 @@ License: MIT
 Files: src/compiler/spirv/nir_spirv.h
  src/compiler/spirv/spirv_to_nir.c
  src/compiler/spirv/vtn_cfg.c
+ src/compiler/spirv/vtn_constants.c
  src/compiler/spirv/vtn_glsl450.c
  src/compiler/spirv/vtn_private.h
  src/compiler/spirv/vtn_variables.c
@@ -1390,8 +1428,7 @@ Copyright: 2015 Intel Corporation
  2024 Arm Ltd.
 License: MIT
 
-Files: src/panfrost/vulkan/panvk_image.c
- src/panfrost/vulkan/panvk_vX_image_view.c
+Files: src/panfrost/vulkan/panvk_vX_image_view.c
 Copyright: 2015 Intel Corporation
  2016 Bas Nieuwenhuizen
  2016 Red Hat.
@@ -1679,11 +1716,6 @@ Copyright: 2018-2019 Alyssa Rosenzweig
  2019-2020 Collabora, Ltd.
 License: MIT
 
-Files: src/panfrost/lib/pan_layout.c
-Copyright: 2018-2019 Alyssa Rosenzweig
- 2019-2022 Collabora, Ltd.
-License: MIT
-
 Files: src/panfrost/lib/pan_mod.c
 Copyright: 2018-2019 Alyssa Rosenzweig
  2019-2025 Collabora, Ltd.
@@ -1808,10 +1840,6 @@ License: MIT
 
 Files: src/panfrost/compiler/bifrost/bi_quirks.h
 Copyright: 2019-2020 Collabora, Ltd.
-License: MIT
-
-Files: src/panfrost/compiler/bifrost/bi_helper_invocations.c
-Copyright: 2019-2021 Collabora, Ltd.
 License: MIT
 
 Files: src/panfrost/compiler/pan_nir_collect_varyings.c
@@ -1967,7 +1995,6 @@ Files: src/panfrost/compiler/bifrost/bifrost_nir.h
  src/panfrost/vulkan/panvk_instance.h
  src/panfrost/vulkan/panvk_macros.h
  src/panfrost/vulkan/panvk_meta.h
- src/panfrost/vulkan/panvk_physical_device.h
  src/panfrost/vulkan/panvk_priv_bo.c
  src/panfrost/vulkan/panvk_priv_bo.h
  src/panfrost/vulkan/panvk_sampler.h
@@ -1991,6 +2018,7 @@ Copyright: 2021 Collabora Ltd.
 License: MIT
 
 Files: src/panfrost/compiler/bifrost/valhall/ISA.xml
+ src/panfrost/vulkan/panvk_physical_device.h
 Copyright: 2021 Collabora Ltd.
  2026 Arm Ltd.
 License: MIT
@@ -2065,10 +2093,10 @@ Copyright: 2022 Collabora Ltd
  2024 Valve Corporation
 License: MIT
 
-Files: src/panfrost/compiler/bifrost/bi_pressure_schedule.c
+Files: src/compiler/nir/nir_lower_xfb_to_stores.c
+ src/panfrost/compiler/bifrost/bi_pressure_schedule.c
  src/panfrost/compiler/bifrost/valhall/va_mark_last.c
  src/panfrost/compiler/bifrost/valhall/va_merge_flow.c
- src/panfrost/compiler/pan_nir_lower_xfb.c
 Copyright: 2022 Collabora Ltd.
 License: MIT
 
@@ -2353,11 +2381,6 @@ Files: src/compiler/libcl/libcl_vk.h
 Copyright: 2024 Valve Corporation
 License: MIT
 
-Files: src/panfrost/libpan/copy.cl
-Copyright: 2024 Valve Corporation
- 2026 Google LLC
-License: MIT
-
 Files: src/panfrost/compiler/pan_nir_lower_var_special.c
 Copyright: 2024,2026 Collabora Ltd.
 License: MIT
@@ -2376,8 +2399,7 @@ Files: src/panfrost/compiler/bifrost/bi_lower_spill.c
 Copyright: 2025 Arm Ltd.
 License: MIT
 
-Files: src/compiler/nir/nir_downgrade_pls_vars.c
- src/vulkan/util/vk_internal_exts.h
+Files: src/vulkan/util/vk_internal_exts.h
 Copyright: 2025 Collabora Ltd
 License: MIT
 
@@ -2403,7 +2425,6 @@ Files: src/panfrost/compiler/meson.build
  src/panfrost/compiler/pan_nir_lower_fs_inputs.c
  src/panfrost/compiler/pan_nir_resize_varying_io.c
  src/panfrost/lib/pan_mod.h
- src/panfrost/vulkan/jm/panvk_vX_bind_queue.c
 Copyright: 2025 Collabora, Ltd.
 License: MIT
 
@@ -2451,6 +2472,7 @@ Files: src/compiler/nir/nir_dominance_lca.c
  src/util/process_shader_stats.py
  src/util/range_minimum_query.c
  src/util/range_minimum_query.h
+ src/util/ringbuffer.h
  src/util/sparse_bitset.h
 Copyright: 2025 Valve Corporation
 License: MIT
@@ -2485,6 +2507,7 @@ Copyright: 2026 Arm Ltd.
 License: MIT
 
 Files: src/panfrost/compiler/bifrost/bi_lower_mkvec_swz.c
+ src/panfrost/genxml/v11.xml
  src/util/u_ycbcr.h
 Copyright: 2026 Collabora Ltd.
 License: MIT
@@ -2494,11 +2517,14 @@ Files: src/panfrost/compiler/kraid/kraid.h
  src/panfrost/compiler/pan_nir_lower_image.c
  src/panfrost/compiler/pan_nir_lower_mem_to_global.c
  src/panfrost/compiler/pan_nir_lower_tex.c
+ src/panfrost/compiler/pan_nir_lower_vs_inputs.c
+ src/panfrost/compiler/pan_nir_xfb.c
  src/panfrost/lib/pan_fb_nir.c
 Copyright: 2026 Collabora, Ltd.
 License: MIT
 
-Files: src/panfrost/vulkan/panvk_nir_lower_tile_image.c
+Files: src/panfrost/libpan/libpan_copy.h
+ src/panfrost/vulkan/panvk_nir_lower_tile_image.c
  src/util/u_shader_variant_cache.c
  src/util/u_shader_variant_cache.h
 Copyright: 2026 Google LLC
@@ -2506,6 +2532,9 @@ License: MIT
 
 Files: src/broadcom/common/v3d_submit_util.c
  src/broadcom/common/v3d_submit_util.h
+ src/broadcom/vulkan/v3dv_tracepoints.py
+ src/broadcom/vulkan/v3dv_utrace.c
+ src/broadcom/vulkan/v3dv_utrace.h
  src/compiler/nir/nir_convert_address_format.c
  src/panfrost/compiler/pan_nir_lower_image_64bit.c
 Copyright: 2026 Igalia S.L.
@@ -2517,6 +2546,8 @@ License: MIT
 
 Files: src/compiler/nir/nir_opt_fp_math_ctrl.c
  src/util/drirc_gen.py
+ src/vulkan/runtime/vk_frame_pacer.c
+ src/vulkan/runtime/vk_frame_pacer.h
 Copyright: 2026 Valve Corporation
 License: MIT
 
@@ -3318,6 +3349,8 @@ Files: src/compiler/nir/nir_lower_convert_alu_types.c
  src/vulkan/runtime/vk_deferred_operation.h
  src/vulkan/runtime/vk_device.c
  src/vulkan/runtime/vk_device.h
+ src/vulkan/runtime/vk_memory.c
+ src/vulkan/runtime/vk_memory.h
  src/vulkan/runtime/vk_object.c
  src/vulkan/runtime/vk_object.h
  src/vulkan/runtime/vk_standard_sample_locations.c
@@ -3489,7 +3522,6 @@ Files: src/compiler/nir/nir_split_64bit_vec3_and_vec4.c
  src/vulkan/runtime/vk_descriptor_set_layout.h
  src/vulkan/runtime/vk_meta.c
  src/vulkan/runtime/vk_meta.h
- src/vulkan/runtime/vk_meta_blit_resolve.c
  src/vulkan/runtime/vk_meta_clear.c
  src/vulkan/runtime/vk_meta_draw_rects.c
  src/vulkan/runtime/vk_meta_private.h
@@ -3557,8 +3589,7 @@ Files: src/vulkan/runtime/vk_synchronization.h
 Copyright: 2023 Collabora, Ltd
 License: MIT-Next-Paragraph
 
-Files: src/vulkan/runtime/vk_android.h
- src/vulkan/runtime/vk_device_memory.c
+Files: src/vulkan/runtime/vk_device_memory.c
  src/vulkan/runtime/vk_device_memory.h
  src/vulkan/util/vk_synchronization_helpers_gen.py
 Copyright: 2023 Collabora, Ltd.
@@ -3648,6 +3679,8 @@ Copyright: 2026 Raspberry Pi Ltd
 License: MIT-Next-Paragraph
 
 Files: src/compiler/nir/nir_lower_abort.c
+ src/compiler/nir/nir_opt_scalar_array_vars_to_vec.c
+ src/compiler/nir/nir_opt_uadd_carry.c
 Copyright: 2026 Valve Corporation
 License: MIT-Next-Paragraph
 
@@ -3803,6 +3836,82 @@ Files: src/util/u_mm.c
 Copyright: 1999 Wittawat Yamwong
 License: MIT-Wittawat-Yamwong
 
+Files: src/panfrost/compiler/pan_nir_lower_divergent_scratch.c
+Copyright: 2018 Intel Corporation
+ 2023 Collabora, Ltd.
+ 2026 Arm Ltd.
+License: MIT
+
+Files: src/panfrost/compiler/pan_nir_opt_push_ubo.c
+Copyright: 2021-2026 Collabora, Ltd.
+License: MIT
+
+Files: src/panfrost/lib/kmod/panfrost_kmod.h
+Copyright: 2025 Collabora Limited
+License: MIT
+
+Files: src/panfrost/libpan/libpan_copy.cl
+Copyright: 2024 Valve Corporation
+ 2026 Google LLC
+License: MIT
+
+Files: src/panfrost/vulkan/panvk_async_bind.c
+ src/panfrost/vulkan/panvk_bind_queue.c
+Copyright: 2024 Collabora Ltd.
+ 2026 NXP
+License: MIT
+
+Files: src/panfrost/vulkan/panvk_nir.h
+Copyright: 2025 Red Hat Inc.
+ 2026 Google LLC.
+License: MIT
+
+Files: src/panfrost/vulkan/panvk_nir_lower_cooperative_matrix.c
+Copyright: 2023 Bas Nieuwenhuizen
+ 2024 Collabora, Ltd.
+ 2026 Google LLC.
+License: MIT
+
+Files: src/panfrost/compiler/bifrost/bi_helper_invocations.c
+Copyright: 2019-2021 Collabora, Ltd.
+ 2026 Arm Ltd.
+License: MIT
+
+Files: src/panfrost/lib/pan_layout.c
+Copyright: 2018-2019 Alyssa Rosenzweig
+ 2019-2022 Collabora, Ltd.
+ 2026 NXP
+License: MIT
+
+Files: src/panfrost/lib/pan_layout.h
+Copyright: 2008 VMware, Inc.
+ 2014 Broadcom
+ 2018-2019 Alyssa Rosenzweig
+ 2019-2020 Collabora, Ltd.
+ 2026 Google LLC
+ 2026 NXP
+License: MIT
+
+Files: src/panfrost/vulkan/panvk_image.c
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2021 Collabora Ltd.
+ 2025 Arm Ltd.
+ 2026 Google LLC
+ 2026 NXP
+License: MIT
+
+Files: src/vulkan/runtime/vk_android.h
+Copyright: 2023 Collabora, Ltd.
+ 2026 Google LLC
+License: MIT-Next-Paragraph
+
+Files: src/vulkan/runtime/vk_meta_blit_resolve.c
+Copyright: 2022 Collabora Ltd
+ 2026 Arm Ltd
+License: MIT-Next-Paragraph
+
 Files: debian/src/pie/iosurface.xml
  debian/src/pie/meson.build
  debian/src/pie/pie_drm.c
@@ -3849,8 +3958,6 @@ Copyright: 2017 Eric Engestrom
  1999-2008  Brian Paul
  2022  Yongang Luo
  2025 Valve Corporation
- 2021 Intel Corporation
- 2024 Valve Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT
 
@@ -3862,6 +3969,7 @@ License: MIT-Next-Paragraph
 
 Files: debian/patches/0003-vulkan-runtime.patch
 Copyright: 2023 Collabora, Ltd.
+ 2026 Google LLC
  2021 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
@@ -3886,11 +3994,11 @@ Copyright: 2023 Collabora
  2021 Collabora Ltd.
  2017 Intel Corporation
  2025 Collabora Ltd.
- 2026 NXP
+ 2025 Arm Ltd.
  2026 Google LLC
+ 2026 NXP
  2024 Arm Ltd.
  2016 Red Hat
- 2025 Arm Ltd.
  2026 The Blueberry Pie OS Authors
 License: MIT
 
@@ -3913,6 +4021,7 @@ Files: debian/patches/0009-iosurface.patch
 Copyright: 2023 Collabora, Ltd.
  2018-2019 Alyssa Rosenzweig
  2019-2022 Collabora, Ltd.
+ 2026 NXP
  2019-2025 Collabora, Ltd.
  2015 Intel Corporation
  2016 Bas Nieuwenhuizen

@@ -1,3 +1,13 @@
+mesa (26.3.2+ds1-1) blueberry-pie-os; urgency=medium
+
+  * New upstream version 26.3.2.
+  * Resubmitted command buffers on Bifrost JM no longer run out of varying
+    space.
+  * Report imported IOSurfaces in V3DV memory events.
+  * Leave the new incremental present and swapchain color space extensions off in PanVK.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 00:00:00 +0000
+
 mesa (26.2.5+ds1-4) blueberry-pie-os; urgency=medium
 
   * Import IOSurfaces that end on a page boundary as V3DV copy sources.

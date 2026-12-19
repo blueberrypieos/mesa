@@ -1,29 +1,33 @@
 Description: Use PIE GPU sessions and IOSurfaces in PanVK on JM devices
  Report the negotiated Vulkan allocation count.
+ Set the device's GPU context for the Vulkan runtime.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-15
+Last-Update: 2026-12-19
 ---
 --- a/src/panfrost/lib/kmod/meson.build
 +++ b/src/panfrost/lib/kmod/meson.build
-@@ -1,12 +1,16 @@
+@@ -1,5 +1,6 @@
  # Copyright © 2023 Collabora
  # SPDX-License-Identifier: MIT
 +# Modified 2026-12-13: Select the Panfrost backend on PIE.
 
- libpankmod_lib_files = files(
+ libpankmod_lib_args = [no_override_init_args]
+ libpankmod_lib_link_with = []
+@@ -7,9 +8,12 @@
+ libpankmod_lib_code = [
    'pan_kmod.c',
    'panfrost_kmod.c',
 -  'panthor_kmod.c',
- )
+ ]
 
 +if not with_pie_gpu
-+  libpankmod_lib_files += files('panthor_kmod.c')
++  libpankmod_lib_code += 'panthor_kmod.c'
 +endif
 +
- libpankmod_lib = static_library(
-   'pankmod_lib',
-   [libpankmod_lib_files],
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+   libpankmod_lib_args += '-DHAVE_PANFROST_VDRM'
 --- a/src/panfrost/lib/kmod/pan_kmod.c
 +++ b/src/panfrost/lib/kmod/pan_kmod.c
 @@ -2,6 +2,7 @@
@@ -34,22 +38,17 @@ Last-Update: 2026-12-15
 
  #include <string.h>
  #include <xf86drm.h>
-@@ -11,9 +12,14 @@
- #include "util/macros.h"
- #include "pan_kmod.h"
+@@ -13,7 +14,9 @@
  #include "pan_kmod_backend.h"
-+#ifdef HAVE_PIE_GPU
-+#include "pie_drm.h"
-+#endif
 
  extern const struct pan_kmod_ops panfrost_kmod_ops;
 +#ifndef HAVE_PIE_GPU
  extern const struct pan_kmod_ops panthor_kmod_ops;
 +#endif
-
- static const struct {
-    const char *name;
-@@ -23,10 +29,12 @@
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+ extern const struct pan_kmod_ops panfrost_vpipe_ops;
+@@ -27,10 +30,12 @@
        "panfrost",
        &panfrost_kmod_ops,
     },
@@ -59,11 +58,106 @@ Last-Update: 2026-12-15
        &panthor_kmod_ops,
     },
 +#endif
- };
+ #ifdef HAVE_PANFROST_VDRM
+    {
+       "panfrost_virtio_gpu",
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -3,6 +3,7 @@
+  * Copyright © 2026 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
- static void *
-@@ -147,6 +155,40 @@
-    simple_mtx_unlock(&dev->handle_to_bo.lock);
+ /*
+  * This file exposes some core KMD functionalities in a driver-agnostic way.
+@@ -18,6 +19,9 @@
+  */
+
+ #pragma once
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#endif
+
+ #include <fcntl.h>
+ #include <inttypes.h>
+@@ -700,6 +704,11 @@
+ }
+
+ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
++#ifdef HAVE_PIE_GPU
++struct __IOSurface;
++struct pan_kmod_bo *pan_kmod_bo_import_iosurface(struct pan_kmod_dev *dev,
++                                                 struct __IOSurface *surface);
++#endif
+
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+--- a/src/panfrost/lib/kmod/pan_kmod_backend.h
++++ b/src/panfrost/lib/kmod/pan_kmod_backend.h
+@@ -2,12 +2,16 @@
+  * Copyright © 2023 Collabora, Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+ #pragma once
+
+ #include "util/log.h"
+
+ #include "pan_kmod.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#endif
+
+ #ifdef HAVE_PANFROST_VDRM
+ #include "util/macros.h"
+@@ -126,7 +130,11 @@
+ pan_kmod_dev_cleanup(struct pan_kmod_dev *dev)
+ {
+    if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD)
++#ifdef HAVE_PIE_GPU
++      pie_drm_close(dev->fd);
++#else
+       close(dev->fd);
++#endif
+
+    util_dynarray_fini(&dev->pending_bo_syncs.array);
+    util_sparse_array_finish(&dev->handle_to_bo.array);
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -2,6 +2,8 @@
+  * Copyright © 2023 Collabora, Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-19: Import IOSurfaces and map BOs in the Panfrost backend. */
++/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -9,8 +11,10 @@
+ #include <pthread.h>
+ #include <string.h>
+ #include <xf86drm.h>
++#ifndef HAVE_PIE_GPU
+ #include <sys/eventfd.h>
+ #include <sys/timerfd.h>
++#endif
+
+ #include "util/hash_table.h"
+ #include "util/macros.h"
+@@ -295,6 +299,9 @@
+       props->timestamp_frequency = panfrost_query_raw(
+          dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, true, 0);
+
++#ifdef HAVE_PIE_GPU
++      props->gpu_can_query_timestamp=props->timestamp_frequency!=0;
++#endif
+       if (props->timestamp_frequency) {
+          props->timestamp_cycles_to_ns_factor =
+             (double)NSEC_PER_SEC / props->timestamp_frequency;
+@@ -514,6 +521,42 @@
+     return NULL;
  }
 
 +#ifdef HAVE_PIE_GPU
@@ -86,7 +180,9 @@ Last-Update: 2026-12-15
 +      p_atomic_inc(&bo->refcnt);
 +      drmCloseBufferHandle(dev->fd, handle);
 +   } else {
-+      bo = dev->ops->bo_import(dev, handle, size);
++      struct panfrost_kmod_dev *panfrost_dev =
++         container_of(dev, struct panfrost_kmod_dev, base);
++      bo = panfrost_dev->ops.bo_import(dev, handle, size);
 +      if (!bo) {
 +         drmCloseBufferHandle(dev->fd, handle);
 +         goto done;
@@ -100,126 +196,31 @@ Last-Update: 2026-12-15
 +}
 +#endif
 +
- struct pan_kmod_bo *
- pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
- {
---- a/src/panfrost/lib/kmod/pan_kmod.h
-+++ b/src/panfrost/lib/kmod/pan_kmod.h
-@@ -3,6 +3,7 @@
-  * Copyright © 2026 Arm Ltd.
-  * SPDX-License-Identifier: MIT
-  */
-+/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
-
- /*
-  * This file exposes some core KMD functionalities in a driver-agnostic way.
-@@ -18,6 +19,9 @@
-  */
-
- #pragma once
-+#ifdef HAVE_PIE_GPU
-+#include "pie_drm.h"
-+#endif
-
- #include <fcntl.h>
- #include <inttypes.h>
-@@ -698,6 +702,11 @@
- }
-
- struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
-+#ifdef HAVE_PIE_GPU
-+struct __IOSurface;
-+struct pan_kmod_bo *pan_kmod_bo_import_iosurface(struct pan_kmod_dev *dev,
-+                                                 struct __IOSurface *surface);
-+#endif
-
  static inline int
- pan_kmod_bo_export(struct pan_kmod_bo *bo)
-@@ -761,8 +770,13 @@
+ panfrost_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+@@ -555,7 +598,12 @@
     if (mmap_offset < 0)
        return MAP_FAILED;
 
 +#ifdef HAVE_PIE_GPU
-+   (void)prot;(void)flags;
-+   host_addr=pie_drm_map(bo->dev->fd,bo->handle,bo->size);
++   (void)prot;(void)flags;(void)host_addr;
++   return pie_drm_map(bo->dev->fd,bo->handle,bo->size);
 +#else
-    host_addr =
-       os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
+    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
 +#endif
-    if (host_addr == MAP_FAILED)
-       mesa_loge("mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
-                 bo->size, prot, flags, strerror(errno));
---- a/src/panfrost/lib/kmod/pan_kmod_backend.h
-+++ b/src/panfrost/lib/kmod/pan_kmod_backend.h
-@@ -2,12 +2,16 @@
-  * Copyright © 2023 Collabora, Ltd.
-  * SPDX-License-Identifier: MIT
-  */
-+/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+ }
 
- #pragma once
-
- #include "util/log.h"
-
- #include "pan_kmod.h"
-+#ifdef HAVE_PIE_GPU
-+#include "pie_drm.h"
-+#endif
-
- static inline void
- pan_kmod_dev_init(struct pan_kmod_dev *dev, int fd, uint32_t flags,
-@@ -31,7 +35,11 @@
- pan_kmod_dev_cleanup(struct pan_kmod_dev *dev)
- {
-    if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD)
-+#ifdef HAVE_PIE_GPU
-+      pie_drm_close(dev->fd);
-+#else
-       close(dev->fd);
-+#endif
-
-    util_dynarray_fini(&dev->pending_bo_syncs.array);
-    util_sparse_array_finish(&dev->handle_to_bo.array);
---- a/src/panfrost/lib/kmod/panfrost_kmod.c
-+++ b/src/panfrost/lib/kmod/panfrost_kmod.c
-@@ -2,6 +2,7 @@
-  * Copyright © 2023 Collabora, Ltd.
-  * SPDX-License-Identifier: MIT
-  */
-+/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
-
- #include <errno.h>
- #include <fcntl.h>
-@@ -9,8 +10,10 @@
- #include <pthread.h>
- #include <string.h>
- #include <xf86drm.h>
-+#ifndef HAVE_PIE_GPU
- #include <sys/eventfd.h>
- #include <sys/timerfd.h>
-+#endif
-
- #include "util/hash_table.h"
- #include "util/macros.h"
-@@ -212,6 +215,9 @@
-       props->timestamp_frequency = panfrost_query_raw(
-          fd, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, true, 0);
-
-+#ifdef HAVE_PIE_GPU
-+      props->gpu_can_query_timestamp=props->timestamp_frequency!=0;
-+#endif
-       if (props->timestamp_frequency) {
-          props->timestamp_cycles_to_ns_factor =
-             (double)NSEC_PER_SEC / props->timestamp_frequency;
-@@ -654,6 +660,7 @@
+ static bool
+@@ -787,6 +835,7 @@
        mesa_loge("DRM_IOCTL_PANFROST_SET_LABEL_BO failed (err=%d)", errno);
  }
 
 +#ifndef HAVE_PIE_GPU
  static uint32_t
- panthor_kmod_perf_hw_sample_size(struct pan_kmod_dev *dev)
+ panfrost_kmod_perf_hw_sample_size(struct pan_kmod_dev *dev)
  {
-@@ -966,6 +973,8 @@
+@@ -1102,6 +1151,8 @@
     pthread_mutex_unlock(&panfrost_session->lock);
  }
 
@@ -228,7 +229,7 @@ Last-Update: 2026-12-15
  const struct pan_kmod_ops panfrost_kmod_ops = {
     .dev_create = panfrost_kmod_dev_create,
     .dev_destroy = panfrost_kmod_dev_destroy,
-@@ -983,9 +992,11 @@
+@@ -1120,11 +1171,13 @@
     .vm_bind = panfrost_kmod_vm_bind,
     .query_timestamp = panfrost_kmod_query_timestamp,
     .bo_set_label = panfrost_kmod_bo_label,
@@ -240,6 +241,8 @@ Last-Update: 2026-12-15
     .perf_dump = panfrost_kmod_perf_dump,
 +#endif
  };
+
+
 --- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 @@ -8,6 +8,7 @@
@@ -250,7 +253,7 @@ Last-Update: 2026-12-15
 
  #include "genxml/gen_macros.h"
 
-@@ -25,11 +26,14 @@
+@@ -25,13 +26,16 @@
  #include "panvk_queue.h"
 
  #include "vk_drm_syncobj.h"
@@ -259,6 +262,8 @@ Last-Update: 2026-12-15
 +#endif
  #include "vk_framebuffer.h"
 
+ #include "kmod/pan_kmod.h"
+
  #include "drm-uapi/panfrost_drm.h"
 
 -static void
@@ -266,7 +271,7 @@ Last-Update: 2026-12-15
  panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                           struct panvk_cmd_buffer *cmdbuf,
                           struct panvk_batch *batch, uint32_t *bos,
-@@ -39,7 +43,7 @@
+@@ -41,7 +45,7 @@
     struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
     struct panvk_physical_device *phys_dev =
        to_panvk_physical_device(dev->vk.physical);
@@ -275,7 +280,7 @@ Last-Update: 2026-12-15
 
     /* Reset the batch if it's already been issued */
     if (batch->issued) {
-@@ -77,12 +81,14 @@
+@@ -79,12 +83,14 @@
        };
 
        ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
@@ -284,15 +289,15 @@ Last-Update: 2026-12-15
 +         return vk_queue_set_lost(&queue->vk, "JM vertex submission failed: %m");
 
        if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
-          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
-                               NULL);
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+                                   INT64_MAX, 0, NULL);
 -         assert(!ret);
 +         if (ret)
 +            return vk_queue_set_lost(&queue->vk, "JM vertex wait failed: %m");
 
           /* If we want to read the descriptors back, we need to invalidate the
            * whole desc pool, otherwise we might end up with stale data. */
-@@ -121,11 +127,13 @@
+@@ -123,11 +129,13 @@
        }
 
        ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
@@ -300,15 +305,15 @@ Last-Update: 2026-12-15
 +      if (ret)
 +         return vk_queue_set_lost(&queue->vk, "JM fragment submission failed: %m");
        if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
-          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
-                               NULL);
+          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
+                                   INT64_MAX, 0, NULL);
 -         assert(!ret);
 +         if (ret)
 +            return vk_queue_set_lost(&queue->vk, "JM fragment wait failed: %m");
 
           /* If we want to read the descriptors back, we need to invalidate the
            * whole desc pool, otherwise we might end up with stale data. */
-@@ -149,13 +157,19 @@
+@@ -151,13 +159,19 @@
        pandecode_next_frame(dev->debug.decode_ctx);
 
     batch->issued = true;
@@ -330,7 +335,7 @@ Last-Update: 2026-12-15
 
     struct drm_syncobj_handle handle = {
        .handle = queue->sync,
-@@ -164,14 +178,16 @@
+@@ -166,14 +180,16 @@
     };
 
     ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &handle);
@@ -351,7 +356,7 @@ Last-Update: 2026-12-15
  }
 
  static void
-@@ -195,7 +211,7 @@
+@@ -197,7 +213,7 @@
     }
  }
 
@@ -360,7 +365,7 @@ Last-Update: 2026-12-15
  panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
                              struct panvk_batch *batch)
  {
-@@ -204,7 +220,9 @@
+@@ -206,7 +222,9 @@
     util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
        switch (op->type) {
        case PANVK_EVENT_OP_SET: {
@@ -371,7 +376,7 @@ Last-Update: 2026-12-15
           break;
        }
        case PANVK_EVENT_OP_RESET: {
-@@ -214,9 +232,10 @@
+@@ -216,9 +234,10 @@
              .handles = (uint64_t)(uintptr_t)&event->syncobj,
              .count_handles = 1};
 
@@ -384,7 +389,7 @@ Last-Update: 2026-12-15
           break;
        }
        case PANVK_EVENT_OP_WAIT:
-@@ -226,6 +245,7 @@
+@@ -228,6 +247,7 @@
           UNREACHABLE("bad panvk_cmd_event_op type\n");
        }
     }
@@ -392,7 +397,7 @@ Last-Update: 2026-12-15
  }
 
  VkResult
-@@ -304,10 +324,14 @@
+@@ -306,10 +326,14 @@
 
           panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
@@ -411,7 +416,7 @@ Last-Update: 2026-12-15
        }
     }
 
-@@ -317,7 +341,9 @@
+@@ -319,7 +343,9 @@
        struct vk_drm_syncobj *syncobj =
           vk_sync_as_drm_syncobj(submit->signals[i].sync);
 
@@ -422,7 +427,7 @@ Last-Update: 2026-12-15
     }
 
     return VK_SUCCESS;
-@@ -381,6 +407,10 @@
+@@ -383,6 +409,10 @@
  VkResult
  panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
  {
@@ -433,16 +438,16 @@ Last-Update: 2026-12-15
     return VK_SUCCESS;
  }
 
-@@ -399,10 +429,10 @@
+@@ -401,10 +431,10 @@
        return VK_ERROR_DEVICE_LOST;
     }
 
--   ASSERTED int ret = drmSyncobjWait(dev->drm_fd, &queue->sync, 1,
--                                     INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
--                                     NULL);
+-   ASSERTED int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
+-                                         INT64_MAX,
+-                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 -   assert(!ret);
-+   int ret = drmSyncobjWait(dev->drm_fd, &queue->sync, 1, INT64_MAX,
-+                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++   int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
++                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 +   if (ret)
 +      return vk_queue_set_lost(&queue->vk, "JM idle wait failed: %m");
 
@@ -458,12 +463,12 @@ Last-Update: 2026-12-15
 
  panvk_entrypoints = custom_target(
    'panvk_entrypoints.[ch]',
-@@ -141,7 +142,12 @@
+@@ -142,7 +143,12 @@
    sha1_h,
  ]
 
--foreach arch : [6, 7, 10, 12, 13, 14]
-+panvk_archs = [6, 7, 10, 12, 13, 14]
+-foreach arch : [6, 7, 10, 11, 12, 13, 14]
++panvk_archs = [6, 7, 10, 11, 12, 13, 14]
 +if with_pie_gpu
 +  panvk_archs = [6, 7]
 +endif
@@ -490,7 +495,7 @@ Last-Update: 2026-12-15
  #include "genxml/decode.h"
 
  #include "vulkan/util/vk_util.h"
-@@ -105,6 +113,21 @@
+@@ -95,6 +103,21 @@
     if (fd_info && !fd_info->handleType)
        fd_info = NULL;
 
@@ -512,7 +517,7 @@ Last-Update: 2026-12-15
     if (fd_info) {
        assert(
           fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
-@@ -269,11 +292,11 @@
+@@ -258,11 +281,11 @@
                              pan_kmod_bo_size(mem->bo));
 
        if (mem->debug.host_mapping)
@@ -526,7 +531,7 @@ Last-Update: 2026-12-15
        assert(!ret);
     }
 
-@@ -388,7 +411,7 @@
+@@ -372,7 +395,7 @@
           return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                               "Failed to reserve VA on unmap.");
     } else {
@@ -562,29 +567,29 @@ Last-Update: 2026-12-15
        /* Make sure we reset all mapping entries pointing to the same virtual
 --- a/src/panfrost/vulkan/panvk_instance.c
 +++ b/src/panfrost/vulkan/panvk_instance.c
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
   *
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-19: Hide the swapchain color space extension on PIE. */
 +/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include "util/build_id.h"
  #include "panvk_drirc.h"
-@@ -102,9 +103,13 @@
+@@ -103,10 +105,12 @@
  #ifdef PANVK_USE_WSI_PLATFORM
     .KHR_get_surface_capabilities2 = true,
     .KHR_surface = true,
 +#ifndef HAVE_PIE_GPU
     .KHR_surface_maintenance1 = true,
-+#endif
-+#ifndef HAVE_PIE_GPU
     .EXT_surface_maintenance1 = true,
+    .EXT_swapchain_colorspace = true,
  #endif
 +#endif
  #ifdef VK_USE_PLATFORM_DISPLAY_KHR
     .KHR_display = true,
     .EXT_acquire_drm_display = true,
-@@ -158,6 +163,21 @@
+@@ -156,6 +160,21 @@
     return VK_SUCCESS;
  }
 
@@ -606,7 +611,7 @@ Last-Update: 2026-12-15
  static void
  panvk_destroy_physical_device(struct vk_physical_device *device)
  {
-@@ -225,7 +245,13 @@
+@@ -223,7 +242,13 @@
     }
 
     unsigned build_id_len = build_id_length(note);
@@ -621,7 +626,7 @@ Last-Update: 2026-12-15
        return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
                            "build-id too short.  It needs to be a SHA");
     }
-@@ -257,8 +283,12 @@
+@@ -255,8 +280,12 @@
        .priv = &instance->vk.alloc,
     };
 
@@ -670,7 +675,7 @@ Last-Update: 2026-12-15
  #define panvk_arch_dispatch(arch, name, ...)                                   \
     do {                                                                        \
        switch (arch) {                                                          \
-@@ -95,6 +115,8 @@
+@@ -101,6 +121,8 @@
        }                                                                        \
     } while (0)
 
@@ -696,46 +701,28 @@ Last-Update: 2026-12-15
 
  #include "util/disk_cache.h"
  #include "util/os_misc.h"
-@@ -78,7 +84,11 @@
-    drmVersionPtr version;
-    int fd;
-
+@@ -77,7 +83,11 @@
+                 const struct panvk_instance *instance, drmDevicePtr drm_device)
+ {
+    const char *path = drm_device->nodes[DRM_NODE_RENDER];
 +#ifdef HAVE_PIE_GPU
-+   fd=pie_drm_open(GPUD_GPU_DRIVER_PANFROST);
++   int fd = pie_drm_open(GPUD_GPU_DRIVER_PANFROST);
 +#else
-    fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
 +#endif
     if (fd < 0) {
        return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                           "failed to open device %s", path);
-@@ -86,7 +96,7 @@
+                           "failed to open device '%s'", path);
+@@ -90,7 +100,7 @@
 
-    version = drmGetVersion(fd);
-    if (!version) {
--      close(fd);
-+      pie_drm_close(fd);
-       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                           "failed to query kernel driver version for device %s",
-                           path);
-@@ -94,7 +104,7 @@
-
-    if (strcmp(version->name, "panfrost") && strcmp(version->name, "panthor")) {
-       drmFreeVersion(version);
--      close(fd);
-+      pie_drm_close(fd);
-       return VK_ERROR_INCOMPATIBLE_DRIVER;
-    }
-
-@@ -111,7 +121,7 @@
     device->kmod.dev = pan_kmod_dev_create(fd, flags, &instance->kmod.allocator);
-
     if (!device->kmod.dev) {
 -      close(fd);
 +      pie_drm_close(fd);
-       return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
-                           "cannot create device");
-    }
-@@ -124,6 +134,10 @@
+
+       if (errno != -ENOMEM)
+          return VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -110,6 +120,10 @@
                     const struct panvk_instance *instance,
                     drmDevicePtr drm_device)
  {
@@ -746,7 +733,7 @@ Last-Update: 2026-12-15
     struct stat st;
 
     if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
-@@ -143,6 +157,8 @@
+@@ -129,6 +143,8 @@
     }
 
     return VK_SUCCESS;
@@ -755,7 +742,7 @@ Last-Update: 2026-12-15
  }
 
  static void
-@@ -234,9 +250,13 @@
+@@ -275,9 +291,13 @@
     int host_coherent_not_cached_idx = -1;
     int host_cached_not_coherent_idx = -1;
 
@@ -769,7 +756,7 @@ Last-Update: 2026-12-15
 
     device->memory.heap_count = 1;
     device->memory.heaps[0] = (VkMemoryHeap){
-@@ -391,6 +411,14 @@
+@@ -443,6 +463,14 @@
 
     unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
 
@@ -784,9 +771,9 @@ Last-Update: 2026-12-15
     if (!device->model) {
        result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                              "Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
-@@ -403,6 +431,13 @@
-    case 6:
+@@ -456,6 +484,13 @@
     case 7:
+    case 11:
     case 14:
 +#ifdef HAVE_PIE_GPU
 +      if (arch == 7 &&
@@ -798,20 +785,20 @@ Last-Update: 2026-12-15
        if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
           result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                                 "WARNING: panvk is not well-tested on v%d, "
-@@ -619,7 +654,12 @@
+@@ -787,7 +822,12 @@
        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
-          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = (void *)ext;
+          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
 
 +#ifdef HAVE_PIE_GPU
 +         uint64_t used, budget;
 +         pie_drm_memory_budget(&used, &budget);
 +#else
-          uint64_t used = p_atomic_read(&physical_device->memory.heap_used);
+          uint64_t used = p_atomic_read(&physical_device->memory.budget->heap_used);
 +#endif
           uint64_t heap_size = physical_device->memory.heaps[0].size;
 
           /* From the Vulkan 1.3.278 spec:
-@@ -632,8 +672,12 @@
+@@ -800,8 +840,12 @@
           p->heapUsage[0] = used;
 
           /* Set the budget at 90% of available to avoid thrashing */
@@ -840,7 +827,7 @@ Last-Update: 2026-12-15
  #include <assert.h>
 
  #include "vk_alloc.h"
-@@ -99,7 +105,7 @@
+@@ -102,7 +108,7 @@
 
  err_munmap_bo:
     if (priv_bo->addr.host) {
@@ -849,7 +836,7 @@ Last-Update: 2026-12-15
        assert(!ret);
     }
 
-@@ -159,7 +165,7 @@
+@@ -162,7 +168,7 @@
     }
 
     if (priv_bo->addr.host) {
@@ -860,15 +847,16 @@ Last-Update: 2026-12-15
 
 --- a/src/panfrost/vulkan/panvk_vX_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_device.c
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
   *
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-19: Set the device's GPU context for the Vulkan runtime. */
 +/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include "drm-uapi/panthor_drm.h"
 
-@@ -20,6 +21,9 @@
+@@ -20,6 +22,9 @@
  #include "panvk_cmd_alloc.h"
  #include "panvk_cmd_buffer.h"
  #include "panvk_device.h"
@@ -878,7 +866,7 @@ Last-Update: 2026-12-15
  #include "panvk_cmd_draw.h"
  #include "panvk_entrypoints.h"
  #include "panvk_instance.h"
-@@ -393,11 +397,20 @@
+@@ -513,11 +518,20 @@
        .free = panvk_kmod_free,
        .priv = &device->vk.alloc,
     };
@@ -899,12 +887,23 @@ Last-Update: 2026-12-15
        result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
                              "cannot create device");
        goto err_finish_dev;
+@@ -627,6 +641,9 @@
+
+    device->drm_fd = device->kmod.dev->fd;
+    device->vk.sync =  pan_kmod_sync_clone(device->kmod.dev);
++#ifdef HAVE_PIE_GPU
++   device->vk.pie_context = device->kmod.dev->fd;
++#endif
+
+    result = panvk_precomp_init(device);
+    if (result != VK_SUCCESS)
 --- a/src/panfrost/vulkan/panvk_vX_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
-@@ -8,8 +8,13 @@
+@@ -8,8 +8,14 @@
   *
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-19: Hide the incremental present extension on PIE. */
 +/* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
 +/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
@@ -915,7 +914,7 @@ Last-Update: 2026-12-15
 
  #include "git_sha1.h"
 
-@@ -64,11 +69,17 @@
+@@ -64,11 +70,17 @@
        .KHR_dynamic_rendering = true,
        .KHR_dynamic_rendering_local_read = true,
        .KHR_external_fence = true,
@@ -933,11 +932,12 @@ Last-Update: 2026-12-15
        .KHR_format_feature_flags2 = true,
        .KHR_get_memory_requirements2 = true,
        .KHR_global_priority = true,
-@@ -118,14 +129,18 @@
-       .KHR_spirv_1_4 = PAN_ARCH >= 10,
+@@ -121,15 +133,19 @@
+       .KHR_spirv_1_4 = true,
        .KHR_storage_buffer_storage_class = true,
  #ifdef PANVK_USE_WSI_PLATFORM
 +#ifndef HAVE_PIE_GPU
+       .KHR_incremental_present = true,
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
@@ -952,7 +952,7 @@ Last-Update: 2026-12-15
        .KHR_synchronization2 = true,
        .KHR_timeline_semaphore = true,
        .KHR_unified_image_layouts = true,
-@@ -163,11 +178,15 @@
+@@ -167,11 +183,15 @@
        .EXT_extended_dynamic_state2 = true,
        .EXT_extended_dynamic_state3 = true,
        .EXT_external_memory_acquire_unmodified = true,
@@ -968,7 +968,7 @@ Last-Update: 2026-12-15
        .EXT_host_image_copy = true,
        .EXT_host_query_reset = true,
        .EXT_image_2d_view_of_3d = true,
-@@ -180,20 +199,26 @@
+@@ -185,20 +205,26 @@
        .EXT_legacy_dithering = true,
        .EXT_line_rasterization = true,
        .EXT_load_store_op_none = true,
@@ -996,18 +996,18 @@ Last-Update: 2026-12-15
        .EXT_private_data = true,
        .EXT_primitive_topology_list_restart = true,
        .EXT_provoking_vertex = true,
-@@ -216,8 +241,10 @@
+@@ -221,8 +247,10 @@
        .EXT_shader_uniform_buffer_unsized_array = true,
-       .EXT_subgroup_size_control = has_vk1_1,
+       .EXT_subgroup_size_control = true,
  #ifdef PANVK_USE_WSI_PLATFORM
 +#ifndef HAVE_PIE_GPU
        .EXT_swapchain_maintenance1 = true,
  #endif
 +#endif
        .EXT_texel_buffer_alignment = true,
-       .EXT_astc_decode_mode = PAN_ARCH >= 9,
+       .EXT_astc_decode_mode = PAN_ARCH >= 7,
        .EXT_texture_compression_astc_hdr = true,
-@@ -232,8 +259,10 @@
+@@ -238,8 +266,10 @@
        .ANDROID_native_buffer = has_gralloc,
        .GOOGLE_decorate_string = true,
  #ifdef PANVK_USE_WSI_PLATFORM
@@ -1017,8 +1017,8 @@ Last-Update: 2026-12-15
 +#endif
        .GOOGLE_hlsl_functionality1 = true,
        .GOOGLE_user_type = true,
-
-@@ -717,17 +746,25 @@
+       .INTEL_shader_integer_functions2 = true,
+@@ -744,17 +774,25 @@
 
  #ifdef PANVK_USE_WSI_PLATFORM
        /* VK_KHR_present_id */
@@ -1044,7 +1044,7 @@ Last-Update: 2026-12-15
 
        /* VK_EXT_device_address_binding_report */
        .reportAddressBinding = true,
-@@ -743,18 +780,22 @@
+@@ -773,18 +811,22 @@
 
  #ifdef PANVK_USE_WSI_PLATFORM
        /* KHR_swapchain_maintenance1 */
@@ -1067,7 +1067,7 @@ Last-Update: 2026-12-15
 
        /* VK_EXT_rasterization_order_attachment_access */
        .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 10,
-@@ -818,6 +859,11 @@
+@@ -851,6 +893,11 @@
        pointSizeRangeMax = 4095.9375;
     }
 
@@ -1079,7 +1079,7 @@ Last-Update: 2026-12-15
     *properties = (struct vk_properties){
        .apiVersion = get_api_version(),
        .driverVersion = vk_get_driver_version(),
-@@ -842,7 +888,11 @@
+@@ -875,7 +922,11 @@
         * except for the SW-descriptor we use to encode storage buffer
         * descriptors, where the size is a 32-bit field.
         */
@@ -1091,7 +1091,7 @@ Last-Update: 2026-12-15
        /* Vulkan 1.4 minimum. We currently implement push constants in terms of
         * FAUs so we're limited by how many user-defined FAUs the hardware
         * offers, minus driver-internal needs. If we ever need go to higher,
-@@ -856,7 +906,11 @@
+@@ -889,7 +940,11 @@
         * VK_ERROR_OUT_OF_DEVICE_MEMORY when applicable, rather than
         * this limit.
         */
@@ -1103,7 +1103,7 @@ Last-Update: 2026-12-15
        /* On Mali, VkSampler objects do not use any resources other than host
         * memory and host address space, availability of which can change
         * significantly over time.
-@@ -1034,7 +1088,11 @@
+@@ -1067,7 +1122,11 @@
        .protectedNoFault = false,
        .maxPerSetDescriptors = UINT16_MAX,
        /* Our buffer size fields allow only this much */
@@ -1117,26 +1117,33 @@ Last-Update: 2026-12-15
        .supportedDepthResolveModes =
 --- a/src/panfrost/vulkan/panvk_wsi.c
 +++ b/src/panfrost/vulkan/panvk_wsi.c
-@@ -9,4 +9,5 @@
+@@ -8,6 +8,7 @@
+  *
   * SPDX-License-Identifier: MIT
   */
 +/* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include "panvk_wsi.h"
-@@ -26,4 +27,5 @@
+ #include "panvk_instance.h"
+@@ -25,6 +26,7 @@
+    return vk_instance_get_proc_addr_unchecked(&instance->vk, pName);
  }
 
 +#ifndef HAVE_PIE_GPU
  static bool
  panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
-@@ -41,4 +43,6 @@
+ {
+@@ -40,6 +42,8 @@
+    return match;
  }
 
 +#endif
 +
  VkResult
  panvk_wsi_init(struct panvk_physical_device *physical_device)
-@@ -57,6 +61,8 @@
+ {
+@@ -56,8 +60,10 @@
+       return result;
 
     physical_device->wsi_device.supports_modifiers = true;
 +#ifndef HAVE_PIE_GPU
@@ -1145,3 +1152,35 @@ Last-Update: 2026-12-15
 +#endif
 
     physical_device->vk.wsi_device = &physical_device->wsi_device;
+
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -11,6 +11,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-19: Unmap temporary CRC mappings through the PIE GPU service. */
+
+ #include "pan_afbc.h"
+ #include "pan_props.h"
+@@ -27,6 +28,11 @@
+ #include "util/u_atomic.h"
+ #include "util/u_debug.h"
+ #include "util/u_drm.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#else
++#define pie_drm_unmap os_munmap
++#endif
+
+ #include "vk_format.h"
+ #include "vk_log.h"
+@@ -700,7 +706,7 @@
+                                  crc_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+
+       if (temporary_map) {
+-         int ret = os_munmap(cpu_map, pan_kmod_bo_size(mem->bo));
++         int ret = pie_drm_unmap(cpu_map, pan_kmod_bo_size(mem->bo));
+          assert(!ret);
+       }
+    }

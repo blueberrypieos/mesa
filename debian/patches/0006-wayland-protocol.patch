@@ -43,10 +43,12 @@ Last-Update: 2026-12-15
    files_vulkan_wsi += files('wsi_common_wayland.c')
    files_vulkan_wsi += wp_files['fifo-v1']
    files_vulkan_wsi += wp_files['commit-timing-v1']
-@@ -39,5 +54,5 @@
+@@ -38,7 +53,7 @@
+   files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
  endif
 
 -if system_has_kms_drm and not with_platform_android
 +if system_has_kms_drm and not with_platform_android and not with_pie_gpu
    files_vulkan_wsi += files('wsi_common_display.c')
  endif
+

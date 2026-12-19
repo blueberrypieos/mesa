@@ -3,7 +3,7 @@ Description: Use PIE GPU sessions and IOSurfaces in V3DV
  Preserve the submit error through queue cleanup.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-15
+Last-Update: 2026-12-19
 ---
 --- a/src/broadcom/vulkan/v3dv_bo.c
 +++ b/src/broadcom/vulkan/v3dv_bo.c
@@ -21,7 +21,7 @@ Last-Update: 2026-12-15
  #include "common/v3d_util.h"
 
  #include <errno.h>
-@@ -295,9 +300,14 @@
+@@ -349,9 +354,14 @@
        return false;
     }
 
@@ -36,7 +36,7 @@ Last-Update: 2026-12-15
        mesa_loge("mmap of bo %d (offset 0x%016llx, size %d) failed\n",
                  bo->handle, (long long)map.offset, (uint32_t)bo->size);
        return false;
-@@ -346,7 +356,11 @@
+@@ -400,7 +410,11 @@
  {
     assert(bo && bo->map && bo->map_size > 0);
 
@@ -50,10 +50,11 @@ Last-Update: 2026-12-15
     bo->map_size = 0;
 --- a/src/broadcom/vulkan/v3dv_device.c
 +++ b/src/broadcom/vulkan/v3dv_device.c
-@@ -20,8 +20,16 @@
+@@ -20,8 +20,17 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-19: Report imported IOSurfaces in memory events. */
 +/* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
 +/* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
@@ -67,7 +68,7 @@ Last-Update: 2026-12-15
  #include <fcntl.h>
  #include <stdbool.h>
  #include <string.h>
-@@ -135,11 +143,15 @@
+@@ -136,11 +145,15 @@
  #ifdef V3DV_USE_WSI_PLATFORM
     .KHR_get_surface_capabilities2       = true,
     .KHR_surface                         = true,
@@ -83,7 +84,7 @@ Last-Update: 2026-12-15
  #ifdef VK_USE_PLATFORM_WAYLAND_KHR
     .KHR_wayland_surface                 = true,
  #endif
-@@ -182,11 +194,17 @@
+@@ -183,11 +196,17 @@
        .KHR_depth_stencil_resolve            = true,
        .KHR_dynamic_rendering                = true,
        .KHR_external_fence                   = true,
@@ -101,7 +102,7 @@ Last-Update: 2026-12-15
        .KHR_format_feature_flags2            = true,
        .KHR_get_memory_requirements2         = true,
        .KHR_image_format_list                = true,
-@@ -226,6 +244,7 @@
+@@ -229,6 +248,7 @@
        .KHR_workgroup_memory_explicit_layout = true,
  #ifdef V3DV_USE_WSI_PLATFORM
        .KHR_swapchain                        = true,
@@ -109,7 +110,7 @@ Last-Update: 2026-12-15
        .KHR_swapchain_maintenance1           = true,
        .KHR_swapchain_mutable_format         = true,
        .KHR_incremental_present              = true,
-@@ -234,6 +253,7 @@
+@@ -237,6 +257,7 @@
        .KHR_present_wait                     = true,
        .KHR_present_wait2                    = true,
  #endif
@@ -117,7 +118,7 @@ Last-Update: 2026-12-15
        .KHR_variable_pointers                = true,
        .KHR_vertex_attribute_divisor         = true,
        .KHR_vulkan_memory_model              = true,
-@@ -251,10 +271,14 @@
+@@ -255,10 +276,14 @@
        .EXT_inline_uniform_block             = true,
        .EXT_extended_dynamic_state           = true,
        .EXT_extended_dynamic_state2          = true,
@@ -132,7 +133,7 @@ Last-Update: 2026-12-15
        .EXT_host_query_reset                 = true,
        .EXT_image_drm_format_modifier        = true,
        .EXT_image_robustness                 = true,
-@@ -262,7 +286,9 @@
+@@ -266,7 +291,9 @@
        .EXT_line_rasterization               = true,
        .EXT_memory_budget                    = true,
        .EXT_multi_draw                       = true,
@@ -142,7 +143,7 @@ Last-Update: 2026-12-15
        .EXT_pipeline_creation_cache_control  = true,
        .EXT_pipeline_creation_feedback       = true,
        .EXT_pipeline_robustness              = true,
-@@ -277,14 +303,18 @@
+@@ -281,14 +308,18 @@
        .EXT_shader_module_identifier         = true,
        .EXT_subgroup_size_control            = true,
  #ifdef V3DV_USE_WSI_PLATFORM
@@ -161,7 +162,7 @@ Last-Update: 2026-12-15
     };
  #if DETECT_OS_ANDROID
     struct u_gralloc *gralloc = vk_android_get_ugralloc();
-@@ -582,20 +612,30 @@
+@@ -593,20 +624,30 @@
 
  #ifdef V3DV_USE_WSI_PLATFORM
        /* VK_KHR_swapchain_maintenance1 */
@@ -192,7 +193,7 @@ Last-Update: 2026-12-15
 
        /* VK_KHR_shader_maximal_reconvergence */
        .shaderMaximalReconvergence = true,
-@@ -765,7 +805,7 @@
+@@ -786,7 +827,7 @@
     if (device->perfcntr)
        v3d_perfcntrs_fini(device->perfcntr);
 
@@ -201,7 +202,7 @@ Last-Update: 2026-12-15
     if (device->display_fd >= 0)
        close(device->display_fd);
     if (device->primary_fd >= 0)
-@@ -809,6 +849,10 @@
+@@ -830,6 +871,10 @@
  static uint64_t
  compute_heap_size(struct v3dv_instance *instance)
  {
@@ -212,7 +213,7 @@ Last-Update: 2026-12-15
     /* The GPU has a 32-bit MMU and cannot address more than 4GB. */
     ASSERTED const uint64_t MAX_HEAP_SIZE = 4ull * 1024ull * 1024ull * 1024ull;
     uint64_t memory;
-@@ -826,8 +870,11 @@
+@@ -847,6 +892,8 @@
     assert(MAX_HEAP_SIZE >= memory);
     return memory;
  #endif
@@ -220,11 +221,16 @@ Last-Update: 2026-12-15
 +#endif
  }
 
+ /* VkPhysicalDeviceMemoryBudgetPropertiesEXT::heapUsage is the memory used by
+@@ -855,6 +902,7 @@
+  */
+ static alignas(8) uint64_t process_heap_used;
+
 +#ifndef HAVE_PIE_GPU
  static uint64_t
  compute_memory_budget(struct v3dv_physical_device *device)
  {
-@@ -849,6 +896,7 @@
+@@ -876,6 +924,7 @@
     return MIN2(heap_size, heap_used + heap_available);
  #endif
  }
@@ -232,7 +238,7 @@ Last-Update: 2026-12-15
 
  static bool
  device_has_expected_features(struct v3dv_physical_device *device)
-@@ -873,7 +921,13 @@
+@@ -900,7 +949,13 @@
     }
 
     unsigned build_id_len = build_id_length(note);
@@ -247,7 +253,7 @@ Last-Update: 2026-12-15
        return vk_errorf(device->vk.instance,
                         VK_ERROR_INITIALIZATION_FAILED,
                         "build-id too short.  It needs to be a SHA");
-@@ -1033,10 +1087,19 @@
+@@ -1060,10 +1115,19 @@
        .maxImageDimensionCube = max_image_dim,
        .maxImageArrayLayers = V3D_MAX_ARRAY_LAYERS,
        .maxTexelBufferElements = (1ul << 28),
@@ -267,7 +273,7 @@ Last-Update: 2026-12-15
        .maxSamplerAllocationCount = 64 * 1024,
        .bufferImageGranularity = V3D_NON_COHERENT_ATOM_SIZE,
        .sparseAddressSpaceSize = 0,
-@@ -1426,6 +1489,10 @@
+@@ -1453,6 +1517,10 @@
     if (result != VK_SUCCESS)
        goto fail;
 
@@ -278,7 +284,7 @@ Last-Update: 2026-12-15
     struct stat primary_stat = {0}, render_stat = {0};
     if (fstat(primary_fd, &primary_stat) != 0) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
-@@ -1444,6 +1511,8 @@
+@@ -1471,6 +1539,8 @@
     device->has_render = true;
     device->render_devid = render_stat.st_rdev;
 
@@ -287,7 +293,7 @@ Last-Update: 2026-12-15
  #if USE_V3D_SIMULATOR
     device->sim_file = v3d_simulator_init(render_fd);
  #endif
-@@ -1564,13 +1633,14 @@
+@@ -1591,13 +1661,14 @@
     if (primary_fd >= 0)
        close(primary_fd);
     if (render_fd >= 0)
@@ -303,7 +309,7 @@ Last-Update: 2026-12-15
  static bool
  try_device(const char *path, int *fd, const char *target)
  {
-@@ -1679,9 +1749,17 @@
+@@ -1706,9 +1777,17 @@
   * compatible device is found, it may return an error code if device
   * initialization failed.
   */
@@ -321,7 +327,7 @@ Last-Update: 2026-12-15
     struct v3dv_instance *instance =
        container_of(vk_instance, struct v3dv_instance, vk);
 
-@@ -1746,6 +1824,8 @@
+@@ -1773,6 +1852,8 @@
     drmFreeDevices(devices, max_devices);
 
     return result;
@@ -330,7 +336,7 @@ Last-Update: 2026-12-15
  }
 
  uint32_t
-@@ -1817,8 +1897,13 @@
+@@ -1844,8 +1925,13 @@
        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
           VkPhysicalDeviceMemoryBudgetPropertiesEXT *p =
              (VkPhysicalDeviceMemoryBudgetPropertiesEXT *) ext;
@@ -338,20 +344,21 @@ Last-Update: 2026-12-15
 +         pie_drm_memory_budget(&p->heapUsage[0], &p->heapBudget[0]);
 +         p->heapBudget[0] = MIN2(p->heapBudget[0], device->memory.memoryHeaps[0].size);
 +#else
-          p->heapUsage[0] = device->heap_used;
+          p->heapUsage[0] = p_atomic_read(&process_heap_used);
           p->heapBudget[0] = compute_memory_budget(device);
 +#endif
 
           /* The heapBudget and heapUsage values must be zero for array elements
            * greater than or equal to VkPhysicalDeviceMemoryProperties::memoryHeapCount
-@@ -2252,6 +2337,34 @@
+@@ -2299,6 +2385,42 @@
     return VK_SUCCESS;
  }
 
 +#ifdef HAVE_PIE_GPU
 +static VkResult
 +device_import_iosurface(struct v3dv_device *device, IOSurfaceRef surface,
-+                           uint64_t size, struct v3dv_bo **bo)
++                           uint64_t size, struct v3dv_bo **bo,
++                           VkObjectType obj_type, uint64_t obj_handle)
 +{
 +   uint32_t handle;
 +   uint64_t address, actual;
@@ -367,11 +374,18 @@ Last-Update: 2026-12-15
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   }
 +   if ((*bo)->refcnt == 0) {
-+      v3dv_bo_init_import(*bo, handle, actual, address, false);
++      v3dv_bo_init_import(*bo, handle, actual, address, obj_type, obj_handle,
++                          false);
 +   } else {
 +      p_atomic_inc(&(*bo)->refcnt);
 +      drmCloseBufferHandle(context, handle);
 +   }
++   vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
++                                true, /* is_alloc */
++                                true, /* is_import */
++                                handle, (*bo)->size,
++                                obj_type, obj_handle,
++                                0 /* heap_index */);
 +   return VK_SUCCESS;
 +}
 +#endif
@@ -379,18 +393,18 @@ Last-Update: 2026-12-15
  static VkResult
  device_import_bo(struct v3dv_device *device,
                   const VkAllocationCallbacks *pAllocator,
-@@ -2439,6 +2552,10 @@
+@@ -2499,6 +2621,10 @@
        case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
-          wsi_info = (void *)ext;
+          wsi_info = ext;
           break;
 +#ifdef HAVE_PIE_GPU
 +      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE:
 +         break;
 +#endif
        case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
-          fd_info = (void *)ext;
+          fd_info = ext;
           break;
-@@ -2467,6 +2584,13 @@
+@@ -2527,6 +2653,15 @@
 
     VkResult result;
 
@@ -398,7 +412,9 @@ Last-Update: 2026-12-15
 +   const struct pie_import_memory_info *pie_info = pie_find_import_memory(pAllocateInfo->pNext);
 +   if (pie_info) {
 +      result = device_import_iosurface(device, pie_info->surface,
-+                                         pAllocateInfo->allocationSize, &mem->bo);
++                                         pAllocateInfo->allocationSize, &mem->bo,
++                                         VK_OBJECT_TYPE_DEVICE_MEMORY,
++                                         vk_object_to_u64_handle(&mem->vk.base));
 +   } else
 +#endif
     if (wsi_info) {
@@ -441,7 +457,7 @@ Last-Update: 2026-12-15
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
  #include "v3dv_image.h"
-@@ -467,8 +471,15 @@
+@@ -471,8 +475,15 @@
     if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
        uint8_t *q_addr = ((uint8_t *) pool->occlusion.bo->map) +
                          pool->occlusion.avail_offset + query_idx;
@@ -458,7 +474,7 @@ Last-Update: 2026-12-15
        return VK_SUCCESS;
     }
 
-@@ -482,6 +493,10 @@
+@@ -486,6 +497,10 @@
 
     assert(pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
 
@@ -469,7 +485,7 @@ Last-Update: 2026-12-15
     /* For performance queries we need to wait for the queue to signal that
      * the query has been submitted for execution before anything else.
      */
-@@ -523,6 +538,7 @@
+@@ -525,6 +540,7 @@
     }
 
     return result;
@@ -477,7 +493,7 @@ Last-Update: 2026-12-15
  }
 
  static VkResult
-@@ -538,6 +554,12 @@
+@@ -540,6 +556,12 @@
        return (*q_addr != 0) ? VK_SUCCESS : VK_NOT_READY;
     }
 
@@ -490,7 +506,7 @@ Last-Update: 2026-12-15
     /* For timestamp queries, we need to check if the relevant job
      * has completed.
      */
-@@ -566,6 +588,7 @@
+@@ -568,6 +590,7 @@
     }
 
     return VK_SUCCESS;
@@ -498,7 +514,7 @@ Last-Update: 2026-12-15
  }
 
  static VkResult
-@@ -587,7 +610,8 @@
+@@ -589,7 +612,8 @@
        *available = true;
     } else {
        VkResult result = query_check_available(device, pool, q, query);
@@ -508,7 +524,7 @@ Last-Update: 2026-12-15
        *available = (result == VK_SUCCESS);
     }
 
-@@ -736,8 +760,8 @@
+@@ -738,8 +762,8 @@
        bool available = false;
        VkResult query_result =
           query_is_available(device, pool, i, do_wait, &available);
@@ -519,7 +535,7 @@ Last-Update: 2026-12-15
 
        /**
         * From the Vulkan 1.0 spec:
-@@ -752,8 +776,11 @@
+@@ -754,8 +778,11 @@
        uint32_t slot = 0;
 
        const bool write_result = available || do_partial;
@@ -533,7 +549,7 @@ Last-Update: 2026-12-15
        slot += result_count;
 
        if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-@@ -1303,6 +1330,7 @@
+@@ -1305,6 +1332,7 @@
        memset(base_addr, 0, 8 * count);
 
        for (uint32_t i = first; i < first + count; i++) {
@@ -543,17 +559,18 @@ Last-Update: 2026-12-15
        }
 --- a/src/broadcom/vulkan/v3dv_queue.c
 +++ b/src/broadcom/vulkan/v3dv_queue.c
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,9 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-19: Read the timestamp query submit error. */
 +/* Modified 2026-12-15: Preserve the submit error in queue diagnostics. */
 +/* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
  #include "drm.h"
  #include "v3dv_device.h"
-@@ -28,6 +30,10 @@
- #include "v3dv_entrypoints.h"
+@@ -29,6 +32,10 @@
+ #include "v3dv_tracepoints.h"
  #include "v3dv_version_dispatch.h"
  #include <xf86drm.h>
 +#ifdef HAVE_PIE_GPU
@@ -563,7 +580,7 @@ Last-Update: 2026-12-15
 
  #include "broadcom/clif/clif_dump.h"
  #include "broadcom/common/v3d_submit_util.h"
-@@ -36,8 +42,28 @@
+@@ -38,8 +45,28 @@
  #include "vulkan/vulkan_core.h"
  #include "vk_drm_syncobj.h"
 
@@ -592,7 +609,7 @@ Last-Update: 2026-12-15
  static void
  v3dv_clif_dump(struct v3dv_device *device,
                 struct v3dv_job *job,
-@@ -203,13 +229,13 @@
+@@ -205,13 +232,13 @@
  }
 
  static VkResult
@@ -610,7 +627,7 @@ Last-Update: 2026-12-15
     assert(info->pool);
 
     assert(info->pool->query_type != VK_QUERY_TYPE_OCCLUSION);
-@@ -219,36 +245,36 @@
+@@ -221,36 +248,36 @@
     struct v3d_multisync ms = {0};
 
     uint32_t *syncs = (uint32_t *) malloc(sizeof(uint32_t) * info->count);
@@ -657,7 +674,7 @@ Last-Update: 2026-12-15
 
        struct vk_sync_wait waits[info->count];
        unsigned wait_count = 0;
-@@ -265,10 +291,14 @@
+@@ -267,10 +294,14 @@
           };
        }
 
@@ -674,7 +691,7 @@ Last-Update: 2026-12-15
 
        for (uint32_t i = 0; i < info->count; i++) {
           struct v3dv_query *query = &info->pool->queries[info->first + i];
-@@ -277,10 +307,10 @@
+@@ -279,10 +310,10 @@
           kperfmon_ids[i] = (uintptr_t)(void *)query->perf.kperfmon_ids;
        }
 
@@ -688,7 +705,7 @@ Last-Update: 2026-12-15
                          V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU)) {
           free(syncs);
           free(kperfmon_ids);
-@@ -306,8 +336,8 @@
+@@ -308,8 +339,8 @@
      * submitted work to complete before executing (which we accomplish by using
      * V3DV_BARRIER_ALL on them) and that includes reset jobs submitted to the CPU queue.
      */
@@ -699,7 +716,7 @@ Last-Update: 2026-12-15
 
     free(syncs);
     free(kperfmon_ids);
-@@ -316,12 +346,40 @@
+@@ -318,12 +349,40 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
@@ -741,7 +758,7 @@ Last-Update: 2026-12-15
  export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int *fd)
  {
     int err;
-@@ -357,9 +415,27 @@
+@@ -359,9 +418,27 @@
     return VK_SUCCESS;
  }
 
@@ -769,7 +786,7 @@ Last-Update: 2026-12-15
     MESA_TRACE_FUNC();
     VkResult result = VK_SUCCESS;
 
-@@ -408,6 +484,8 @@
+@@ -410,6 +487,8 @@
     mtx_unlock(&job->device->query_mutex);
 
     return result;
@@ -778,7 +795,7 @@ Last-Update: 2026-12-15
  }
 
  static VkResult
-@@ -426,6 +504,40 @@
+@@ -428,6 +507,40 @@
     assert(info->dst && info->dst->mem && info->dst->mem->bo);
     struct v3dv_bo *bo = info->dst->mem->bo;
 
@@ -819,7 +836,7 @@ Last-Update: 2026-12-15
     struct drm_v3d_submit_cpu submit = {0};
     struct v3d_multisync ms = {0};
 
-@@ -540,8 +652,8 @@
+@@ -542,8 +655,8 @@
     submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
     submit.extensions = (uintptr_t)(void *)&ms;
 
@@ -830,7 +847,7 @@ Last-Update: 2026-12-15
 
     free(kperfmon_ids);
     free(bo_handles);
-@@ -552,21 +664,22 @@
+@@ -554,27 +667,33 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
@@ -856,9 +873,8 @@ Last-Update: 2026-12-15
     assert(job->type == V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY);
 -   struct v3dv_timestamp_query_cpu_job_info *info = &job->cpu.query_timestamp;
 
-    struct drm_v3d_submit_cpu submit = {0};
-
-@@ -584,6 +697,11 @@
+    uint32_t *offsets =
+       (uint32_t *) malloc(sizeof(uint32_t) * info->count);
     uint32_t *syncs =
        (uint32_t *) malloc(sizeof(uint32_t) * info->count);
 
@@ -870,28 +886,26 @@ Last-Update: 2026-12-15
     for (uint32_t i = 0; i < info->count; i++) {
        assert(info->query + i < info->pool->query_count);
        struct v3dv_query *query = &info->pool->queries[info->query + i];
-@@ -613,8 +731,8 @@
-    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
-    submit.extensions = (uintptr_t)(void *)&ms.ext;
-
--   int ret = v3d_ioctl(device->pdevice->render_fd,
--			DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
-+   int ret = submit_ioctl(device->pdevice->render_fd,
-+                          DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+@@ -601,6 +720,8 @@
+    int ret = v3d_submit_timestamp_query_ioctl(
+       device->pdevice->render_fd, info->pool->timestamp.bo->handle,
+       offsets, syncs, info->count, &ms.ext.base);
++   if (ret)
++      ret = errno ? errno : EIO;
 
     free(offsets);
     free(syncs);
-@@ -623,9 +741,32 @@
+@@ -609,12 +730,35 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
 -      return vk_queue_set_lost(&queue->vk, "V3D_SUBMIT_CPU failed: %m");
 +      return submit_failed(queue, "V3D_SUBMIT_CPU", ret);
-+
-+   return VK_SUCCESS;
-+}
 
-+static VkResult
+    return VK_SUCCESS;
+ }
+
+ static VkResult
 +handle_timestamp_query_cpu_job(struct v3dv_queue *queue,
 +                               struct v3dv_job *job,
 +                               struct v3dv_submit_sync_info *sync_info)
@@ -908,14 +922,17 @@ Last-Update: 2026-12-15
 +      range.query += range.count;
 +      remaining -= range.count;
 +   }
-    return VK_SUCCESS;
++   return VK_SUCCESS;
 +#else
 +   return handle_timestamp_query_cpu_job_chunk(queue, job, sync_info, &job->cpu.query_timestamp);
 +#endif
- }
-
- static VkResult
-@@ -694,8 +835,8 @@
++}
++
++static VkResult
+ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
+                             struct v3dv_job *job,
+                             struct v3dv_submit_sync_info *sync_info)
+@@ -680,8 +824,8 @@
     submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
     submit.extensions = (uintptr_t)(void *)&ms.ext;
 
@@ -926,7 +943,7 @@ Last-Update: 2026-12-15
 
     free(bo_handles);
     v3d_multisync_free(&ms);
-@@ -704,7 +845,7 @@
+@@ -690,7 +834,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CSD] = false;
 
     if (ret)
@@ -935,7 +952,7 @@ Last-Update: 2026-12-15
 
     return VK_SUCCESS;
  }
-@@ -838,15 +979,8 @@
+@@ -824,15 +968,8 @@
     submit.out_sync = 0;
 
     v3dv_clif_dump(device, job, &submit);
@@ -953,7 +970,7 @@ Last-Update: 2026-12-15
 
     free(bo_handles);
     v3d_multisync_free(&ms);
-@@ -854,7 +988,7 @@
+@@ -840,7 +977,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CL] = false;
 
     if (ret)
@@ -962,7 +979,7 @@ Last-Update: 2026-12-15
 
     return VK_SUCCESS;
  }
-@@ -884,14 +1018,14 @@
+@@ -870,14 +1007,14 @@
     job->tfu.in_sync = 0;
     job->tfu.out_sync = 0;
 
@@ -980,7 +997,7 @@ Last-Update: 2026-12-15
 
     return VK_SUCCESS;
  }
-@@ -945,15 +1079,8 @@
+@@ -931,15 +1068,8 @@
     device->last_perfmon_id = submit->perfmon_id;
     mtx_unlock(&device->queue_mutex);
 
@@ -998,7 +1015,7 @@ Last-Update: 2026-12-15
 
     free(bo_handles);
 
-@@ -961,7 +1088,7 @@
+@@ -947,7 +1077,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CSD] = false;
 
     if (ret)
@@ -1007,7 +1024,7 @@ Last-Update: 2026-12-15
 
     return VK_SUCCESS;
  }
-@@ -1027,6 +1154,9 @@
+@@ -1052,6 +1182,9 @@
                      uint32_t src_count,
                      uint32_t dst_syncobj)
  {
@@ -1017,7 +1034,7 @@ Last-Update: 2026-12-15
     int drm_fd = device->pdevice->render_fd;
     int accum_fd = -1;
 
-@@ -1070,6 +1200,8 @@
+@@ -1094,6 +1227,8 @@
     if (accum_fd != -1)
        close(accum_fd);
     return VK_ERROR_DEVICE_LOST;
@@ -1028,26 +1045,33 @@ Last-Update: 2026-12-15
  VkResult
 --- a/src/broadcom/vulkan/v3dv_wsi.c
 +++ b/src/broadcom/vulkan/v3dv_wsi.c
-@@ -23,4 +23,5 @@
+@@ -22,6 +22,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
 +/* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
  #include "v3dv_device.h"
-@@ -37,4 +38,5 @@
+ #include "v3dv_entrypoints.h"
+@@ -36,6 +37,7 @@
+    return vk_instance_get_proc_addr_unchecked(pdevice->vk.instance, pName);
  }
 
 +#ifndef HAVE_PIE_GPU
  static bool
  v3dv_wsi_can_present_on_device(VkPhysicalDevice _pdevice, int fd)
-@@ -53,4 +55,6 @@
+ {
+@@ -52,6 +54,8 @@
+           wsi_common_drm_devices_equal(fd, pdevice->render_fd);
  }
 
 +#endif
 +
 
  static void
-@@ -117,6 +121,8 @@
+ filter_surface_capabilities(VkSurfaceKHR _surface,
+@@ -116,8 +120,10 @@
+       return result;
 
     physical_device->wsi_device.supports_modifiers = true;
 +#ifndef HAVE_PIE_GPU
@@ -1056,6 +1080,7 @@ Last-Update: 2026-12-15
 +#endif
 
     physical_device->vk.wsi_device = &physical_device->wsi_device;
+
 --- a/src/broadcom/vulkan/v3dv_cl.c
 +++ b/src/broadcom/vulkan/v3dv_cl.c
 @@ -20,6 +20,7 @@
@@ -1066,8 +1091,8 @@ Last-Update: 2026-12-15
 
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
-@@ -102,7 +103,7 @@
-    struct v3dv_bo *bo = v3dv_bo_alloc(cl->job->device, space, "CL", true);
+@@ -104,7 +105,7 @@
+                                       job_get_cmd_buffer_vk_handle(cl->job));
     if (!bo) {
        mesa_loge("failed to allocate memory for command list\n");
 -      v3dv_flag_oom(NULL, cl->job);
@@ -1075,7 +1100,7 @@ Last-Update: 2026-12-15
        return false;
     }
 
-@@ -111,7 +112,7 @@
+@@ -113,7 +114,7 @@
     bool ok = v3dv_bo_map(cl->job->device, bo, bo->size);
     if (!ok) {
        mesa_loge("failed to map command list buffer\n");
@@ -1094,7 +1119,7 @@ Last-Update: 2026-12-15
  #ifndef V3DV_CMD_BUFFER_H
  #define V3DV_CMD_BUFFER_H
 
-@@ -493,7 +494,7 @@
+@@ -498,7 +499,7 @@
     uint32_t draw_id;
 
     /* Used to flag OOM conditions during command buffer recording */
@@ -1103,7 +1128,7 @@ Last-Update: 2026-12-15
 
     /* If we are currently recording job(s) for a transfer operation */
     bool is_transfer;
-@@ -763,13 +764,17 @@
+@@ -777,13 +778,17 @@
  static inline void
  v3dv_flag_oom(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
  {
@@ -1138,25 +1163,25 @@ Last-Update: 2026-12-15
 
  #include "broadcom/common/v3d_csd.h"
  #include "v3dv_device.h"
-@@ -492,7 +493,7 @@
-    job->tile_alloc = v3dv_bo_alloc(job->device, tile_alloc_size,
-                                    "tile_alloc", true);
+@@ -505,7 +506,7 @@
+                                    VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                    job_get_cmd_buffer_vk_handle(job));
     if (!job->tile_alloc) {
 -      v3dv_flag_oom(NULL, job);
 +      v3dv_flag_device_oom(job->cmd_buffer);
        return false;
     }
 
-@@ -500,7 +501,7 @@
-
-    job->tile_state = v3dv_bo_alloc(job->device, tile_state_size, "TSDA", true);
+@@ -515,7 +516,7 @@
+                                    VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                    job_get_cmd_buffer_vk_handle(job));
     if (!job->tile_state) {
 -      v3dv_flag_oom(NULL, job);
 +      v3dv_flag_device_oom(job->cmd_buffer);
        return false;
     }
 
-@@ -584,7 +585,8 @@
+@@ -599,7 +600,8 @@
         * not and the job's frame tiling represents that decision so we can
         * allocate the tile state, which we need to do before we emit the RCL.
         */
@@ -1166,7 +1191,7 @@ Last-Update: 2026-12-15
 
        v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_render_pass_rcl)(cmd_buffer);
     }
-@@ -1913,7 +1915,7 @@
+@@ -1932,7 +1934,7 @@
     V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
 
     if (cmd_buffer->state.oom)
@@ -1175,7 +1200,7 @@ Last-Update: 2026-12-15
 
     /* Primaries should have ended any recording jobs by the time they hit
      * vkEndRenderPass (if we are inside a render pass). Commands outside
-@@ -1926,6 +1928,8 @@
+@@ -1945,6 +1947,8 @@
        assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
               cmd_buffer->state.pass);
        v3dv_cmd_buffer_finish_job(cmd_buffer);
@@ -1184,7 +1209,7 @@ Last-Update: 2026-12-15
     }
 
     cmd_buffer->status = V3DV_CMD_BUFFER_STATUS_EXECUTABLE;
-@@ -3009,6 +3013,7 @@
+@@ -3028,6 +3032,7 @@
 
     const bool dirty_uniform_state =
        update_gfx_uniform_state(cmd_buffer);
@@ -1192,16 +1217,16 @@ Last-Update: 2026-12-15
 
     struct v3dv_device *device = cmd_buffer->device;
 
-@@ -4335,7 +4340,7 @@
-                        cs_variant->prog_data.cs->shared_size * num_wgs,
-                        "shared_vars", true);
+@@ -4459,7 +4464,7 @@
+                        VK_OBJECT_TYPE_COMMAND_BUFFER,
+                        vk_object_to_u64_handle(&cmd_buffer->vk.base));
        if (!job->csd.shared_memory) {
 -         v3dv_flag_oom(cmd_buffer, NULL);
 +         v3dv_flag_device_oom(cmd_buffer);
           return job;
        }
     }
-@@ -4345,6 +4350,8 @@
+@@ -4469,6 +4474,8 @@
        v3dv_write_uniforms_wg_offsets(cmd_buffer, pipeline,
                                       cs_variant,
                                       wg_uniform_offsets_out);
@@ -1210,7 +1235,7 @@ Last-Update: 2026-12-15
     submit->cfg[6] = uniforms.bo->offset + uniforms.offset;
 
 
-@@ -4377,6 +4384,8 @@
+@@ -4501,6 +4508,8 @@
                                  group_count_y,
                                  group_count_z,
                                  NULL, NULL);
@@ -1219,7 +1244,7 @@ Last-Update: 2026-12-15
 
     list_addtail(&job->list_link, &cmd_buffer->jobs);
     cmd_buffer->state.job = NULL;
-@@ -4393,6 +4402,7 @@
+@@ -4517,6 +4526,7 @@
  {
     V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
 
@@ -1227,7 +1252,7 @@ Last-Update: 2026-12-15
     cmd_buffer_emit_pre_dispatch(cmd_buffer);
     cmd_buffer_dispatch(cmd_buffer,
                         baseGroupX, baseGroupY, baseGroupZ,
-@@ -4428,7 +4438,14 @@
+@@ -4552,7 +4562,14 @@
                                  1, 1, 1,
                                  &job->cpu.csd_indirect.wg_uniform_offsets[0],
                                  &job->cpu.csd_indirect.wg_size);
@@ -1243,7 +1268,7 @@ Last-Update: 2026-12-15
     assert(csd_job);
 
     job->cpu.csd_indirect.buffer = buffer;
-@@ -4461,6 +4478,7 @@
+@@ -4585,6 +4602,7 @@
 
     assert(offset <= UINT32_MAX);
 
@@ -1261,9 +1286,9 @@ Last-Update: 2026-12-15
 
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
-@@ -85,12 +86,10 @@
-       cmd_buffer->push_constants_resource.bo =
-          v3dv_bo_alloc(cmd_buffer->device, 4096, "push constants", true);
+@@ -87,12 +88,10 @@
+                        VK_OBJECT_TYPE_COMMAND_BUFFER,
+                        vk_object_to_u64_handle(&cmd_buffer->vk.base));
 
 -      v3dv_job_add_bo(cmd_buffer->state.job,
 -                      cmd_buffer->push_constants_resource.bo);
@@ -1276,7 +1301,7 @@ Last-Update: 2026-12-15
        }
 
        bool ok = v3dv_bo_map(cmd_buffer->device,
-@@ -98,11 +97,15 @@
+@@ -100,11 +99,15 @@
                              cmd_buffer->push_constants_resource.bo->size);
        if (!ok) {
           mesa_loge("failed to map push constants buffer\n");
@@ -1294,7 +1319,7 @@ Last-Update: 2026-12-15
            cmd_buffer->push_constants_resource.bo->size) {
           cmd_buffer->push_constants_resource.offset +=
              cmd_buffer->state.push_constants_size;
-@@ -115,6 +118,7 @@
+@@ -117,6 +120,7 @@
           v3dv_cmd_buffer_add_private_obj(
              cmd_buffer, (uintptr_t) cmd_buffer->push_constants_resource.bo,
              (v3dv_cmd_buffer_private_obj_destroy_cb) push_constants_bo_free);
@@ -1302,7 +1327,7 @@ Last-Update: 2026-12-15
 
           /* Now call back so we create a new BO */
           cmd_buffer->push_constants_resource.bo = NULL;
-@@ -263,6 +267,7 @@
+@@ -265,6 +269,7 @@
         * adds the BO to the job so we don't need to track it in buffer_bos.
         */
        check_push_constants_ubo(cmd_buffer, pipeline);
@@ -1310,7 +1335,7 @@ Last-Update: 2026-12-15
 
        struct v3dv_cl_reloc *resource =
           &cmd_buffer->push_constants_resource;
-@@ -495,7 +500,10 @@
+@@ -497,7 +502,10 @@
      * the last uniform it will read beyond the end of the page and trigger
      * the MMU exception.
      */
@@ -1322,7 +1347,7 @@ Last-Update: 2026-12-15
 
     struct v3dv_cl_reloc uniform_stream = v3dv_cl_get_address(&job->indirect);
 
-@@ -555,8 +563,9 @@
+@@ -557,8 +565,9 @@
        case QUNIFORM_GET_UBO_SIZE:
           write_ubo_ssbo_uniforms(cmd_buffer, pipeline, variant->stage, &uniforms,
                                   uinfo->contents[i], data, &buffer_bos);
@@ -1344,7 +1369,7 @@ Last-Update: 2026-12-15
 
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
-@@ -1677,6 +1678,7 @@
+@@ -1691,6 +1692,7 @@
  {
     struct v3dv_job *job = cmd_buffer->state.job;
     v3dv_cl_ensure_space_with_branch(&job->bcl, cl_packet_length(COLOR_WRITE_MASKS));
@@ -1352,7 +1377,7 @@ Last-Update: 2026-12-15
 
     struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
     struct v3dv_dynamic_state *v3dv_dyn = &cmd_buffer->state.dynamic;
-@@ -2904,7 +2906,9 @@
+@@ -2932,7 +2934,9 @@
 
     job->suspending = true;
 
@@ -1363,7 +1388,7 @@ Last-Update: 2026-12-15
 
     job->suspend_branch_inst_ptr = cl_start(&job->bcl);
     cl_emit(&job->bcl, BRANCH, branch) {
-@@ -2991,8 +2995,12 @@
+@@ -3019,8 +3023,12 @@
     clone->clone_owns_bcl = true;
     v3dv_cl_init(clone, &clone->bcl);
     v3dv_cl_ensure_space(&clone->bcl, bcl_size, 4);
@@ -1387,8 +1412,8 @@ Last-Update: 2026-12-15
 
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
-@@ -1852,12 +1853,15 @@
-       v3dv_bo_alloc(cmd_buffer->device, dataSize, "vkCmdUpdateBuffer", true);
+@@ -1854,12 +1855,15 @@
+                     vk_object_to_u64_handle(&cmd_buffer->vk.base));
     if (!src_bo) {
        mesa_loge("Failed to allocate BO for vkCmdUpdateBuffer.\n");
 +      v3dv_flag_device_oom(cmd_buffer);
@@ -1398,7 +1423,7 @@ Last-Update: 2026-12-15
     bool ok = v3dv_bo_map(cmd_buffer->device, src_bo, src_bo->size);
     if (!ok) {
        mesa_loge("Failed to map BO for vkCmdUpdateBuffer.\n");
-+      v3dv_bo_free(cmd_buffer->device, src_bo);
++      v3dv_bo_free(cmd_buffer->device, src_bo, 0);
 +      v3dv_flag_device_oom(cmd_buffer);
        return;
     }
@@ -1413,7 +1438,7 @@ Last-Update: 2026-12-15
 
  #include "v3dv_device.h"
  #include "v3dv_cmd_buffer.h"
-@@ -1570,7 +1571,7 @@
+@@ -1572,7 +1573,7 @@
        }
        mtx_unlock(&device->meta.mtx);
        if (!zero_bo) {
@@ -1422,16 +1447,16 @@ Last-Update: 2026-12-15
           return;
        }
        src_bo = zero_bo;
-@@ -1579,12 +1580,12 @@
-       if (!src_bo || cmd_buffer->meta.tfu_fill.data != data) {
-          src_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_src", true);
+@@ -1583,12 +1584,12 @@
+                                 VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                 vk_object_to_u64_handle(&cmd_buffer->vk.base));
           if (!src_bo) {
 -            v3dv_flag_oom(cmd_buffer, NULL);
 +            v3dv_flag_device_oom(cmd_buffer);
              return;
           }
           if (!v3dv_bo_map(device, src_bo, src_size)) {
-             v3dv_bo_free(device, src_bo);
+             v3dv_bo_free(device, src_bo, 0);
 -            v3dv_flag_oom(cmd_buffer, NULL);
 +            v3dv_flag_device_oom(cmd_buffer);
              return;

@@ -3,7 +3,7 @@ Description: Keep V3DV copy sources inside their buffers
  Bind the linear texel-buffer copy source at its image offset once.
 Author: The Blueberry Pie OS Authors
 Forwarded: no
-Last-Update: 2026-12-18
+Last-Update: 2026-12-19
 ---
 --- a/src/broadcom/vulkan/v3dv_meta_copy.c
 +++ b/src/broadcom/vulkan/v3dv_meta_copy.c
@@ -15,7 +15,7 @@ Last-Update: 2026-12-18
  /* Modified 2026-12-18: Keep TFU reads inside the source buffer object. */
  /* Modified 2026-12-15: Report failed update buffer allocations and mappings. */
 
-@@ -1779,8 +1780,7 @@ copy_image_linear_texel_buffer(struct v3
+@@ -1779,8 +1780,7 @@
        .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
        .buffer = v3dv_buffer_to_handle(&src_buffer),
        .memory = v3dv_device_memory_to_handle(src->planes[src_plane].mem),
@@ -35,23 +35,23 @@ Last-Update: 2026-12-18
  /* Modified 2026-12-15: Report device memory errors when filling buffers. */
 
  #include "v3dv_device.h"
-@@ -1559,7 +1560,8 @@ meta_fill_buffer_tfu_stride0(struct v3dv
+@@ -1559,7 +1560,8 @@
        mtx_lock(&device->meta.mtx);
        struct v3dv_bo *zero_bo = device->meta.tfu_fill_zero.src_bo;
        if (!zero_bo) {
--         zero_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_zero", true);
+-         zero_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_zero", true,
 +         zero_bo = v3dv_bo_alloc(device, src_size + V3D_TFU_READAHEAD_SIZE,
-+                                  "tfu_fill_zero", true);
++                                 "tfu_fill_zero", true,
+                                  VK_OBJECT_TYPE_DEVICE,
+                                  vk_object_to_u64_handle(&device->vk.base));
           if (zero_bo && !v3dv_bo_map(device, zero_bo, src_size)) {
-             v3dv_bo_free(device, zero_bo);
-             zero_bo = NULL;
-@@ -1578,7 +1580,8 @@ meta_fill_buffer_tfu_stride0(struct v3dv
+@@ -1580,7 +1582,8 @@
     } else {
        src_bo = cmd_buffer->meta.tfu_fill.src_bo;
        if (!src_bo || cmd_buffer->meta.tfu_fill.data != data) {
--         src_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_src", true);
+-         src_bo = v3dv_bo_alloc(device, src_size, "tfu_fill_src", true,
 +         src_bo = v3dv_bo_alloc(device, src_size + V3D_TFU_READAHEAD_SIZE,
-+                                "tfu_fill_src", true);
++                                "tfu_fill_src", true,
+                                 VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                 vk_object_to_u64_handle(&cmd_buffer->vk.base));
           if (!src_bo) {
-             v3dv_flag_device_oom(cmd_buffer);
-             return;

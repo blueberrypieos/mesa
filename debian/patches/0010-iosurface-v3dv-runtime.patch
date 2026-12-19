@@ -10,14 +10,14 @@ Description: Import dedicated IOSurfaces and timeline semaphores in V3DV and the
  Refuse to bind buffers to IOSurface memory.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-18
+Last-Update: 2026-12-19
 ---
 --- a/src/broadcom/vulkan/v3dv_device.c
 +++ b/src/broadcom/vulkan/v3dv_device.c
-@@ -20,13 +20,14 @@
-  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+@@ -21,13 +21,14 @@
   * IN THE SOFTWARE.
   */
+ /* Modified 2026-12-19: Report imported IOSurfaces in memory events. */
 +/* Modified 2026-12-18: Validate IOSurface imports, track CPU maps, size explicit layouts to their data and refuse buffers on IOSurface memory. */
  /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
  /* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
@@ -30,7 +30,7 @@ Last-Update: 2026-12-18
  #else
  #define pie_drm_close close
  #endif
-@@ -181,6 +182,9 @@ get_device_extensions(const struct v3dv_
+@@ -183,6 +184,9 @@
  #endif
 
     *ext = (struct vk_device_extension_table) {
@@ -40,7 +40,7 @@ Last-Update: 2026-12-18
        .KHR_8bit_storage                     = true,
        .KHR_16bit_storage                    = true,
        .KHR_bind_memory2                     = true,
-@@ -801,6 +805,7 @@ physical_device_finish(struct v3dv_physi
+@@ -823,6 +827,7 @@
     v3d_compiler_free(device->compiler);
 
     util_sparse_array_finish(&device->bo_map);
@@ -48,7 +48,7 @@ Last-Update: 2026-12-18
 
     if (device->perfcntr)
        v3d_perfcntrs_fini(device->perfcntr);
-@@ -1620,6 +1625,7 @@ create_physical_device(struct v3dv_insta
+@@ -1648,6 +1653,7 @@
        goto fail;
     }
 
@@ -56,7 +56,7 @@ Last-Update: 2026-12-18
     mtx_init(&device->mutex, mtx_plain);
 
     list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
-@@ -2304,8 +2310,10 @@ device_free(struct v3dv_device *device,
+@@ -2352,8 +2358,10 @@
  static void
  device_unmap(struct v3dv_device *device, struct v3dv_device_memory *mem)
  {
@@ -69,7 +69,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -2313,55 +2321,45 @@ device_map(struct v3dv_device *device, s
+@@ -2361,63 +2369,54 @@
  {
     assert(mem && mem->bo);
 
@@ -102,8 +102,10 @@ Last-Update: 2026-12-18
  #ifdef HAVE_PIE_GPU
  static VkResult
  device_import_iosurface(struct v3dv_device *device, IOSurfaceRef surface,
--                           uint64_t size, struct v3dv_bo **bo)
-+                        struct v3dv_bo **bo)
+-                           uint64_t size, struct v3dv_bo **bo,
+-                           VkObjectType obj_type, uint64_t obj_handle)
++                        struct v3dv_bo **bo,
++                        VkObjectType obj_type, uint64_t obj_handle)
  {
 +   struct v3dv_physical_device *pdevice = device->pdevice;
     uint32_t handle;
@@ -128,7 +130,8 @@ Last-Update: 2026-12-18
 -      return VK_ERROR_OUT_OF_HOST_MEMORY;
 -   }
 -   if ((*bo)->refcnt == 0) {
--      v3dv_bo_init_import(*bo, handle, actual, address, false);
+-      v3dv_bo_init_import(*bo, handle, actual, address, obj_type, obj_handle,
+-                          false);
 +      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
     } else {
 -      p_atomic_inc(&(*bo)->refcnt);
@@ -138,19 +141,33 @@ Last-Update: 2026-12-18
 +         drmCloseBufferHandle(context, handle);
 +         result = VK_ERROR_OUT_OF_HOST_MEMORY;
 +      } else if (p_atomic_read(&(*bo)->refcnt) == 0) {
-+         v3dv_bo_init_import(*bo, handle, actual, address, false);
++         v3dv_bo_init_import(*bo, handle, actual, address, obj_type,
++                             obj_handle, false);
 +      } else {
 +         p_atomic_inc(&(*bo)->refcnt);
 +         drmCloseBufferHandle(context, handle);
 +      }
     }
+-   vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
+-                                true, /* is_alloc */
+-                                true, /* is_import */
+-                                handle, (*bo)->size,
+-                                obj_type, obj_handle,
+-                                0 /* heap_index */);
 -   return VK_SUCCESS;
 +   simple_mtx_unlock(&pdevice->bo_table_lock);
++   if (result == VK_SUCCESS)
++      vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
++                                   true, /* is_alloc */
++                                   true, /* is_import */
++                                   handle, (*bo)->size,
++                                   obj_type, obj_handle,
++                                   0 /* heap_index */);
 +   return result;
  }
  #endif
 
-@@ -2383,27 +2381,33 @@ device_import_bo(struct v3dv_device *dev
+@@ -2441,22 +2440,24 @@
 
     int ret;
     uint32_t handle;
@@ -172,13 +189,14 @@ Last-Update: 2026-12-18
     *bo = v3dv_device_lookup_bo(device->pdevice, handle);
     assert(*bo);
 
--   if ((*bo)->refcnt == 0)
-+   if (p_atomic_read(&(*bo)->refcnt) == 0)
-       v3dv_bo_init_import(*bo, handle, size, get_offset.offset, false);
-    else
-       p_atomic_inc(&(*bo)->refcnt);
-
+    v3dv_bo_init_import(*bo, handle, size, get_offset.offset, obj_type, obj_handle, false);
 +   simple_mtx_unlock(&device->pdevice->bo_table_lock);
+
+    vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
+                                 true, /* is_alloc */
+@@ -2465,6 +2466,10 @@
+                                 obj_type, obj_handle,
+                                 0 /* heap_index */);
     return VK_SUCCESS;
 +
 +fail_import:
@@ -187,7 +205,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -2485,8 +2489,7 @@ free_memory(struct v3dv_device *device,
+@@ -2548,8 +2553,7 @@
     if (mem == NULL)
        return;
 
@@ -197,7 +215,7 @@ Last-Update: 2026-12-18
 
     if (mem->is_for_device_address) {
        mtx_lock(&device->queue_mutex);
-@@ -2521,6 +2524,14 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2584,6 +2588,14 @@
 
     assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
 
@@ -212,7 +230,7 @@ Last-Update: 2026-12-18
     const VkDeviceSize alloc_size = align64(pAllocateInfo->allocationSize, 4096);
     /* Our memory requirements pad TRANSFER_SRC resources with
      * V3D_TFU_READAHEAD_SIZE (and UBO/SSBO with 4 bytes for ldunifa), so
-@@ -2583,12 +2594,12 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2652,14 +2664,14 @@
     }
 
     VkResult result;
@@ -222,22 +240,26 @@ Last-Update: 2026-12-18
 -   const struct pie_import_memory_info *pie_info = pie_find_import_memory(pAllocateInfo->pNext);
     if (pie_info) {
 -      result = device_import_iosurface(device, pie_info->surface,
--                                         pAllocateInfo->allocationSize, &mem->bo);
-+      result = device_import_iosurface(device, pie_info->ioSurface, &mem->bo);
+-                                         pAllocateInfo->allocationSize, &mem->bo,
+-                                         VK_OBJECT_TYPE_DEVICE_MEMORY,
+-                                         vk_object_to_u64_handle(&mem->vk.base));
++      result = device_import_iosurface(device, pie_info->ioSurface, &mem->bo,
++                                       VK_OBJECT_TYPE_DEVICE_MEMORY,
++                                       vk_object_to_u64_handle(&mem->vk.base));
 +      mem->is_iosurface = true;
     } else
  #endif
     if (wsi_info) {
-@@ -2599,7 +2610,7 @@ v3dv_AllocateMemory(VkDevice _device,
-       result = device_import_bo(device, pAllocator,
-                                 fd_info->fd, pAllocateInfo->allocationSize, &mem->bo);
+@@ -2672,7 +2684,7 @@
+                                 VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                 vk_object_to_u64_handle(&mem->vk.base));
        if (result == VK_SUCCESS)
 -         close(fd_info->fd);
 +         imported_fd = fd_info->fd;
     } else if (mem->vk.ahardware_buffer) {
  #if DETECT_OS_ANDROID
        const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
-@@ -2639,6 +2650,8 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2714,6 +2726,8 @@
        device_add_device_address_bo(device, mem->bo);
     }
 
@@ -246,24 +268,30 @@ Last-Update: 2026-12-18
     *pMem = v3dv_device_memory_to_handle(mem);
     return result;
  }
-@@ -2713,13 +2726,14 @@ get_image_memory_requirements(struct v3d
+@@ -2787,10 +2801,12 @@
      * V3D_TFU_READAHEAD padding to avoid invalid reads done by the TFU after
      * the end of the last allocated memory page causing MMU error.
      */
--   if (image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
-+   if ((image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
-+       !image->explicit_layout)
-            readahead = V3D_TFU_READAHEAD_SIZE;
-
++   const uint32_t readahead =
++      image->explicit_layout ? 0 : V3D_TFU_READAHEAD_SIZE;
     pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
        .memoryTypeBits = 0x1,
        .alignment = image->planes[0].alignment,
--      .size = image->non_disjoint_size ? image->non_disjoint_size + readahead : 0
+-      .size = image->non_disjoint_size ? image->non_disjoint_size + V3D_TFU_READAHEAD_SIZE : 0
 +      .size = image->non_disjoint_size ? (uint64_t)image->non_disjoint_size + readahead : 0
     };
 
     if (planeAspect != VK_IMAGE_ASPECT_NONE) {
-@@ -3044,6 +3058,11 @@ v3dv_BindBufferMemory2(VkDevice device,
+@@ -2803,7 +2819,7 @@
+       VkMemoryRequirements *mem_reqs =
+          &pMemoryRequirements->memoryRequirements;
+       mem_reqs->alignment = image->planes[plane].alignment;
+-      mem_reqs->size = image->planes[plane].size + V3D_TFU_READAHEAD_SIZE;
++      mem_reqs->size = image->planes[plane].size + readahead;
+    }
+
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+@@ -3113,6 +3129,11 @@
                         uint32_t bindInfoCount,
                         const VkBindBufferMemoryInfo *pBindInfos)
  {
@@ -295,7 +323,7 @@ Last-Update: 2026-12-18
 
  static VkExternalFenceHandleTypeFlags
  vk_sync_fence_import_types(const struct vk_sync_type *type)
-@@ -242,8 +246,13 @@ vk_common_GetFenceStatus(VkDevice _devic
+@@ -242,8 +246,13 @@
                                    0 /* abs_timeout_ns */);
     if (result == VK_TIMEOUT)
        return VK_NOT_READY;
@@ -311,7 +339,7 @@ Last-Update: 2026-12-18
  }
 
  VKAPI_ATTR VkResult VKAPI_CALL
-@@ -282,6 +291,18 @@ vk_common_WaitForFences(VkDevice _device
+@@ -282,6 +291,18 @@
     VkResult result = vk_sync_wait_many(device, fenceCount, waits,
                                         wait_flags, abs_timeout_ns);
 
@@ -350,7 +378,7 @@ Last-Update: 2026-12-18
  #include "util/compiler.h"
  #include "util/detect_os.h"
  #include "util/u_debug.h"
-@@ -231,6 +235,10 @@ vk_device_init(struct vk_device *device,
+@@ -231,6 +235,10 @@
 
     case VK_DEVICE_TIMELINE_MODE_EMULATED:
        device->submit_mode = VK_QUEUE_SUBMIT_MODE_DEFERRED;
@@ -361,7 +389,7 @@ Last-Update: 2026-12-18
        break;
 
     case VK_DEVICE_TIMELINE_MODE_ASSISTED:
-@@ -320,6 +328,9 @@ vk_device_finish(struct vk_device *devic
+@@ -321,6 +329,9 @@
  {
     /* Drivers should tear down their own queues */
     assert(list_is_empty(&device->queues));
@@ -388,7 +416,7 @@ Last-Update: 2026-12-18
  #endif
 
  #include "util/perf/cpu_trace.h"
-@@ -63,8 +65,6 @@ vk_queue_init(struct vk_queue *queue, st
+@@ -63,8 +65,6 @@
 
     simple_mtx_init(&queue->lock, mtx_plain);
 
@@ -397,7 +425,7 @@ Last-Update: 2026-12-18
     queue->flags = pCreateInfo->flags;
     queue->queue_family_index = pCreateInfo->queueFamilyIndex;
 
-@@ -78,19 +78,19 @@ vk_queue_init(struct vk_queue *queue, st
+@@ -81,19 +81,19 @@
     list_inithead(&queue->submit.submits);
 
     ret = mtx_init(&queue->submit.mutex, mtx_plain);
@@ -420,7 +448,7 @@ Last-Update: 2026-12-18
        result = vk_errorf(queue, VK_ERROR_UNKNOWN, "cnd_init failed");
        goto fail_pop;
     }
-@@ -103,6 +103,7 @@ vk_queue_init(struct vk_queue *queue, st
+@@ -106,6 +106,7 @@
 
     queue->labels = UTIL_DYNARRAY_INIT;
     queue->region_begin = true;
@@ -428,7 +456,7 @@ Last-Update: 2026-12-18
 
     return VK_SUCCESS;
 
-@@ -113,6 +114,8 @@ fail_pop:
+@@ -116,6 +117,8 @@
  fail_push:
     mtx_destroy(&queue->submit.mutex);
  fail_mutex:
@@ -437,7 +465,7 @@ Last-Update: 2026-12-18
     return result;
  }
 
-@@ -206,6 +209,13 @@ static void
+@@ -209,6 +212,13 @@
  vk_queue_submit_cleanup(struct vk_queue *queue,
                          struct vk_queue_submit *submit)
  {
@@ -451,7 +479,7 @@ Last-Update: 2026-12-18
     for (uint32_t i = 0; i < submit->wait_count; i++) {
        if (submit->_wait_temps[i] != NULL)
           vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
-@@ -523,7 +533,8 @@ vk_queue_submits_merge(struct vk_queue *
+@@ -526,7 +536,8 @@
            first->_image_bind_entry_count + second->_image_bind_entry_count);
 
     merged->_has_binary_permanent_semaphore_wait =
@@ -461,7 +489,7 @@ Last-Update: 2026-12-18
 
     typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
     typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
-@@ -548,14 +559,22 @@ vk_queue_submits_merge(struct vk_queue *
+@@ -551,14 +562,22 @@
     return merged;
  }
 
@@ -485,7 +513,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -565,20 +584,16 @@ vk_queue_drain(struct vk_queue *queue)
+@@ -568,20 +587,16 @@
 
     mtx_lock(&queue->submit.mutex);
     while (!list_is_empty(&queue->submit.submits)) {
@@ -509,7 +537,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -599,15 +614,17 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -602,15 +617,17 @@
        if (wait_point != NULL)
           submit->_wait_points[i] = wait_point;
        if (unlikely(result != VK_SUCCESS))
@@ -529,7 +557,7 @@ Last-Update: 2026-12-18
           continue;
        }
 
-@@ -618,8 +635,11 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -621,8 +638,11 @@
        if (wait_count < i) {
           submit->waits[wait_count] = submit->waits[i];
           submit->_wait_temps[wait_count] = submit->_wait_temps[i];
@@ -542,7 +570,7 @@ Last-Update: 2026-12-18
        }
        wait_count++;
     }
-@@ -634,7 +654,7 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -637,7 +657,7 @@
        if (signal_point != NULL)
           submit->_signal_points[i] = signal_point;
        if (unlikely(result != VK_SUCCESS))
@@ -551,7 +579,7 @@ Last-Update: 2026-12-18
     }
 
     /* For queues participating in emulation, redirect the submission to the
-@@ -739,25 +759,116 @@ done:
+@@ -742,25 +762,116 @@
     return result;
  }
 
@@ -673,7 +701,7 @@ Last-Update: 2026-12-18
        struct vk_queue_submit *submit =
           list_first_entry(&queue->submit.submits,
                            struct vk_queue_submit, link);
-@@ -769,14 +880,20 @@ vk_queue_submit_thread_func(void *_data)
+@@ -772,14 +883,20 @@
                                   submit->wait_count, submit->waits,
                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
        if (unlikely(result != VK_SUCCESS)) {
@@ -698,7 +726,7 @@ Last-Update: 2026-12-18
        }
 
        /* Do all our cleanup of individual fences etc. outside the lock.
-@@ -797,8 +914,16 @@ vk_queue_submit_thread_func(void *_data)
+@@ -800,8 +917,16 @@
        cnd_broadcast(&queue->submit.pop);
     }
 
@@ -716,7 +744,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -813,8 +938,10 @@ vk_queue_start_submit_thread(struct vk_q
+@@ -816,8 +941,10 @@
     ret = thrd_create(&queue->submit.thread,
                       vk_queue_submit_thread_func,
                       queue);
@@ -728,7 +756,7 @@ Last-Update: 2026-12-18
 
     return VK_SUCCESS;
  }
-@@ -1144,7 +1271,9 @@ vk_queue_submit(struct vk_queue *queue,
+@@ -1147,7 +1274,9 @@
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -739,7 +767,7 @@ Last-Update: 2026-12-18
        return vk_device_flush(queue->base.device);
 
     case VK_QUEUE_SUBMIT_MODE_THREADED:
-@@ -1152,9 +1281,12 @@ vk_queue_submit(struct vk_queue *queue,
+@@ -1155,9 +1284,12 @@
        if (unlikely(result != VK_SUCCESS))
           goto fail;
 
@@ -755,7 +783,7 @@ Last-Update: 2026-12-18
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1215,12 +1347,13 @@ vk_queue_signal_sync(struct vk_queue *qu
+@@ -1218,12 +1350,13 @@
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -772,7 +800,7 @@ Last-Update: 2026-12-18
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1492,11 +1625,16 @@ vk_common_QueueWaitIdle(VkQueue _queue)
+@@ -1495,11 +1628,16 @@
        return result;
 
     result = vk_queue_signal_sync(queue, sync, 0);
@@ -813,7 +841,7 @@ Last-Update: 2026-12-18
  #endif
  #include "vk_physical_device.h"
  #include "vk_util.h"
-@@ -161,6 +164,20 @@ vk_common_CreateSemaphore(VkDevice _devi
+@@ -161,6 +164,20 @@
 
     const struct vk_sync_type *sync_type =
        get_semaphore_sync_type(device->physical, semaphore_type, handle_types);
@@ -834,7 +862,7 @@ Last-Update: 2026-12-18
     if (sync_type == NULL) {
        /* We should always be able to get a semaphore type for internal */
        assert(get_semaphore_sync_type(device->physical, semaphore_type, 0) != NULL);
-@@ -217,6 +234,12 @@ vk_common_CreateSemaphore(VkDevice _devi
+@@ -217,6 +234,12 @@
     }
  #endif
 
@@ -857,7 +885,7 @@ Last-Update: 2026-12-18
  /* Modified 2026-12-15: Clear the mapping after a failed map. */
  /* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
-@@ -129,12 +130,8 @@ bo_from_cache(struct v3dv_device *device
+@@ -128,16 +129,10 @@
  }
 
  static bool
@@ -869,9 +897,14 @@ Last-Update: 2026-12-18
 -      return true;
 -
     assert(p_atomic_read(&bo->refcnt) == 0);
-    assert(bo->map == NULL);
+-
+-   if (bo->map)
+-      v3dv_bo_unmap(device, bo);
++   assert(bo->map == NULL);
 
-@@ -158,6 +155,7 @@ bo_free(struct v3dv_device *device,
+    if (!bo->is_import) {
+       device->bo_count--;
+@@ -159,6 +154,7 @@
      * otherwise there is a chance the application creates another BO in a
      * different thread and gets the same array entry, causing a race.
      */
@@ -879,7 +912,7 @@ Last-Update: 2026-12-18
     memset(bo, 0, sizeof(*bo));
 
     struct drm_gem_close c;
-@@ -170,6 +168,15 @@ bo_free(struct v3dv_device *device,
+@@ -171,6 +167,15 @@
     return ret == 0;
  }
 
@@ -895,7 +928,7 @@ Last-Update: 2026-12-18
  static void
  bo_cache_free_all(struct v3dv_device *device,
                         bool with_lock)
-@@ -201,6 +208,8 @@ v3dv_bo_init(struct v3dv_bo *bo,
+@@ -205,6 +210,8 @@
     bo->handle_bit = 1ull << (handle % 64);
     bo->size = size;
     bo->offset = offset;
@@ -904,7 +937,7 @@ Last-Update: 2026-12-18
     bo->map = NULL;
     bo->map_size = 0;
     bo->name = name;
-@@ -265,10 +274,12 @@ retry:
+@@ -301,6 +308,7 @@
     assert(create.offset % page_align == 0);
     assert((create.offset & 0xffffffff) == create.offset);
 
@@ -912,12 +945,15 @@ Last-Update: 2026-12-18
     bo = v3dv_device_lookup_bo(device->pdevice, create.handle);
     assert(bo && bo->handle == 0);
 
-    v3dv_bo_init(bo, create.handle, size, create.offset, name, private);
+@@ -314,6 +322,7 @@
+
+    v3dv_bo_init(bo, create.handle, size, create.offset, name,
+                 report_id, obj_type, obj_handle, is_private);
 +   simple_mtx_unlock(&device->pdevice->bo_table_lock);
 
     device->bo_count++;
     device->bo_size += bo->size;
-@@ -280,15 +291,26 @@ retry:
+@@ -331,17 +340,25 @@
     return bo;
  }
 
@@ -936,22 +972,22 @@ Last-Update: 2026-12-18
 +#endif
 +}
 
--   if (bo->map)
--      return bo->map;
 +static bool
 +bo_map_locked(struct v3dv_device *device, struct v3dv_bo *bo, uint32_t size)
 +{
-+   if (bo->map) {
+    if (bo->map) {
+-      if (bo->map_size >= size)
+-         return true;
+-      v3dv_bo_unmap(device, bo);
 +      if (size > bo->map_size || bo->map_refs == UINT32_MAX ||
 +          !v3dv_bo_wait(device, bo, OS_TIMEOUT_INFINITE))
 +         return false;
 +      bo->map_refs++;
 +      return true;
-+   }
+    }
 
     struct drm_v3d_mmap_bo map;
-    memset(&map, 0, sizeof(map));
-@@ -301,17 +323,24 @@ v3dv_bo_map_unsynchronized(struct v3dv_d
+@@ -355,17 +372,24 @@
     }
 
  #ifdef HAVE_PIE_GPU
@@ -981,7 +1017,7 @@ Last-Update: 2026-12-18
     VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, false));
 
     bo->map_size = size;
-@@ -338,32 +367,32 @@ v3dv_bo_map(struct v3dv_device *device,
+@@ -392,32 +416,32 @@
  {
     assert(bo && size <= bo->size);
 
@@ -1033,11 +1069,11 @@ Last-Update: 2026-12-18
  }
 
  static bool
-@@ -483,26 +512,34 @@ v3dv_bo_free(struct v3dv_device *device,
-    if (!bo)
-       return true;
+@@ -556,23 +580,34 @@
+                                 bo->report_obj_type, mem_report_obj_handle,
+                                 0 /* heap_index */);
 
-+   if (!bo->private) {
++   if (!bo->is_private) {
 +      bool ok = true;
 +      simple_mtx_lock(&device->pdevice->bo_table_lock);
 +      if (p_atomic_dec_zero(&bo->refcnt)) {
@@ -1051,15 +1087,13 @@ Last-Update: 2026-12-18
     if (!p_atomic_dec_zero(&bo->refcnt))
        return true;
 
--   if (bo->map)
--      v3dv_bo_unmap(device, bo);
 +   bo_clear_map(bo);
-
++
     struct timespec time;
     struct v3dv_bo_cache *cache = &device->bo_cache;
     uint32_t page_index = bo->size / 4096 - 1;
 
--   if (bo->private &&
+-   if (bo->is_private &&
 -       bo->size > cache->max_cache_size - cache->cache_size) {
 +   if (bo->size > cache->max_cache_size - cache->cache_size) {
        clock_gettime(CLOCK_MONOTONIC, &time);
@@ -1068,7 +1102,7 @@ Last-Update: 2026-12-18
        mtx_unlock(&cache->lock);
     }
 
--   if (!bo->private ||
+-   if (!bo->is_private ||
 -       bo->size > cache->max_cache_size - cache->cache_size) {
 +   if (bo->size > cache->max_cache_size - cache->cache_size) {
        return bo_free(device, bo);
@@ -1090,9 +1124,9 @@ Last-Update: 2026-12-18
  #include "util/list.h"
 +#include "util/simple_mtx.h"
 
- struct v3dv_device;
+ #include <vulkan/vulkan_core.h>
 
-@@ -39,6 +41,8 @@ struct v3dv_bo {
+@@ -41,6 +43,8 @@
     uint32_t size;
     uint32_t offset;
 
@@ -1101,7 +1135,7 @@ Last-Update: 2026-12-18
     uint32_t map_size;
     void *map;
 
-@@ -83,8 +87,6 @@ bool v3dv_bo_free(struct v3dv_device *de
+@@ -100,8 +104,6 @@
 
  bool v3dv_bo_wait(struct v3dv_device *device, struct v3dv_bo *bo, uint64_t timeout_ns);
 
@@ -1120,7 +1154,7 @@ Last-Update: 2026-12-18
  #ifndef V3DV_DEVICE_H
  #define V3DV_DEVICE_H
 
-@@ -115,6 +116,7 @@ struct v3dv_physical_device {
+@@ -119,6 +120,7 @@
      * only self-imported BOs will ever have a refcnt > 1.
      */
     struct util_sparse_array bo_map;
@@ -1128,7 +1162,7 @@ Last-Update: 2026-12-18
 
     bool merge_jobs;
     bool is_shim;
-@@ -381,6 +383,8 @@ struct v3dv_device_memory {
+@@ -406,6 +408,8 @@
 
     struct v3dv_bo *bo;
     const VkMemoryType *type;
@@ -1147,7 +1181,7 @@ Last-Update: 2026-12-18
 
  #include "v3dv_device.h"
  #include "v3dv_image.h"
-@@ -147,10 +148,13 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -147,10 +148,13 @@
      * plane layout we will return false to fail image creation with appropriate
      * error code.
      */
@@ -1163,7 +1197,7 @@ Last-Update: 2026-12-18
           return false;
     } else {
        offset = plane_offset;
-@@ -228,7 +232,10 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -228,7 +232,10 @@
        }
 
        slice->offset = offset;
@@ -1175,7 +1209,7 @@ Last-Update: 2026-12-18
 
        /* We assume that rowPitch in the plane layout refers to level 0 */
        if (plane_layouts && i == 0) {
-@@ -260,8 +267,13 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -260,8 +267,13 @@
        }
  #endif
 
@@ -1191,7 +1225,7 @@ Last-Update: 2026-12-18
 
        /* The HW aligns level 1's base to a page if any of level 1 or
         * below could be UIF XOR.  The lower levels then inherit the
-@@ -271,9 +283,11 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -271,9 +283,11 @@
        if (i == 1 &&
            level_width > 4 * uif_block_w &&
            level_height > PAGE_CACHE_MINUS_1_5_UB_ROWS * uif_block_h) {
@@ -1204,7 +1238,7 @@ Last-Update: 2026-12-18
        offset += slice_total_size;
     }
 
-@@ -299,11 +313,14 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -299,11 +313,14 @@
              64 : image->planes[plane].cpp;
     }
 
@@ -1223,7 +1257,7 @@ Last-Update: 2026-12-18
        image->planes[plane].size += align_offset;
        for (int i = 0; i < image->vk.mip_levels; i++)
           image->planes[plane].slices[i].offset += align_offset;
-@@ -314,9 +331,10 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -314,9 +331,10 @@
      * we need to program the stride between slices of miplevel 0.
      */
     if (image->vk.image_type != VK_IMAGE_TYPE_3D) {
@@ -1237,7 +1271,7 @@ Last-Update: 2026-12-18
 
        if (plane_layouts && image->vk.array_layers > 1) {
           if (plane_layouts[plane].arrayPitch % 64 != 0)
-@@ -328,8 +346,11 @@ v3d_setup_plane_slices(struct v3dv_devic
+@@ -328,8 +346,11 @@
           image->planes[plane].cube_map_stride = plane_layouts[plane].arrayPitch;
        }
 
@@ -1251,7 +1285,7 @@ Last-Update: 2026-12-18
     } else {
        image->planes[plane].cube_map_stride = image->planes[plane].slices[0].size;
        if (plane_layouts) {
-@@ -354,10 +375,10 @@ v3d_setup_slices(struct v3dv_device *dev
+@@ -354,10 +375,10 @@
     uint64_t offset = 0;
     for (uint8_t plane = 0; plane < image->plane_count; plane++) {
        offset = disjoint ? 0 : offset;
@@ -1266,7 +1300,7 @@ Last-Update: 2026-12-18
        offset += align64(image->planes[plane].size, 64);
     }
 
-@@ -395,8 +416,10 @@ v3dv_update_image_layout(struct v3dv_dev
+@@ -395,8 +416,10 @@
                           bool disjoint,
                           const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod_info)
  {
@@ -1279,7 +1313,7 @@ Last-Update: 2026-12-18
 
     assert(!explicit_mod_info ||
            modifier == explicit_mod_info->drmFormatModifier);
-@@ -532,6 +555,7 @@ v3dv_image_init(struct v3dv_device *devi
+@@ -532,6 +555,7 @@
     }
 
     bool disjoint = image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT;
@@ -1297,7 +1331,7 @@ Last-Update: 2026-12-18
  #ifndef VK_DEVICE_H
  #define VK_DEVICE_H
 
-@@ -238,6 +239,9 @@ struct vk_device {
+@@ -239,6 +240,9 @@
 
     /* Set by vk_device_set_drm_fd() */
     struct util_sync_provider *sync;
@@ -1307,7 +1341,7 @@ Last-Update: 2026-12-18
 
     /** Implicit pipeline cache, or NULL */
     struct vk_pipeline_cache *mem_cache;
-@@ -357,6 +361,9 @@ static inline void
+@@ -362,6 +366,9 @@
  vk_device_set_drm_fd(struct vk_device *device, int drm_fd)
  {
     device->sync = util_sync_provider_drm(drm_fd);
@@ -1327,7 +1361,7 @@ Last-Update: 2026-12-18
  /* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
 
  #include "vk_drm_syncobj.h"
-@@ -290,18 +291,41 @@ vk_drm_syncobj_wait_many(struct vk_devic
+@@ -290,18 +291,41 @@
                           uint64_t abs_timeout_ns)
  {
  #ifdef HAVE_PIE_GPU
@@ -1380,7 +1414,7 @@ Last-Update: 2026-12-18
     if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
         !(waits[0].sync->type->features & VK_SYNC_FEATURE_TIMELINE)) {
        /* Sadly, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE was never implemented
-@@ -373,15 +397,12 @@ vk_drm_syncobj_wait_many(struct vk_devic
+@@ -373,15 +397,12 @@
     if (err && errno == ETIME) {
        return VK_TIMEOUT;
     } else if (err) {
@@ -1397,7 +1431,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -664,7 +685,7 @@ vk_drm_syncobj_copy_payloads(struct vk_d
+@@ -664,7 +685,7 @@
     if(wait_count&&!handles)return vk_error(device,VK_ERROR_OUT_OF_HOST_MEMORY);
     for(uint32_t i=0;i<wait_count;i++)handles[i]=to_drm_syncobj(waits[i].sync)->syncobj;
     VkResult result=VK_SUCCESS;
@@ -1416,7 +1450,7 @@ Last-Update: 2026-12-18
  #ifndef V3DV_IMAGE_H
  #define V3DV_IMAGE_H
 
-@@ -91,6 +92,7 @@ struct v3dv_image {
+@@ -91,6 +92,7 @@
 
     const struct v3dv_format *format;
     bool tiled;
@@ -1434,7 +1468,7 @@ Last-Update: 2026-12-18
  /* Modified 2026-12-15: Report failed update buffer allocations and mappings. */
 
  #include "v3dv_device.h"
-@@ -1192,6 +1193,17 @@ tfu_slice_stride_arg(const struct v3d_re
+@@ -1192,6 +1193,17 @@
                                               : slice->padded_height;
  }
 
@@ -1452,7 +1486,7 @@ Last-Update: 2026-12-18
  /**
   * Returns true if the implementation supports the requested operation (even if
   * it failed to process it, for example, due to an out-of-memory error).
-@@ -1304,6 +1316,11 @@ copy_image_tfu(struct v3dv_cmd_buffer *c
+@@ -1304,6 +1316,11 @@
     const uint32_t base_dst_layer = dst->vk.image_type != VK_IMAGE_TYPE_3D ?
        region->dstSubresource.baseArrayLayer : region->dstOffset.z;
     for (uint32_t i = 0; i < layer_count; i++) {
@@ -1464,7 +1498,7 @@ Last-Update: 2026-12-18
        const uint32_t dst_offset =
           dst->planes[dst_plane].mem->bo->offset +
           v3dv_layer_offset(dst, dst_mip_level, base_dst_layer + i, dst_plane);
-@@ -2035,6 +2052,13 @@ copy_buffer_image_tfu(struct v3dv_cmd_bu
+@@ -2037,6 +2054,13 @@
 
     const uint32_t cpp = image->planes[plane].cpp;
 
@@ -1478,7 +1512,7 @@ Last-Update: 2026-12-18
     /* Emit a TFU job per layer to copy */
     const uint32_t buffer_stride = width * cpp;
     for (int i = 0; i < num_layers; i++) {
-@@ -3589,6 +3613,11 @@ blit_tfu(struct v3dv_cmd_buffer *cmd_buf
+@@ -3591,6 +3615,11 @@
 
     const uint32_t layer_count = max_dst_layer - min_dst_layer;
     const uint32_t src_mip_level = region->srcSubresource.mipLevel;
