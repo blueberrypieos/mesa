@@ -31,7 +31,11 @@ typedef struct VkImportMemoryIOSurfaceInfoPIE {
 
 /* Chain to VkSemaphoreCreateInfo with VkSemaphoreTypeCreateInfo set to
  * VK_SEMAPHORE_TYPE_TIMELINE. The semaphore retains the timeline and uses
- * its current value. Set initialValue to zero.
+ * its current value. Set initialValue to zero. A queue signal operation
+ * makes its point pending before vkQueueSubmit returns. The timeline reaches
+ * the value when the GPU work completes. Fence waits of the same submission
+ * return after that signal in this process. Failed work leaves the point
+ * pending and unsignalled.
  */
 typedef struct VkImportSemaphoreIOSurfaceTimelineInfoPIE {
     VkStructureType sType;

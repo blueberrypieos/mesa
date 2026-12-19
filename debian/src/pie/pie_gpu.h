@@ -27,6 +27,7 @@ int pie_gpu_get_memory_limits(struct pie_gpu *gpu,struct gpud_gpu_memory_limits 
 int pie_gpu_get_memory_limits_until(struct pie_gpu *gpu, struct gpud_gpu_memory_limits *limits,
                                     uint64_t deadline_ns);
 int pie_gpu_error(struct pie_gpu *gpu);
+uint64_t pie_gpu_completed(struct pie_gpu *gpu);
 int pie_gpu_submit_result(struct pie_gpu *gpu,int error);
 int pie_gpu_point_status(struct pie_gpu *gpu, const struct pie_gpu_point *point, bool pending);
 int pie_gpu_wait_job(struct pie_gpu *gpu, uint64_t job, uint64_t timeout_ns);

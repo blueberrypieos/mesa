@@ -1,7 +1,7 @@
 Description: Read the cache line size from the PIE kernel
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-13
+Last-Update: 2026-12-19
 ---
 --- a/src/util/cache_ops.h
 +++ b/src/util/cache_ops.h
@@ -26,10 +26,11 @@ Last-Update: 2026-12-13
   * This is the maximum number of bytes that may be overwritten as the result
 --- a/src/util/cache_ops_aarch64.c
 +++ b/src/util/cache_ops_aarch64.c
-@@ -20,12 +20,56 @@
+@@ -20,12 +20,53 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-19: Read the cache line size when the library loads. */
 +/* Modified 2026-12-13: Read the cache line size from the kernel. */
 
  #include "cache_ops.h"
@@ -43,12 +44,9 @@ Last-Update: 2026-12-13
 +#include <stdlib.h>
 +#include <sys/sysctl.h>
 +
-+#include "c11/threads.h"
-+
-+static once_flag native_cache_once = ONCE_FLAG_INIT;
 +static uint32_t native_cache_line_size;
 +
-+static void
++__attribute__((constructor)) static void
 +query_native_cache_line_size(void)
 +{
 +   uint64_t value = 0;
@@ -67,7 +65,6 @@ Last-Update: 2026-12-13
 +bool
 +util_cache_ops_init(void)
 +{
-+   call_once(&native_cache_once, query_native_cache_line_size);
 +   return native_cache_line_size != 0;
 +}
 +
@@ -83,7 +80,7 @@ Last-Update: 2026-12-13
  static uint32_t
  get_ctr_el0(void)
  {
-@@ -39,6 +83,7 @@
+@@ -39,6 +80,7 @@
  {
     return (get_ctr_el0() >> 24) & 0xf;
  }
@@ -91,7 +88,7 @@ Last-Update: 2026-12-13
 
  size_t
  util_cache_granularity(void)
-@@ -60,7 +105,11 @@
+@@ -60,7 +102,11 @@
      * maximum across all CPU cores so this should really be the maximum that
      * drivers and clients can assume.
      */
@@ -103,7 +100,7 @@ Last-Update: 2026-12-13
 
     p_atomic_set(&cached_size, size);
     return size;
-@@ -86,7 +135,11 @@
+@@ -86,7 +132,11 @@
      * minimum across all CPU cores so this should be safe no matter what core
      * we happen to be living on.
      */

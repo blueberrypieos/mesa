@@ -1,3 +1,18 @@
+mesa (26.2.5+ds1-4) blueberry-pie-os; urgency=medium
+
+  * Import IOSurfaces that end on a page boundary as V3DV copy sources.
+  * Pad the V3DV buffer fill source and bind linear copy sources at their image offset.
+  * Mark IOSurface timeline signal points pending before vkQueueSubmit returns.
+  * Signal IOSurface timelines from a completion thread when the GPU work succeeds.
+  * Publish IOSurface timeline signals before fence and idle waits of the same work return.
+  * Leave IOSurface timeline points unsignalled when the GPU work fails or its result stays unknown.
+  * Refuse to bind buffers to IOSurface memory.
+  * Let the GPU wait for imported IOSurface timeline points.
+  * Renew GPU submit deadlines while jobs complete and back off idle retries.
+  * Release the DRM lock while waiting for GPU buffers.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 00:00:00 +0000
+
 mesa (26.2.5+ds1-3) blueberry-pie-os; urgency=medium
 
   * Ship vulkan_pie.h in mesa-vulkan-drivers-dev.

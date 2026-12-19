@@ -3932,6 +3932,12 @@ Copyright: 2019 Raspberry Pi Ltd
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
+Files: debian/patches/0011-v3dv-copy-source-bounds.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2021 Raspberry Pi Ltd
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
+
 License: Apache-2.0
  Apache License
  .

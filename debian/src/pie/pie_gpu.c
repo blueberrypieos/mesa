@@ -32,6 +32,7 @@ struct pie_gpu {
    atomic_bool stopping;
    atomic_bool closing;
    atomic_int error;
+   atomic_uint_fast64_t completed;
    uint64_t session, next_request, capabilities;
    struct gpud_gpu_backend_info backend;
    struct gpud_gpu_memory_limits memory_limits;
@@ -156,6 +157,7 @@ static void *receive_events(void *context)
          else {
             gpu->jobs[i].job = event->job;
             gpu->jobs[i].complete = true;
+            atomic_fetch_add(&gpu->completed, 1);
             if (event->result)
                fatal_locked(gpu, native_error(event->result));
             else if (gpu->job_waiters)
@@ -435,6 +437,7 @@ const struct gpud_gpu_backend_info *pie_gpu_backend(struct pie_gpu *gpu){return 
 uint64_t pie_gpu_capabilities(struct pie_gpu *gpu){return gpu->capabilities;}
 const struct gpud_gpu_memory_limits *pie_gpu_memory_limits(struct pie_gpu *gpu){return gpu?&gpu->memory_limits:NULL;}
 int pie_gpu_error(struct pie_gpu *gpu){return atomic_load(&gpu->error);}
+uint64_t pie_gpu_completed(struct pie_gpu *gpu){return atomic_load(&gpu->completed);}
 int pie_gpu_submit_result(struct pie_gpu *gpu,int error)
 {
    if(gpu&&error)fatal(gpu,error);

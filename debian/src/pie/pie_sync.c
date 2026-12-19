@@ -272,3 +272,18 @@ done:
    if(error==E2BIG)error=pie_sync_wait(pool,handles,count,INT64_MAX,2|1,NULL);
    return error;
 }
+int pie_sync_get_points(struct pie_sync_pool *pool,uint32_t handle,struct pie_gpu_point *points,uint32_t capacity,uint32_t *count)
+{
+   if(!points||!count)return EINVAL;
+   *count=0;
+   pthread_mutex_lock(&pool->lock);
+   struct syncobj *object=lookup(pool,handle);
+   int error=!object?ENOENT:!object->payload?EINVAL:object->payload->count>capacity?E2BIG:0;
+   for(unsigned i=0;!error&&i<object->payload->count;i++){
+      struct pie_gpu_point point=object->payload->points[i];
+      points[i]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(point.timeline),point.value,point.job};
+      ++*count;
+   }
+   pthread_mutex_unlock(&pool->lock);
+   return error;
+}

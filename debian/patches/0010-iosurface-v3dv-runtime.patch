@@ -3,6 +3,11 @@ Description: Import dedicated IOSurfaces and timeline semaphores in V3DV and the
  Serialize shared handles and track mapping references per allocation.
  Signal shared timelines after the queue completes rendering.
  Retire submissions on device loss and bound native wait intervals.
+ Size explicit image layouts to their data and keep TFU reads inside the source buffer object.
+ Promise IOSurface timeline points at submit, wait for imported points on the GPU
+ and signal them after the GPU work succeeds.
+ Publish completed signals before fence and idle waits return and at device finish.
+ Refuse to bind buffers to IOSurface memory.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
 Last-Update: 2026-12-18
@@ -13,7 +18,7 @@ Last-Update: 2026-12-18
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Validate IOSurface imports and track CPU maps. */
++/* Modified 2026-12-18: Validate IOSurface imports, track CPU maps, size explicit layouts to their data and refuse buffers on IOSurface memory. */
  /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
  /* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
@@ -207,7 +212,7 @@ Last-Update: 2026-12-18
     const VkDeviceSize alloc_size = align64(pAllocateInfo->allocationSize, 4096);
     /* Our memory requirements pad TRANSFER_SRC resources with
      * V3D_TFU_READAHEAD_SIZE (and UBO/SSBO with 4 bytes for ldunifa), so
-@@ -2583,12 +2594,11 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2583,12 +2594,12 @@ v3dv_AllocateMemory(VkDevice _device,
     }
 
     VkResult result;
@@ -219,10 +224,11 @@ Last-Update: 2026-12-18
 -      result = device_import_iosurface(device, pie_info->surface,
 -                                         pAllocateInfo->allocationSize, &mem->bo);
 +      result = device_import_iosurface(device, pie_info->ioSurface, &mem->bo);
++      mem->is_iosurface = true;
     } else
  #endif
     if (wsi_info) {
-@@ -2599,7 +2609,7 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2599,7 +2610,7 @@ v3dv_AllocateMemory(VkDevice _device,
        result = device_import_bo(device, pAllocator,
                                  fd_info->fd, pAllocateInfo->allocationSize, &mem->bo);
        if (result == VK_SUCCESS)
@@ -231,7 +237,7 @@ Last-Update: 2026-12-18
     } else if (mem->vk.ahardware_buffer) {
  #if DETECT_OS_ANDROID
        const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
-@@ -2639,6 +2649,8 @@ v3dv_AllocateMemory(VkDevice _device,
+@@ -2639,6 +2650,8 @@ v3dv_AllocateMemory(VkDevice _device,
        device_add_device_address_bo(device, mem->bo);
     }
 
@@ -240,7 +246,15 @@ Last-Update: 2026-12-18
     *pMem = v3dv_device_memory_to_handle(mem);
     return result;
  }
-@@ -2719,7 +2731,7 @@ get_image_memory_requirements(struct v3d
+@@ -2713,13 +2726,14 @@ get_image_memory_requirements(struct v3d
+     * V3D_TFU_READAHEAD padding to avoid invalid reads done by the TFU after
+     * the end of the last allocated memory page causing MMU error.
+     */
+-   if (image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
++   if ((image->vk.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
++       !image->explicit_layout)
+            readahead = V3D_TFU_READAHEAD_SIZE;
+
     pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
        .memoryTypeBits = 0x1,
        .alignment = image->planes[0].alignment,
@@ -249,17 +263,94 @@ Last-Update: 2026-12-18
     };
 
     if (planeAspect != VK_IMAGE_ASPECT_NONE) {
+@@ -3044,6 +3058,11 @@ v3dv_BindBufferMemory2(VkDevice device,
+                        uint32_t bindInfoCount,
+                        const VkBindBufferMemoryInfo *pBindInfos)
+ {
++   for (uint32_t i = 0; i < bindInfoCount; i++) {
++      V3DV_FROM_HANDLE(v3dv_device_memory, mem, pBindInfos[i].memory);
++      if (mem->is_iosurface)
++         return vk_error(v3dv_device_from_handle(device), VK_ERROR_UNKNOWN);
++   }
+    for (uint32_t i = 0; i < bindInfoCount; i++)
+       v3dv_buffer_bind_memory(&pBindInfos[i]);
+
+--- a/src/vulkan/runtime/vk_fence.c
++++ b/src/vulkan/runtime/vk_fence.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Publish completed IOSurface timeline signals before fence waits return. */
+
+ #include "vk_fence.h"
+
+@@ -35,6 +36,9 @@
+ #include "vk_log.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_vk_sync.h"
++#endif
+
+ static VkExternalFenceHandleTypeFlags
+ vk_sync_fence_import_types(const struct vk_sync_type *type)
+@@ -242,8 +246,13 @@ vk_common_GetFenceStatus(VkDevice _devic
+                                   0 /* abs_timeout_ns */);
+    if (result == VK_TIMEOUT)
+       return VK_NOT_READY;
+-   else
+-      return result;
++#ifdef HAVE_PIE_GPU
++   if (result == VK_SUCCESS) {
++      struct vk_sync *sync = vk_fence_get_active_sync(fence);
++      result = pie_vk_sync_settle_fences(device, &sync, 1);
++   }
++#endif
++   return result;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -282,6 +291,18 @@ vk_common_WaitForFences(VkDevice _device
+    VkResult result = vk_sync_wait_many(device, fenceCount, waits,
+                                        wait_flags, abs_timeout_ns);
+
++#ifdef HAVE_PIE_GPU
++   if (result == VK_SUCCESS) {
++      STACK_ARRAY(struct vk_sync *, syncs, fenceCount);
++      uint32_t signalled = 0;
++      for (uint32_t i = 0; i < fenceCount; i++) {
++         if (waitAll || vk_sync_wait(device, waits[i].sync, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS)
++            syncs[signalled++] = waits[i].sync;
++      }
++      result = pie_vk_sync_settle_fences(device, syncs, signalled);
++      STACK_ARRAY_FINISH(syncs);
++   }
++#endif
+    STACK_ARRAY_FINISH(waits);
+
+    VkResult device_status = vk_device_check_status(device);
 --- a/src/vulkan/runtime/vk_device.c
 +++ b/src/vulkan/runtime/vk_device.c
 @@ -20,6 +20,7 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Use threaded submission for IOSurface timelines. */
++/* Modified 2026-12-18: Use threaded submission for IOSurface timelines and publish completed signals at device finish. */
 
  #include "vk_device.h"
 
-@@ -231,6 +232,10 @@ vk_device_init(struct vk_device *device,
+@@ -34,6 +35,9 @@
+ #include "vk_sync.h"
+ #include "vk_sync_timeline.h"
+ #include "vk_util.h"
++#ifdef HAVE_PIE_GPU
++#include "pie_vk_sync.h"
++#endif
+ #include "util/compiler.h"
+ #include "util/detect_os.h"
+ #include "util/u_debug.h"
+@@ -231,6 +235,10 @@ vk_device_init(struct vk_device *device,
 
     case VK_DEVICE_TIMELINE_MODE_EMULATED:
        device->submit_mode = VK_QUEUE_SUBMIT_MODE_DEFERRED;
@@ -270,13 +361,23 @@ Last-Update: 2026-12-18
        break;
 
     case VK_DEVICE_TIMELINE_MODE_ASSISTED:
+@@ -320,6 +328,9 @@ vk_device_finish(struct vk_device *devic
+ {
+    /* Drivers should tear down their own queues */
+    assert(list_is_empty(&device->queues));
++#ifdef HAVE_PIE_GPU
++   pie_vk_sync_publish();
++#endif
+
+    if (device->sync)
+       device->sync->finalize(device->sync);
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
 @@ -20,12 +20,14 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Retire submissions and bridge IOSurface timelines. */
++/* Modified 2026-12-18: Retire submissions, bridge IOSurface timelines, promise their points at submit and signal them after the GPU completes. */
  /* Modified 2026-12-15: Report GPU session errors before queue submission. */
  /* Modified 2026-12-13: Report failed PIE submissions to timeline waiters. */
 
@@ -336,7 +437,21 @@ Last-Update: 2026-12-18
     return result;
  }
 
-@@ -523,7 +526,8 @@ vk_queue_submits_merge(struct vk_queue *
+@@ -206,6 +209,13 @@ static void
+ vk_queue_submit_cleanup(struct vk_queue *queue,
+                         struct vk_queue_submit *submit)
+ {
++#ifdef HAVE_PIE_GPU
++   for (uint32_t i = 0; i < submit->signal_count; i++) {
++      if (submit->signals[i].sync->type == &pie_vk_sync_type)
++         pie_vk_sync_release(submit->signals[i].sync, submit->signals[i].signal_value);
++   }
++#endif
++
+    for (uint32_t i = 0; i < submit->wait_count; i++) {
+       if (submit->_wait_temps[i] != NULL)
+          vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
+@@ -523,7 +533,8 @@ vk_queue_submits_merge(struct vk_queue *
            first->_image_bind_entry_count + second->_image_bind_entry_count);
 
     merged->_has_binary_permanent_semaphore_wait =
@@ -346,7 +461,7 @@ Last-Update: 2026-12-18
 
     typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
     typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
-@@ -548,14 +552,22 @@ vk_queue_submits_merge(struct vk_queue *
+@@ -548,14 +559,22 @@ vk_queue_submits_merge(struct vk_queue *
     return merged;
  }
 
@@ -370,7 +485,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -565,20 +577,16 @@ vk_queue_drain(struct vk_queue *queue)
+@@ -565,20 +584,16 @@ vk_queue_drain(struct vk_queue *queue)
 
     mtx_lock(&queue->submit.mutex);
     while (!list_is_empty(&queue->submit.submits)) {
@@ -394,7 +509,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -599,15 +607,17 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -599,15 +614,17 @@ vk_queue_submit_final(struct vk_queue *q
        if (wait_point != NULL)
           submit->_wait_points[i] = wait_point;
        if (unlikely(result != VK_SUCCESS))
@@ -414,7 +529,7 @@ Last-Update: 2026-12-18
           continue;
        }
 
-@@ -618,8 +628,11 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -618,8 +635,11 @@ vk_queue_submit_final(struct vk_queue *q
        if (wait_count < i) {
           submit->waits[wait_count] = submit->waits[i];
           submit->_wait_temps[wait_count] = submit->_wait_temps[i];
@@ -427,7 +542,7 @@ Last-Update: 2026-12-18
        }
        wait_count++;
     }
-@@ -634,7 +647,7 @@ vk_queue_submit_final(struct vk_queue *q
+@@ -634,7 +654,7 @@ vk_queue_submit_final(struct vk_queue *q
        if (signal_point != NULL)
           submit->_signal_points[i] = signal_point;
        if (unlikely(result != VK_SUCCESS))
@@ -436,7 +551,7 @@ Last-Update: 2026-12-18
     }
 
     /* For queues participating in emulation, redirect the submission to the
-@@ -739,25 +752,79 @@ done:
+@@ -739,25 +759,116 @@ done:
     return result;
  }
 
@@ -448,45 +563,82 @@ Last-Update: 2026-12-18
 +pie_queue_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
 +{
 +   struct vk_device *device = queue->base.device;
++   const struct vk_sync_type *point_type = get_cpu_wait_type(device->physical);
++   VkResult result;
 +   uint32_t count = 0;
 +   for (uint32_t i = 0; i < submit->wait_count; i++) {
-+      if (submit->waits[i].sync->type == &pie_vk_sync_type)
-+         continue;
++      if (submit->waits[i].sync->type == &pie_vk_sync_type) {
++         struct vk_sync *point;
++         result = vk_sync_create(device, point_type, 0, 0, &point);
++         if (result != VK_SUCCESS)
++            return result;
++         result = pie_vk_sync_import_wait(device, point, submit->waits[i].sync,
++                                          submit->waits[i].wait_value);
++         if (result == VK_ERROR_FEATURE_NOT_PRESENT) {
++            vk_sync_destroy(device, point);
++            result = vk_sync_wait(device, submit->waits[i].sync,
++                                  submit->waits[i].wait_value,
++                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
++            if (result != VK_SUCCESS)
++               return result;
++            continue;
++         }
++         if (result != VK_SUCCESS) {
++            vk_sync_destroy(device, point);
++            return result;
++         }
++         submit->waits[i].sync = point;
++         submit->waits[i].wait_value = 0;
++         submit->_wait_temps[i] = point;
++      }
 +      submit->waits[count] = submit->waits[i];
 +      submit->_wait_temps[count++] = submit->_wait_temps[i];
 +   }
 +   submit->wait_count = count;
 +
 +   struct vk_sync_signal *signals = submit->signals;
-+   uint32_t signal_count = submit->signal_count;
++   const uint32_t signal_count = submit->signal_count;
++   uint32_t driver_count = 0;
++   for (uint32_t i = 0; i < signal_count; i++)
++      driver_count += signals[i].sync->type != &pie_vk_sync_type;
++   if (driver_count == signal_count)
++      return vk_queue_submit_final(queue, submit);
++
++   struct vk_sync_signal *driver =
++      vk_alloc(&device->alloc, (driver_count + 1) * sizeof(*driver), 8,
++               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (driver == NULL)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   struct vk_sync *done;
++   result = vk_sync_create(device, point_type, 0, 0, &done);
++   if (result != VK_SUCCESS) {
++      vk_free(&device->alloc, driver);
++      return result;
++   }
++   driver_count = 0;
 +   for (uint32_t i = 0; i < signal_count; i++) {
 +      if (signals[i].sync->type != &pie_vk_sync_type)
-+         continue;
-+
-+      struct vk_sync_signal done = {
-+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-+      };
-+      VkResult result = vk_sync_create(device, get_cpu_wait_type(device->physical),
-+                                       0, 0, &done.sync);
-+      if (result != VK_SUCCESS)
-+         return result;
-+
-+      submit->signals = &done;
-+      submit->signal_count = 1;
-+      result = vk_queue_submit_final(queue, submit);
-+      submit->signals = signals;
-+      submit->signal_count = signal_count;
-+      if (result == VK_SUCCESS)
-+         result = vk_sync_wait(device, done.sync, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-+      vk_sync_destroy(device, done.sync);
-+      if (result != VK_SUCCESS)
-+         return result;
-+
-+      if (vk_device_is_lost_no_report(device))
-+         return VK_ERROR_DEVICE_LOST;
-+      return vk_sync_signal_many(device, signal_count, signals);
++         driver[driver_count++] = signals[i];
 +   }
-+   return vk_queue_submit_final(queue, submit);
++   driver[driver_count++] = (struct vk_sync_signal) {
++      .sync = done,
++      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++   };
++
++   struct pie_vk_sync_op registration;
++   pie_vk_sync_register_begin(&registration, signals, signal_count);
++   submit->signals = driver;
++   submit->signal_count = driver_count;
++   result = vk_queue_submit_final(queue, submit);
++   submit->signals = signals;
++   submit->signal_count = signal_count;
++   if (result == VK_SUCCESS)
++      result = pie_vk_sync_signal_after(device, done, signals, signal_count, &registration);
++   else
++      pie_vk_sync_register_end(&registration);
++   vk_sync_destroy(device, done);
++   vk_free(&device->alloc, driver);
++   return result;
 +}
 +#endif
 +
@@ -521,7 +673,7 @@ Last-Update: 2026-12-18
        struct vk_queue_submit *submit =
           list_first_entry(&queue->submit.submits,
                            struct vk_queue_submit, link);
-@@ -769,14 +836,20 @@ vk_queue_submit_thread_func(void *_data)
+@@ -769,14 +880,20 @@ vk_queue_submit_thread_func(void *_data)
                                   submit->wait_count, submit->waits,
                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
        if (unlikely(result != VK_SUCCESS)) {
@@ -546,7 +698,7 @@ Last-Update: 2026-12-18
        }
 
        /* Do all our cleanup of individual fences etc. outside the lock.
-@@ -797,8 +870,16 @@ vk_queue_submit_thread_func(void *_data)
+@@ -797,8 +914,16 @@ vk_queue_submit_thread_func(void *_data)
        cnd_broadcast(&queue->submit.pop);
     }
 
@@ -564,7 +716,7 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
-@@ -813,8 +894,10 @@ vk_queue_start_submit_thread(struct vk_q
+@@ -813,8 +938,10 @@ vk_queue_start_submit_thread(struct vk_q
     ret = thrd_create(&queue->submit.thread,
                       vk_queue_submit_thread_func,
                       queue);
@@ -576,7 +728,7 @@ Last-Update: 2026-12-18
 
     return VK_SUCCESS;
  }
-@@ -1144,7 +1227,9 @@ vk_queue_submit(struct vk_queue *queue,
+@@ -1144,7 +1271,9 @@ vk_queue_submit(struct vk_queue *queue,
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -587,18 +739,23 @@ Last-Update: 2026-12-18
        return vk_device_flush(queue->base.device);
 
     case VK_QUEUE_SUBMIT_MODE_THREADED:
-@@ -1152,9 +1237,7 @@ vk_queue_submit(struct vk_queue *queue,
+@@ -1152,9 +1281,12 @@ vk_queue_submit(struct vk_queue *queue,
        if (unlikely(result != VK_SUCCESS))
           goto fail;
 
 -      vk_queue_push_submit(queue, submit);
 -
 -      return VK_SUCCESS;
++#ifdef HAVE_PIE_GPU
++      result = pie_vk_sync_promise(device, submit->signals, submit->signal_count);
++      if (unlikely(result != VK_SUCCESS))
++         goto fail;
++#endif
 +      return vk_queue_push_submit(queue, submit);
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1215,12 +1298,13 @@ vk_queue_signal_sync(struct vk_queue *qu
+@@ -1215,12 +1347,13 @@ vk_queue_signal_sync(struct vk_queue *qu
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -615,7 +772,7 @@ Last-Update: 2026-12-18
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1492,11 +1576,12 @@ vk_common_QueueWaitIdle(VkQueue _queue)
+@@ -1492,11 +1625,16 @@ vk_common_QueueWaitIdle(VkQueue _queue)
        return result;
 
     result = vk_queue_signal_sync(queue, sync, 0);
@@ -629,6 +786,10 @@ Last-Update: 2026-12-18
 +                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
 +      if (result != VK_SUCCESS && queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
 +         vk_queue_drain(queue);
++#ifdef HAVE_PIE_GPU
++      if (result == VK_SUCCESS)
++         result = pie_vk_sync_settle(queue->base.device);
++#endif
 +   }
 
     vk_sync_destroy(queue->base.device, sync);
@@ -955,7 +1116,7 @@ Last-Update: 2026-12-18
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Serialize shared BO handles and track memory maps. */
++/* Modified 2026-12-18: Serialize shared BO handles, track memory maps and mark IOSurface imports. */
  #ifndef V3DV_DEVICE_H
  #define V3DV_DEVICE_H
 
@@ -967,11 +1128,12 @@ Last-Update: 2026-12-18
 
     bool merge_jobs;
     bool is_shim;
-@@ -381,6 +383,7 @@ struct v3dv_device_memory {
+@@ -381,6 +383,8 @@ struct v3dv_device_memory {
 
     struct v3dv_bo *bo;
     const VkMemoryType *type;
 +   bool mapped;
++   bool is_iosurface;
     bool is_for_wsi;
     bool is_for_device_address;
  };
@@ -981,7 +1143,7 @@ Last-Update: 2026-12-18
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Validate explicit IOSurface image layouts. */
++/* Modified 2026-12-18: Validate and record explicit image layouts. */
 
  #include "v3dv_device.h"
  #include "v3dv_image.h"
@@ -1117,13 +1279,51 @@ Last-Update: 2026-12-18
 
     assert(!explicit_mod_info ||
            modifier == explicit_mod_info->drmFormatModifier);
+@@ -532,6 +555,7 @@ v3dv_image_init(struct v3dv_device *devi
+    }
+
+    bool disjoint = image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT;
++   image->explicit_layout = explicit_mod_info != NULL;
+
+    return v3dv_update_image_layout(device, image, modifier, disjoint,
+                                    explicit_mod_info);
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Keep the PIE GPU context of each device. */
+ #ifndef VK_DEVICE_H
+ #define VK_DEVICE_H
+
+@@ -238,6 +239,9 @@ struct vk_device {
+
+    /* Set by vk_device_set_drm_fd() */
+    struct util_sync_provider *sync;
++#ifdef HAVE_PIE_GPU
++   int pie_context;
++#endif
+
+    /** Implicit pipeline cache, or NULL */
+    struct vk_pipeline_cache *mem_cache;
+@@ -357,6 +361,9 @@ static inline void
+ vk_device_set_drm_fd(struct vk_device *device, int drm_fd)
+ {
+    device->sync = util_sync_provider_drm(drm_fd);
++#ifdef HAVE_PIE_GPU
++   device->pie_context = drm_fd;
++#endif
+ }
+
+ /** Tears down a vk_device
 --- a/src/vulkan/runtime/vk_drm_syncobj.c
 +++ b/src/vulkan/runtime/vk_drm_syncobj.c
 @@ -20,6 +20,7 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
-+/* Modified 2026-12-18: Bound native GPU waits after device loss. */
++/* Modified 2026-12-18: Bound native GPU waits after device loss and merge payloads in the device's own GPU context. */
  /* Modified 2026-12-13: Use PIE completion points in the Vulkan runtime. */
 
  #include "vk_drm_syncobj.h"
@@ -1197,3 +1397,96 @@ Last-Update: 2026-12-18
  }
 
  static VkResult
+@@ -664,7 +685,7 @@ vk_drm_syncobj_copy_payloads(struct vk_d
+    if(wait_count&&!handles)return vk_error(device,VK_ERROR_OUT_OF_HOST_MEMORY);
+    for(uint32_t i=0;i<wait_count;i++)handles[i]=to_drm_syncobj(waits[i].sync)->syncobj;
+    VkResult result=VK_SUCCESS;
+-   for(uint32_t i=0;i<signal_count;i++)if(pie_drm_sync_merge(pie_drm_current_context(),to_drm_syncobj(signals[i].sync)->syncobj,handles,wait_count)){result=vk_error(device,VK_ERROR_DEVICE_LOST);break;}
++   for(uint32_t i=0;i<signal_count;i++)if(pie_drm_sync_merge(device->pie_context,to_drm_syncobj(signals[i].sync)->syncobj,handles,wait_count)){result=vk_error(device,VK_ERROR_DEVICE_LOST);break;}
+    STACK_ARRAY_FINISH(handles);
+    return result;
+ #else
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Record explicit image layouts. */
+ #ifndef V3DV_IMAGE_H
+ #define V3DV_IMAGE_H
+
+@@ -91,6 +92,7 @@ struct v3dv_image {
+
+    const struct v3dv_format *format;
+    bool tiled;
++   bool explicit_layout;
+
+    uint8_t plane_count;
+
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-18: Keep TFU reads inside the source buffer object. */
+ /* Modified 2026-12-15: Report failed update buffer allocations and mappings. */
+
+ #include "v3dv_device.h"
+@@ -1192,6 +1193,17 @@ tfu_slice_stride_arg(const struct v3d_re
+                                              : slice->padded_height;
+ }
+
++static bool
++tfu_source_fits(const struct v3dv_image *image, uint8_t plane,
++                uint32_t level, uint32_t layer)
++{
++   const struct v3dv_bo *bo = image->planes[plane].mem->bo;
++   const uint64_t end = (uint64_t)v3dv_layer_offset(image, level, layer, plane) +
++                        image->planes[plane].slices[level].size +
++                        V3D_TFU_READAHEAD_SIZE;
++   return end <= bo->size;
++}
++
+ /**
+  * Returns true if the implementation supports the requested operation (even if
+  * it failed to process it, for example, due to an out-of-memory error).
+@@ -1304,6 +1316,11 @@ copy_image_tfu(struct v3dv_cmd_buffer *c
+    const uint32_t base_dst_layer = dst->vk.image_type != VK_IMAGE_TYPE_3D ?
+       region->dstSubresource.baseArrayLayer : region->dstOffset.z;
+    for (uint32_t i = 0; i < layer_count; i++) {
++      if (!tfu_source_fits(src, src_plane, src_mip_level, base_src_layer + i))
++         return false;
++   }
++
++   for (uint32_t i = 0; i < layer_count; i++) {
+       const uint32_t dst_offset =
+          dst->planes[dst_plane].mem->bo->offset +
+          v3dv_layer_offset(dst, dst_mip_level, base_dst_layer + i, dst_plane);
+@@ -2035,6 +2052,13 @@ copy_buffer_image_tfu(struct v3dv_cmd_bu
+
+    const uint32_t cpp = image->planes[plane].cpp;
+
++   for (uint32_t i = 0; to_buffer && i < num_layers; i++) {
++      const uint32_t layer = image->vk.image_type != VK_IMAGE_TYPE_3D ?
++         region->imageSubresource.baseArrayLayer + i : region->imageOffset.z + i;
++      if (!tfu_source_fits(image, plane, mip_level, layer))
++         return false;
++   }
++
+    /* Emit a TFU job per layer to copy */
+    const uint32_t buffer_stride = width * cpp;
+    for (int i = 0; i < num_layers; i++) {
+@@ -3589,6 +3613,11 @@ blit_tfu(struct v3dv_cmd_buffer *cmd_buf
+
+    const uint32_t layer_count = max_dst_layer - min_dst_layer;
+    const uint32_t src_mip_level = region->srcSubresource.mipLevel;
++   for (uint32_t layer = min_src_layer; layer < max_src_layer; layer++) {
++      if (!tfu_source_fits(src, 0, src_mip_level, layer))
++         return false;
++   }
++
+    for (uint32_t i = 0; i < layer_count; i++) {
+       /* Since the TFU path doesn't handle scaling, Z mirroring for 3D images
+        * only involves reversing the order of the slices.

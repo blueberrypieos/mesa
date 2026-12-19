@@ -9,13 +9,16 @@
 #include <xf86drmMode.h>
 #include "drm-uapi/v3d_drm.h"
 #include "drm-uapi/panfrost_drm.h"
+#include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 extern bool util_cache_ops_init(void);
 #ifndef ETIME
@@ -35,8 +38,13 @@ struct bo_record {
 };
 struct bo_table {
    struct bo_record *records;
+   struct inherited_bos *saved;
    unsigned capacity;
    uint16_t root[2], first_free;
+};
+struct inherited_bos {
+   struct bo_table bos;
+   const struct inherited_bos *previous;
 };
 _Static_assert(GPUD_GPU_MAX_SESSION_BOS <= UINT16_MAX, "BO slot capacity");
 struct query_record { uint32_t local, native; unsigned slot; };
@@ -46,6 +54,7 @@ struct drm_session {
    unsigned refs;
 };
 static struct drm_session *active_session;
+static void (*close_hook)(void);
 struct context {
    unsigned refs;
    uint64_t retired_jobs;
@@ -63,9 +72,70 @@ static struct {uint32_t id,count;} perfmons[256];
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int result(int error){if(error){errno=error;return -1;}return 0;}
+static int context_token = CONTEXT_TOKEN;
+static const struct pie_drm_fork_hooks *fork_hooks, *forked_hooks;
+static const struct inherited_bos *inherited;
+static int fork_setup_error;
+static void fork_prepare(void)
+{
+   pthread_mutex_lock(&lock);
+   forked_hooks = __atomic_load_n(&fork_hooks, __ATOMIC_ACQUIRE);
+   if (forked_hooks) forked_hooks->prepare();
+   pthread_mutex_lock(&gpu_lock);
+}
+static void fork_parent(void)
+{
+   pthread_mutex_unlock(&gpu_lock);
+   if (forked_hooks) forked_hooks->parent();
+   forked_hooks = NULL;
+   pthread_mutex_unlock(&lock);
+}
+static void fork_child(void)
+{
+   active_session = NULL;
+   struct inherited_bos *node = device.bos.saved;
+   if (node) {
+      node->bos = device.bos;
+      node->previous = inherited;
+      inherited = node;
+   }
+   memset(&device, 0, sizeof(device));
+   memset(job_bos, 0, sizeof(job_bos));
+   memset(bo_jobs, 0, sizeof(bo_jobs));
+   memset(perfmons, 0, sizeof(perfmons));
+   context_token = context_token <= INT_MAX - 2 ? context_token + 2 : CONTEXT_TOKEN;
+   const struct pie_drm_fork_hooks *hooks = __atomic_load_n(&fork_hooks, __ATOMIC_ACQUIRE);
+   if (hooks) hooks->child();
+   forked_hooks = NULL;
+   gpu_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+   lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+}
+__attribute__((constructor)) static void install_fork_handlers(void)
+{
+   Dl_info info;
+   if (!dladdr((const void *)install_fork_handlers, &info) || !info.dli_fname ||
+       !dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE))
+      fork_setup_error = EIO;
+   else
+      fork_setup_error = pthread_atfork(fork_prepare, fork_parent, fork_child);
+}
+static bool inherited_map(void *address)
+{
+   for (const struct inherited_bos *node = inherited; node; node = node->previous) {
+      for (unsigned i = 1; i <= node->bos.capacity; i++) {
+         if (node->bos.records[i].maps && node->bos.records[i].map == address)
+            return true;
+      }
+   }
+   return false;
+}
+void pie_drm_set_fork_hooks(const struct pie_drm_fork_hooks *hooks)
+{
+   __atomic_store_n(&fork_hooks, hooks, __ATOMIC_RELEASE);
+}
 static struct drm_session *acquire_session(int context)
 {
-   if (context != CONTEXT_TOKEN) return NULL;
+   if (context != context_token) return NULL;
    pthread_mutex_lock(&gpu_lock);
    struct drm_session *session = active_session;
    if (session) session->refs++;
@@ -127,6 +197,7 @@ static int reserve_bo(void)
    if (table->first_free) return 0;
    unsigned limit = pie_gpu_memory_limits(active_session->gpu)->max_bos;
    if (table->capacity >= limit) return ENOSPC;
+   if (!table->saved && !(table->saved = malloc(sizeof(*table->saved)))) return ENOMEM;
    unsigned capacity = table->capacity ? table->capacity * 2 : 32;
    if (capacity > limit) capacity = limit;
    struct bo_record *records = realloc(table->records, (capacity + 1) * sizeof(*records));
@@ -201,21 +272,37 @@ static int reserve_bo_job(unsigned *slot, unsigned refs, uint64_t deadline_ns)
 }
 struct submit_wait {
    struct drm_session *session;
-   uint64_t retired, deadline_ns, probe_ns;
+   uint64_t retired, completed, deadline_ns, probe_ns, backoff_ns;
    bool unlocked;
 };
-static int check_submit_wait(struct submit_wait *wait, uint64_t *now)
+static int renew_submit_wait(struct submit_wait *wait, uint64_t retired, uint64_t *now)
 {
    struct timespec time;
    if (clock_gettime(CLOCK_MONOTONIC, &time)) return EIO;
    *now = (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
-   if (!wait->deadline_ns || wait->retired != device.retired_jobs) {
-      wait->retired = device.retired_jobs;
+   uint64_t completed = pie_gpu_completed(wait->session->gpu);
+   if (!wait->deadline_ns || wait->retired != retired || wait->completed != completed) {
+      wait->retired = retired;
+      wait->completed = completed;
       wait->deadline_ns = *now + 20000000000ULL;
       wait->probe_ns = 0;
    }
    if (!wait->probe_ns) wait->probe_ns = *now + 1000000000;
    return *now >= wait->deadline_ns ? EIO : 0;
+}
+static int check_submit_wait(struct submit_wait *wait, uint64_t *now)
+{
+   return renew_submit_wait(wait, device.retired_jobs, now);
+}
+static int lock_submit_wait(struct submit_wait *wait)
+{
+   uint64_t now;
+   int error;
+   while ((error = pthread_mutex_trylock(&lock)) == EBUSY) {
+      if (renew_submit_wait(wait, wait->retired, &now)) return EIO;
+      nanosleep(&(struct timespec){0, 1000000}, NULL);
+   }
+   return error;
 }
 static int wait_oldest_job(int pressure, struct submit_wait *wait)
 {
@@ -244,10 +331,13 @@ static int wait_oldest_job(int pressure, struct submit_wait *wait)
       } else if (status == EAGAIN) {
          error = pie_gpu_wait_job(wait->session->gpu, job, remaining);
       } else {
-         const struct timespec delay = {0, remaining < 1000000 ? (long)remaining : 1000000};
+         wait->backoff_ns = wait->backoff_ns ? wait->backoff_ns * 2 : 1000000;
+         if (wait->backoff_ns > 64000000) wait->backoff_ns = 64000000;
+         uint64_t pause = remaining < wait->backoff_ns ? remaining : wait->backoff_ns;
+         const struct timespec delay = {(time_t)(pause / 1000000000), (long)(pause % 1000000000)};
          nanosleep(&delay, NULL);
       }
-      int relock = pie_gpu_lock_until(&lock, wait->deadline_ns);
+      int relock = lock_submit_wait(wait);
       if (relock) {
          wait->unlocked = true;
          return error ? error : relock;
@@ -272,10 +362,12 @@ int pie_drm_open(uint32_t driver)
       errno = EIO;
       return -1;
    }
+   if (fork_setup_error)
+      return result(fork_setup_error);
    pthread_mutex_lock(&lock);
    if(device.refs){
       if(pie_gpu_backend(active_session->gpu)->driver!=driver){pthread_mutex_unlock(&lock);errno=ENODEV;return -1;}
-      ++device.refs;pthread_mutex_unlock(&lock);return CONTEXT_TOKEN;
+      ++device.refs;pthread_mutex_unlock(&lock);return context_token;
    }
    struct drm_session *session = calloc(1, sizeof(*session));
    if (!session) {
@@ -296,7 +388,7 @@ int pie_drm_open(uint32_t driver)
    active_session = session;
    pthread_mutex_unlock(&gpu_lock);
    pthread_mutex_unlock(&lock);
-   return CONTEXT_TOKEN;
+   return context_token;
 }
 static void drop_bo_resources(struct pie_gpu_bo *bo)
 {
@@ -307,7 +399,14 @@ static void drop_bo_resources(struct pie_gpu_bo *bo)
 int pie_drm_close(int context)
 {
    pthread_mutex_lock(&lock);
-   if(context!=CONTEXT_TOKEN||!device.refs){pthread_mutex_unlock(&lock);return result(EBADF);}
+   if(context!=context_token||!device.refs){pthread_mutex_unlock(&lock);return result(EBADF);}
+   void (*hook)(void) = __atomic_load_n(&close_hook, __ATOMIC_ACQUIRE);
+   if (device.refs == 1 && hook) {
+      pthread_mutex_unlock(&lock);
+      hook();
+      pthread_mutex_lock(&lock);
+      if(!device.refs){pthread_mutex_unlock(&lock);return result(EBADF);}
+   }
    if(--device.refs){pthread_mutex_unlock(&lock);return 0;}
    pthread_mutex_lock(&gpu_lock);
    struct drm_session *session = active_session;
@@ -320,6 +419,7 @@ int pie_drm_close(int context)
       drop_bo_resources(&record->bo);
    }
    free(device.bos.records);
+   free(device.bos.saved);
    memset(job_bos, 0, sizeof(job_bos));
    for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(bo_jobs[i].timeline)CFRelease(bo_jobs[i].timeline);
    memset(bo_jobs,0,sizeof(bo_jobs));
@@ -327,7 +427,8 @@ int pie_drm_close(int context)
    pie_gpu_shutdown(session->gpu);
    release_session(session);
    memset(perfmons, 0, sizeof(perfmons));
-   pthread_mutex_unlock(&lock);pie_sync_observe_dump();return 0;
+   pthread_mutex_unlock(&lock);
+   pie_sync_observe_dump();return 0;
 }
 static int create_bo(uint64_t size, uint32_t flags, bool panfrost,
                      struct pie_gpu_bo **created)
@@ -384,7 +485,8 @@ static int release_bo(uint32_t handle)
 }
 int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uint64_t *address,uint64_t *size)
 {
-   if(context!=CONTEXT_TOKEN||!surface||!handle||!address||!size)return result(EINVAL);
+   if(context!=context_token)return result(EBADF);
+   if(!surface||!handle||!address||!size)return result(EINVAL);
    pthread_mutex_lock(&lock);
    struct pie_gpu_bo imported = {0};
    int error = device.refs ? pie_gpu_bo_import(active_session->gpu, surface, &imported) : EINVAL;
@@ -403,7 +505,7 @@ int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uin
 void *pie_drm_map(int context,uint32_t handle,uint64_t length)
 {
    pthread_mutex_lock(&lock);
-   if(context!=CONTEXT_TOKEN||!device.refs){pthread_mutex_unlock(&lock);errno=EBADF;return MAP_FAILED;}
+   if(context!=context_token||!device.refs){pthread_mutex_unlock(&lock);errno=EBADF;return MAP_FAILED;}
    struct bo_record *record=find_bo(handle);int error=0;void *map=MAP_FAILED;
    if(!record||!length||length>record->bo.size)error=EINVAL;
    else if(record->private_heap)error=ENOTSUP;
@@ -433,7 +535,9 @@ int pie_drm_unmap(void *address,size_t length)
    uint16_t *link = bo_link(BY_MAP, (uintptr_t)address);
    struct bo_record *record = *link ? &device.bos.records[*link] : NULL;
    int error = 0;
-   if (!record || !length || length > record->bo.size) {
+   if (!record) {
+      error = inherited_map(address) ? EBADF : EINVAL;
+   } else if (!length || length > record->bo.size) {
       error = EINVAL;
    } else if (--record->maps) {
       pie_gpu_cpu_barrier();
@@ -753,30 +857,53 @@ static int panfrost_submit(void *argument, struct submit_wait *wait)
    submission.call.args.panfrost_submit.bo_handle_count=submission.call.bo_count;
    return submit(&submission, wait);
 }
-static int wait_bo(uint32_t handle,uint64_t timeout)
+static int wait_bo(uint32_t handle, uint64_t timeout, struct submit_wait *wait)
 {
-   struct bo_record *record=find_bo(handle);if(!record)return ENOENT;
-   int error=retire_bo_jobs(0);if(error)return error;
-   if(record->pending_jobs){
-      if(!timeout)return ETIMEDOUT;
+   struct bo_record *record = find_bo(handle);
+   if (!record) return ENOENT;
+   int error = retire_bo_jobs(0);
+   if (error) return error;
+   if (record->pending_jobs) {
+      if (!timeout) return ETIMEDOUT;
       struct timespec start;
-      if(clock_gettime(CLOCK_MONOTONIC,&start))return EIO;
-      error=pie_gpu_bo_wait(active_session->gpu,handle,timeout);if(error)return error;
-      while(record->pending_jobs){
-         error=retire_bo_jobs(0);if(error)return error;
-         if(!record->pending_jobs)break;
+      if (clock_gettime(CLOCK_MONOTONIC, &start)) return EIO;
+      for (;;) {
          struct timespec now;
-         if(clock_gettime(CLOCK_MONOTONIC,&now))return EIO;
-         uint64_t elapsed=(uint64_t)(now.tv_sec-start.tv_sec)*1000000000+now.tv_nsec-start.tv_nsec;
-         if(elapsed>=timeout)return ETIMEDOUT;
-         uint64_t delay=timeout-elapsed;if(delay>1000000)delay=1000000;
-         struct timespec pause={0,(long)delay};nanosleep(&pause,NULL);
+         if (clock_gettime(CLOCK_MONOTONIC, &now)) return EIO;
+         uint64_t elapsed = (uint64_t)(now.tv_sec - start.tv_sec) * 1000000000 +
+                            now.tv_nsec - start.tv_nsec;
+         if (elapsed >= timeout) return ETIMEDOUT;
+         uint64_t remaining = timeout - elapsed;
+         uint64_t job = 0;
+         for (unsigned i = 0; i < GPUD_GPU_MAX_JOBS; i++) {
+            if ((record->pending_jobs & (1ULL << i)) && bo_jobs[i].timeline &&
+                (!job || bo_jobs[i].job < job))
+               job = bo_jobs[i].job;
+         }
+         struct pie_gpu *gpu = wait->session->gpu;
+         pthread_mutex_unlock(&lock);
+         int status = job ? pie_gpu_job_status(gpu, job) : 0;
+         if (status == EAGAIN) {
+            error = pie_gpu_wait_job(gpu, job, remaining);
+         } else {
+            error = status;
+            uint64_t delay = remaining > 1000000 ? 1000000 : remaining;
+            nanosleep(&(struct timespec){0, (long)delay}, NULL);
+         }
+         pthread_mutex_lock(&lock);
+         if (active_session != wait->session) return ENODEV;
+         if (error) return error;
+         record = find_bo(handle);
+         if (!record) return ENOENT;
+         error = retire_bo_jobs(0);
+         if (error) return error;
+         if (!record->pending_jobs) break;
       }
    }
    if (record->maps) pie_gpu_cpu_barrier();
    return error;
 }
-static int panfrost_wait_bo(const struct drm_panfrost_wait_bo *wait)
+static int panfrost_wait_bo(const struct drm_panfrost_wait_bo *wait, struct submit_wait *session)
 {
    if(wait->pad)return EINVAL;
    uint64_t timeout=0;
@@ -789,7 +916,7 @@ static int panfrost_wait_bo(const struct drm_panfrost_wait_bo *wait)
       uint64_t deadline=(uint64_t)wait->timeout_ns;
       if(deadline>current)timeout=deadline-current;
    }
-   int error=wait_bo(wait->handle,timeout);
+   int error=wait_bo(wait->handle,timeout,session);
    return !timeout&&error==ETIMEDOUT?EBUSY:error;
 }
 static int ioctl_locked(unsigned long command, void *argument, struct submit_wait *wait)
@@ -837,8 +964,8 @@ static int ioctl_locked(unsigned long command, void *argument, struct submit_wai
       else v3d->offset = v3d->handle;
       return 0;
    }
-   if(!pan&&command==DRM_IOCTL_V3D_WAIT_BO){struct drm_v3d_wait_bo *bo=argument;return wait_bo(bo->handle,bo->timeout_ns);}
-   if(pan&&command==DRM_IOCTL_PANFROST_WAIT_BO)return panfrost_wait_bo(argument);
+   if(!pan&&command==DRM_IOCTL_V3D_WAIT_BO){struct drm_v3d_wait_bo *bo=argument;return wait_bo(bo->handle,bo->timeout_ns,wait);}
+   if(pan&&command==DRM_IOCTL_PANFROST_WAIT_BO)return panfrost_wait_bo(argument,wait);
    if ((pan && command == DRM_IOCTL_PANFROST_SUBMIT) ||
        (!pan && (command == DRM_IOCTL_V3D_SUBMIT_CL || command == DRM_IOCTL_V3D_SUBMIT_TFU ||
                  command == DRM_IOCTL_V3D_SUBMIT_CSD || command == DRM_IOCTL_V3D_SUBMIT_CPU))) {
@@ -878,7 +1005,7 @@ static int ioctl_locked(unsigned long command, void *argument, struct submit_wai
 }
 int drmIoctl(int context,unsigned long command,void *argument)
 {
-   if(context!=CONTEXT_TOKEN||!argument)return result(EBADF);
+   if(context!=context_token||!argument)return result(EBADF);
    if(command==DRM_IOCTL_SYNCOBJ_WAIT){struct drm_syncobj_wait *wait=argument;return drmSyncobjWait(context,(uint32_t *)(uintptr_t)wait->handles,wait->count_handles,wait->timeout_nsec,wait->flags,&wait->first_signaled);}
    if(command==DRM_IOCTL_SYNCOBJ_RESET||command==DRM_IOCTL_SYNCOBJ_SIGNAL){struct drm_syncobj_array *array=argument;return command==DRM_IOCTL_SYNCOBJ_RESET?drmSyncobjReset(context,(const uint32_t *)(uintptr_t)array->handles,array->count_handles):drmSyncobjSignal(context,(const uint32_t *)(uintptr_t)array->handles,array->count_handles);}
    if(command==DRM_IOCTL_SYNCOBJ_CREATE){struct drm_syncobj_create *create=argument;return drmSyncobjCreate(context,create->flags,&create->handle);}
@@ -914,7 +1041,7 @@ drmVersionPtr drmGetVersion(int context)
 void drmFreeVersion(drmVersionPtr version){if(version){free(version->name);free(version->desc);free(version->date);free(version);}}
 int drmGetCap(int context,uint64_t capability,uint64_t *value)
 {
-   if(context!=CONTEXT_TOKEN||pie_drm_current_context()!=context||!value)return result(EBADF);
+   if(context!=context_token||pie_drm_current_context()!=context||!value)return result(EBADF);
    if(capability==DRM_CAP_SYNCOBJ){*value=1;return 0;}
    if(capability==DRM_CAP_SYNCOBJ_TIMELINE||capability==DRM_CAP_PRIME||capability==DRM_CAP_ADDFB2_MODIFIERS||capability==DRM_CAP_DUMB_BUFFER){*value=0;return 0;}
    return result(ENOTSUP);
@@ -937,7 +1064,7 @@ static int retire_query(uint32_t handle)
 int drmSyncobjDestroy(int context,uint32_t handle)
 {
    pthread_mutex_lock(&lock);
-   int error = context == CONTEXT_TOKEN && device.refs ? retire_query(handle) : EBADF;
+   int error = context == context_token && device.refs ? retire_query(handle) : EBADF;
    if(!error)error=pie_sync_destroy(active_session->sync,handle);
    pthread_mutex_unlock(&lock);
    return result(error);
@@ -945,7 +1072,7 @@ int drmSyncobjDestroy(int context,uint32_t handle)
 int drmSyncobjReset(int context,const uint32_t *handles,uint32_t count)
 {
    pthread_mutex_lock(&lock);
-   int error = context == CONTEXT_TOKEN && device.refs ?
+   int error = context == context_token && device.refs ?
       pie_sync_reset(active_session->sync, handles, count) : EBADF;
    for (unsigned i = 0; !error && i < count; i++)
       error = retire_query(handles[i]);
@@ -978,6 +1105,68 @@ int pie_drm_sync_merge(int context, uint32_t destination, const uint32_t *source
    release_session(session);
    return result(error);
 }
+int pie_drm_sync_set_point(int context, uint32_t handle, IOSurfaceTimelineRef timeline, uint64_t value)
+{
+   struct drm_session *session = acquire_session(context);
+   if (!session) return result(EBADF);
+   int error = pie_sync_set_point(session->sync, handle, timeline, value, 0);
+   release_session(session);
+   return result(error);
+}
+int pie_drm_sync_get_points(int context, uint32_t handle, IOSurfaceTimelineRef *timelines,
+                            uint64_t *values, uint64_t *jobs, uint32_t capacity, uint32_t *count)
+{
+   if (!timelines || !values || !jobs || !count || capacity > PIE_DRM_JOB_POINTS) return result(EINVAL);
+   struct drm_session *session = acquire_session(context);
+   if (!session) return result(EBADF);
+   struct pie_gpu_point points[PIE_DRM_JOB_POINTS];
+   int error = pie_sync_get_points(session->sync, handle, points, capacity, count);
+   for (uint32_t i = 0; i < *count; i++) {
+      timelines[i] = points[i].timeline;
+      values[i] = points[i].value;
+      jobs[i] = points[i].job;
+   }
+   release_session(session);
+   return result(error);
+}
+void *pie_drm_session_acquire(int context)
+{
+   return acquire_session(context);
+}
+void pie_drm_session_release(void *session)
+{
+   if (session) release_session(session);
+}
+int pie_drm_session_status(void *session)
+{
+   struct drm_session *held = session;
+   pthread_mutex_lock(&gpu_lock);
+   bool current = active_session == held;
+   pthread_mutex_unlock(&gpu_lock);
+   if (!current) return ENODEV;
+   return pie_gpu_error(held->gpu);
+}
+int pie_drm_session_job_status(void *session, uint64_t job)
+{
+   struct drm_session *held = session;
+   return job ? pie_gpu_job_status(held->gpu, job) : pie_gpu_error(held->gpu);
+}
+void pie_drm_session_fail(void *session)
+{
+   struct drm_session *held = session;
+   pie_gpu_submit_result(held->gpu, EIO);
+}
+void pie_drm_fail_current(void)
+{
+   struct drm_session *session = acquire_session(context_token);
+   if (!session) return;
+   pie_gpu_submit_result(session->gpu, EIO);
+   release_session(session);
+}
+void pie_drm_set_close_hook(void (*hook)(void))
+{
+   __atomic_store_n(&close_hook, hook, __ATOMIC_RELEASE);
+}
 int drmSyncobjTransfer(int context,uint32_t dst,uint64_t dst_point,uint32_t src,uint64_t src_point,uint32_t flags){if(dst_point||src_point||flags)return result(ENOTSUP);return pie_drm_sync_merge(context,dst,&src,1);}
 int drmSyncobjHandleToFD(int context,uint32_t handle,int *fd){(void)context;(void)handle;if(fd)*fd=-1;return result(ENOTSUP);}
 int drmSyncobjFDToHandle(int context,int fd,uint32_t *handle){(void)context;(void)fd;(void)handle;return result(ENOTSUP);}
@@ -992,7 +1181,7 @@ int drmPrimeHandleToFD(int context,uint32_t handle,uint32_t flags,int *fd){(void
 int pie_drm_current_context(void)
 {
    pthread_mutex_lock(&gpu_lock);
-   int context = active_session ? CONTEXT_TOKEN : -1;
+   int context = active_session ? context_token : -1;
    pthread_mutex_unlock(&gpu_lock);
    return context;
 }

@@ -8,6 +8,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <IOSurface/IOSurfaceTimeline.h>
 #include <pie/gpud_gpu.h>
+#define PIE_DRM_JOB_POINTS 8
 int pie_drm_open(uint32_t driver);
 int pie_drm_current_context(void);
 int pie_drm_device_error(void);
@@ -23,4 +24,15 @@ void *pie_drm_map(int context,uint32_t handle,uint64_t length);
 int pie_drm_unmap(void *address,size_t length);
 int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uint64_t *address,uint64_t *size);
 int pie_drm_sync_merge(int context,uint32_t destination,const uint32_t *sources,uint32_t count);
+int pie_drm_sync_set_point(int context,uint32_t handle,IOSurfaceTimelineRef timeline,uint64_t value);
+int pie_drm_sync_get_points(int context,uint32_t handle,IOSurfaceTimelineRef *timelines,uint64_t *values,uint64_t *jobs,uint32_t capacity,uint32_t *count);
+void *pie_drm_session_acquire(int context);
+void pie_drm_session_release(void *session);
+int pie_drm_session_status(void *session);
+int pie_drm_session_job_status(void *session,uint64_t job);
+void pie_drm_session_fail(void *session);
+void pie_drm_fail_current(void);
+void pie_drm_set_close_hook(void (*hook)(void));
+struct pie_drm_fork_hooks { void (*prepare)(void), (*parent)(void), (*child)(void); };
+void pie_drm_set_fork_hooks(const struct pie_drm_fork_hooks *hooks);
 #endif

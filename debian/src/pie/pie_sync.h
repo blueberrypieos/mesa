@@ -15,4 +15,5 @@ int pie_sync_merge(struct pie_sync_pool *pool,uint32_t destination,const uint32_
 int pie_sync_set_point(struct pie_sync_pool *pool,uint32_t handle,IOSurfaceTimelineRef timeline,uint64_t value,uint64_t job);
 int pie_sync_get_inputs(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t count,struct pie_gpu_point *points,uint32_t capacity,uint32_t *point_count);
 void pie_sync_points_release(struct pie_gpu_point *points,uint32_t count);
+int pie_sync_get_points(struct pie_sync_pool *pool,uint32_t handle,struct pie_gpu_point *points,uint32_t capacity,uint32_t *count);
 #endif
