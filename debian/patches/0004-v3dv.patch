@@ -1,9 +1,10 @@
 Description: Use PIE GPU sessions and IOSurfaces in V3DV
  Report the negotiated allocation count and stop recording on device memory errors.
  Preserve the submit error through queue cleanup.
+ Carry queue wait dependencies through empty submissions.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-19
+Last-Update: 2026-12-20
 ---
 --- a/src/broadcom/vulkan/v3dv_bo.c
 +++ b/src/broadcom/vulkan/v3dv_bo.c
@@ -559,17 +560,18 @@ Last-Update: 2026-12-19
        }
 --- a/src/broadcom/vulkan/v3dv_queue.c
 +++ b/src/broadcom/vulkan/v3dv_queue.c
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,10 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-20: Preserve queue waits and the timestamp ioctl error. */
 +/* Modified 2026-12-19: Read the timestamp query submit error. */
 +/* Modified 2026-12-15: Preserve the submit error in queue diagnostics. */
 +/* Modified 2026-12-13: Use the PIE GPU service in V3DV. */
 
  #include "drm.h"
  #include "v3dv_device.h"
-@@ -29,6 +32,10 @@
+@@ -29,6 +33,10 @@
  #include "v3dv_tracepoints.h"
  #include "v3dv_version_dispatch.h"
  #include <xf86drm.h>
@@ -580,7 +582,7 @@ Last-Update: 2026-12-19
 
  #include "broadcom/clif/clif_dump.h"
  #include "broadcom/common/v3d_submit_util.h"
-@@ -38,8 +45,28 @@
+@@ -38,8 +46,28 @@
  #include "vulkan/vulkan_core.h"
  #include "vk_drm_syncobj.h"
 
@@ -609,7 +611,21 @@ Last-Update: 2026-12-19
  static void
  v3dv_clif_dump(struct v3dv_device *device,
                 struct v3dv_job *job,
-@@ -205,13 +232,13 @@
+@@ -111,6 +139,13 @@
+                                       V3DV_BARRIER_TRANSFER_BIT);
+    bool sync_cpu  = job->serialize & V3DV_BARRIER_CPU_BIT;
+
++#ifdef HAVE_PIE_GPU
++   sync_cl |= queue_sync == V3DV_QUEUE_CL;
++   sync_cpu |= queue_sync == V3DV_QUEUE_CPU;
++   sync_csd |= queue_sync == V3DV_QUEUE_CSD;
++   sync_tfu |= queue_sync == V3DV_QUEUE_TFU;
++#endif
++
+    /* first job waits */
+    for (uint32_t i = 0; i < n_syncs; i++)
+       handles[idx++] = vk_sync_as_drm_syncobj(sync_info->waits[i].sync)->syncobj;
+@@ -205,13 +240,13 @@
  }
 
  static VkResult
@@ -627,7 +643,7 @@ Last-Update: 2026-12-19
     assert(info->pool);
 
     assert(info->pool->query_type != VK_QUERY_TYPE_OCCLUSION);
-@@ -221,36 +248,36 @@
+@@ -221,36 +256,36 @@
     struct v3d_multisync ms = {0};
 
     uint32_t *syncs = (uint32_t *) malloc(sizeof(uint32_t) * info->count);
@@ -642,10 +658,10 @@ Last-Update: 2026-12-19
        submit.bo_handles = (uintptr_t)(void *)&info->pool->timestamp.bo->handle;
 
 -      struct drm_v3d_reset_timestamp_query reset = {0};
--
--      v3d_submit_ext_set(&reset.base, NULL, DRM_V3D_EXT_ID_CPU_RESET_TIMESTAMP_QUERY, 0);
 +      v3d_submit_ext_set(&reset_time.base, NULL, DRM_V3D_EXT_ID_CPU_RESET_TIMESTAMP_QUERY, 0);
 
+-      v3d_submit_ext_set(&reset.base, NULL, DRM_V3D_EXT_ID_CPU_RESET_TIMESTAMP_QUERY, 0);
+-
 -      reset.count = info->count;
 -      reset.offset = info->pool->queries[info->first].timestamp.offset;
 +      reset_time.count = info->count;
@@ -674,7 +690,7 @@ Last-Update: 2026-12-19
 
        struct vk_sync_wait waits[info->count];
        unsigned wait_count = 0;
-@@ -267,10 +294,14 @@
+@@ -267,10 +302,14 @@
           };
        }
 
@@ -691,7 +707,7 @@ Last-Update: 2026-12-19
 
        for (uint32_t i = 0; i < info->count; i++) {
           struct v3dv_query *query = &info->pool->queries[info->first + i];
-@@ -279,10 +310,10 @@
+@@ -279,10 +318,10 @@
           kperfmon_ids[i] = (uintptr_t)(void *)query->perf.kperfmon_ids;
        }
 
@@ -705,7 +721,7 @@ Last-Update: 2026-12-19
                          V3DV_QUEUE_CPU, V3DV_QUEUE_CPU, V3D_CPU)) {
           free(syncs);
           free(kperfmon_ids);
-@@ -308,8 +339,8 @@
+@@ -308,8 +347,8 @@
      * submitted work to complete before executing (which we accomplish by using
      * V3DV_BARRIER_ALL on them) and that includes reset jobs submitted to the CPU queue.
      */
@@ -716,7 +732,7 @@ Last-Update: 2026-12-19
 
     free(syncs);
     free(kperfmon_ids);
-@@ -318,12 +349,40 @@
+@@ -318,12 +357,40 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
@@ -758,7 +774,7 @@ Last-Update: 2026-12-19
  export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int *fd)
  {
     int err;
-@@ -359,9 +418,27 @@
+@@ -359,9 +426,27 @@
     return VK_SUCCESS;
  }
 
@@ -786,7 +802,7 @@ Last-Update: 2026-12-19
     MESA_TRACE_FUNC();
     VkResult result = VK_SUCCESS;
 
-@@ -410,6 +487,8 @@
+@@ -410,6 +495,8 @@
     mtx_unlock(&job->device->query_mutex);
 
     return result;
@@ -795,7 +811,7 @@ Last-Update: 2026-12-19
  }
 
  static VkResult
-@@ -428,6 +507,40 @@
+@@ -428,6 +515,40 @@
     assert(info->dst && info->dst->mem && info->dst->mem->bo);
     struct v3dv_bo *bo = info->dst->mem->bo;
 
@@ -836,7 +852,7 @@ Last-Update: 2026-12-19
     struct drm_v3d_submit_cpu submit = {0};
     struct v3d_multisync ms = {0};
 
-@@ -542,8 +655,8 @@
+@@ -542,8 +663,8 @@
     submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
     submit.extensions = (uintptr_t)(void *)&ms;
 
@@ -847,7 +863,7 @@ Last-Update: 2026-12-19
 
     free(kperfmon_ids);
     free(bo_handles);
-@@ -554,27 +667,33 @@
+@@ -554,27 +675,33 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
@@ -886,16 +902,32 @@ Last-Update: 2026-12-19
     for (uint32_t i = 0; i < info->count; i++) {
        assert(info->query + i < info->pool->query_count);
        struct v3dv_query *query = &info->pool->queries[info->query + i];
-@@ -601,6 +720,8 @@
-    int ret = v3d_submit_timestamp_query_ioctl(
-       device->pdevice->render_fd, info->pool->timestamp.bo->handle,
-       offsets, syncs, info->count, &ms.ext.base);
-+   if (ret)
-+      ret = errno ? errno : EIO;
+@@ -598,9 +725,21 @@
+       return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+
+-   int ret = v3d_submit_timestamp_query_ioctl(
+-      device->pdevice->render_fd, info->pool->timestamp.bo->handle,
+-      offsets, syncs, info->count, &ms.ext.base);
++   struct drm_v3d_timestamp_query timestamp = {
++      .count = info->count,
++      .offsets = (uintptr_t)offsets,
++      .syncs = (uintptr_t)syncs,
++   };
++   v3d_submit_ext_set(&timestamp.base, &ms.ext.base,
++                      DRM_V3D_EXT_ID_CPU_TIMESTAMP_QUERY, 0);
++   struct drm_v3d_submit_cpu submit = {
++      .bo_handle_count = 1,
++      .bo_handles = (uintptr_t)&info->pool->timestamp.bo->handle,
++      .flags = DRM_V3D_SUBMIT_EXTENSION,
++      .extensions = (uintptr_t)&timestamp,
++   };
++   int ret = submit_ioctl(device->pdevice->render_fd,
++                          DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
 
     free(offsets);
     free(syncs);
-@@ -609,12 +730,35 @@
+@@ -609,12 +748,35 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
 
     if (ret)
@@ -932,7 +964,7 @@ Last-Update: 2026-12-19
  handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
                              struct v3dv_job *job,
                              struct v3dv_submit_sync_info *sync_info)
-@@ -680,8 +824,8 @@
+@@ -680,8 +842,8 @@
     submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
     submit.extensions = (uintptr_t)(void *)&ms.ext;
 
@@ -943,7 +975,7 @@ Last-Update: 2026-12-19
 
     free(bo_handles);
     v3d_multisync_free(&ms);
-@@ -690,7 +834,7 @@
+@@ -690,7 +852,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CSD] = false;
 
     if (ret)
@@ -952,7 +984,7 @@ Last-Update: 2026-12-19
 
     return VK_SUCCESS;
  }
-@@ -824,15 +968,8 @@
+@@ -824,15 +986,8 @@
     submit.out_sync = 0;
 
     v3dv_clif_dump(device, job, &submit);
@@ -970,7 +1002,7 @@ Last-Update: 2026-12-19
 
     free(bo_handles);
     v3d_multisync_free(&ms);
-@@ -840,7 +977,7 @@
+@@ -840,7 +995,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CL] = false;
 
     if (ret)
@@ -979,7 +1011,7 @@ Last-Update: 2026-12-19
 
     return VK_SUCCESS;
  }
-@@ -870,14 +1007,14 @@
+@@ -870,14 +1025,14 @@
     job->tfu.in_sync = 0;
     job->tfu.out_sync = 0;
 
@@ -997,7 +1029,7 @@ Last-Update: 2026-12-19
 
     return VK_SUCCESS;
  }
-@@ -931,15 +1068,8 @@
+@@ -931,15 +1086,8 @@
     device->last_perfmon_id = submit->perfmon_id;
     mtx_unlock(&device->queue_mutex);
 
@@ -1015,7 +1047,7 @@ Last-Update: 2026-12-19
 
     free(bo_handles);
 
-@@ -947,7 +1077,7 @@
+@@ -947,7 +1095,7 @@
     queue->last_job_syncs.first[V3DV_QUEUE_CSD] = false;
 
     if (ret)
@@ -1024,7 +1056,7 @@ Last-Update: 2026-12-19
 
     return VK_SUCCESS;
  }
-@@ -1052,6 +1182,9 @@
+@@ -1052,6 +1200,9 @@
                      uint32_t src_count,
                      uint32_t dst_syncobj)
  {
@@ -1034,7 +1066,7 @@ Last-Update: 2026-12-19
     int drm_fd = device->pdevice->render_fd;
     int accum_fd = -1;
 
-@@ -1094,6 +1227,8 @@
+@@ -1094,6 +1245,8 @@
     if (accum_fd != -1)
        close(accum_fd);
     return VK_ERROR_DEVICE_LOST;
@@ -1043,6 +1075,27 @@ Last-Update: 2026-12-19
  }
 
  VkResult
+@@ -1207,6 +1360,20 @@
+    u_trace_context_process(&queue->device->utrace.utrace_ctx, false /* eof */);
+    mtx_unlock(&queue->device->utrace.process_mutex);
+
++#ifdef HAVE_PIE_GPU
++   if (!has_jobs && submit->wait_count) {
++      uint32_t sources[1 + submit->wait_count];
++      for (uint32_t i = 0; i < submit->wait_count; i++)
++         sources[1 + i] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
++      for (unsigned i = 0; i < V3DV_QUEUE_COUNT; i++) {
++         sources[0] = queue->last_job_syncs.syncs[i];
++         result = merge_syncobjs(queue->device, sources, 1 + submit->wait_count, sources[0]);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++   }
++#endif
++
+    /* Handle signaling now */
+    if (submit->signal_count > 0) {
+       /* We need to signal after all work (including wait dependencies)
 --- a/src/broadcom/vulkan/v3dv_wsi.c
 +++ b/src/broadcom/vulkan/v3dv_wsi.c
 @@ -22,6 +22,7 @@

@@ -720,6 +720,10 @@ chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
       }
    }
 done:
+   if (result == VK_ERROR_DEVICE_LOST) {
+      chain->status = result;
+      pthread_cond_signal(&chain->work);
+   }
    pthread_mutex_unlock(&surface->lock);
    return result;
 }

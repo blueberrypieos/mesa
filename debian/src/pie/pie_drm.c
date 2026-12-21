@@ -65,6 +65,7 @@ static struct context device;
 static struct pie_gpu_point bo_jobs[GPUD_GPU_MAX_JOBS];
 static struct {
    unsigned count, timeline_refs;
+   bool output_failed;
    uint16_t slots[GPUD_GPU_MAX_BOS + 4];
 } job_bos[GPUD_GPU_MAX_JOBS];
 _Static_assert(GPUD_GPU_MAX_JOBS==64,"BO job mask capacity");
@@ -241,14 +242,17 @@ static int retire_bo_jobs(uint64_t deadline_ns)
       int status=pie_gpu_job_status(active_session->gpu,point->job);
       if(status&&status!=EAGAIN)return status;
       if (status) continue;
-      status = pie_gpu_point_status(active_session->gpu, point, false);
-      if (status == EAGAIN) continue;
-      if (status) return status;
+      if (!job_bos[i].output_failed) {
+         status = pie_gpu_point_status(active_session->gpu, point, false);
+         if (status == EAGAIN) continue;
+         if (status) return status;
+      }
       error = release_queries(i, deadline_ns);
       if (error) return error;
       for (unsigned j = 0; j < job_bos[i].count; j++)
          device.bos.records[job_bos[i].slots[j]].pending_jobs &= ~(1ULL << i);
       job_bos[i].count = job_bos[i].timeline_refs = 0;
+      job_bos[i].output_failed = false;
       device.retired_jobs++;
       CFRelease(point->timeline);memset(point,0,sizeof(*point));
    }
@@ -273,7 +277,7 @@ static int reserve_bo_job(unsigned *slot, unsigned refs, uint64_t deadline_ns)
 struct submit_wait {
    struct drm_session *session;
    uint64_t retired, completed, deadline_ns, probe_ns, backoff_ns;
-   bool unlocked;
+   bool unlocked, output_failed;
 };
 static int renew_submit_wait(struct submit_wait *wait, uint64_t retired, uint64_t *now)
 {
@@ -421,7 +425,12 @@ int pie_drm_close(int context)
    free(device.bos.records);
    free(device.bos.saved);
    memset(job_bos, 0, sizeof(job_bos));
-   for(unsigned i=0;i<GPUD_GPU_MAX_JOBS;i++)if(bo_jobs[i].timeline)CFRelease(bo_jobs[i].timeline);
+   for (unsigned i = 0; i < GPUD_GPU_MAX_JOBS; i++) {
+      if (!bo_jobs[i].timeline)
+         continue;
+      IOSurfaceTimelineFail(bo_jobs[i].timeline, bo_jobs[i].value);
+      CFRelease(bo_jobs[i].timeline);
+   }
    memset(bo_jobs,0,sizeof(bo_jobs));
    memset(&device, 0, sizeof(device));
    pie_gpu_shutdown(session->gpu);
@@ -706,6 +715,10 @@ static int submit(struct submission *submission, struct submit_wait *wait)
       for(unsigned i=0;i<submission->output_count&&!error;i++)error=pie_sync_set_point(sync,submission->outputs[i],output.timeline,1,output.job);
       for(unsigned i=0;i<submission->signal_count&&!error;i++)error=pie_sync_set_point(sync,submission->query_signals[i],output.timeline,1,output.job);
       if(!error&&submission->reset_count)error=pie_sync_reset(sync,submission->query_resets,submission->reset_count);
+      if (error && !IOSurfaceTimelineFail(output.timeline, output.value)) {
+         job_bos[job_slot].output_failed = true;
+         wait->output_failed = true;
+      }
    }
    pie_sync_points_release(inputs,input_count);return error;
 }
@@ -970,6 +983,8 @@ static int ioctl_locked(unsigned long command, void *argument, struct submit_wai
        (!pan && (command == DRM_IOCTL_V3D_SUBMIT_CL || command == DRM_IOCTL_V3D_SUBMIT_TFU ||
                  command == DRM_IOCTL_V3D_SUBMIT_CSD || command == DRM_IOCTL_V3D_SUBMIT_CPU))) {
       int error = pan ? panfrost_submit(argument, wait) : v3d_submit(command, argument, wait);
+      if (wait->output_failed)
+         return error;
       return pie_gpu_submit_result(gpu, error);
    }
    if(pan&&command==DRM_IOCTL_PANFROST_SET_LABEL_BO){struct drm_panfrost_set_label_bo *label=argument;return find_bo(label->handle)?0:ENOENT;}

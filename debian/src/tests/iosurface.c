@@ -1039,11 +1039,24 @@ test_publish_at_destroy(void)
    printf("Producers that waited on a driver semaphore and destroyed the device published their points\n");
 }
 
+static bool
+failed_notification(const mach_msg_header_t *message, size_t size, IOSurfaceTimelineID expected)
+{
+   IOSurfaceTimelineID id;
+   uint64_t value, cookie;
+   kern_return_t result;
+   return IOSurfaceTimelinePIEParseNotification(message, size, &id, &value, &cookie, &result) &&
+          id == expected && value == 1 && cookie == 42 && result == kIOReturnAborted;
+}
+
 static void
 test_dead_producer(void)
 {
    IOSurfaceTimelineRef gate = IOSurfaceTimelineCreate(0), produced = IOSurfaceTimelineCreate(0);
    CHECK(gate && produced);
+   mach_port_t wake;
+   CHECK(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &wake) == KERN_SUCCESS);
+   CHECK(IOSurfaceTimelineNotify(produced, 1, wake, 42) == KERN_SUCCESS);
    mach_port_t ports[2] = { IOSurfaceTimelineCreateMachPort(gate),
                             IOSurfaceTimelineCreateMachPort(produced) };
    CHECK(MACH_PORT_VALID(ports[0]) && MACH_PORT_VALID(ports[1]));
@@ -1056,13 +1069,20 @@ test_dead_producer(void)
    mach_port_deallocate(mach_task_self(), ports[1]);
    int status;
    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
-   CHECK(is_pending(produced, 1));
+   CHECK(IOSurfaceTimelineWait(produced, 1, 0, timeout) == kIOReturnAborted);
+   union {
+      mach_msg_header_t header;
+      unsigned char bytes[kIOSurfaceTimelineNotificationSize];
+   } message;
+   CHECK(mach_msg(&message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+                  sizeof(message), wake, 10000, MACH_PORT_NULL) == KERN_SUCCESS);
+   CHECK(failed_notification(&message.header, sizeof(message), IOSurfaceTimelineGetID(produced)));
+   CHECK(mach_port_mod_refs(mach_task_self(), wake, MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS);
    CHECK(IOSurfaceTimelineSignal(gate, 1) == KERN_SUCCESS);
-   usleep(500000);
-   CHECK(IOSurfaceTimelineGetValue(produced) == 0);
+   CHECK(IOSurfaceTimelineWait(produced, 1, 0, 0) == kIOReturnAborted);
    CFRelease(gate);
    CFRelease(produced);
-   printf("A producer that exited before its work ran left its point pending and unsignalled\n");
+   printf("The producer's pending point failed when it exited\n");
 }
 
 static void

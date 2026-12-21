@@ -18,16 +18,31 @@ struct pie_promise {
    IOSurfaceTimelineRef timeline;
    uint64_t value;
    bool queued;
+   struct vk_device *device;
+   uint64_t fail_after;
+   bool ready;
+   uint64_t batch;
+};
+
+struct pie_signal {
+   IOSurfaceTimelineRef timeline;
+   uint64_t value;
+};
+
+struct pie_failure {
+   IOSurfaceTimelineRef timeline;
+   uint64_t value;
 };
 
 struct pie_completion {
    struct pie_completion *next;
    void *session;
+   struct vk_device *device;
    bool failed;
    uint32_t job_count, signal_count;
    IOSurfaceTimelineRef jobs[PIE_DRM_JOB_POINTS];
    uint64_t job_values[PIE_DRM_JOB_POINTS], job_ids[PIE_DRM_JOB_POINTS];
-   struct pie_promise signals[];
+   struct pie_signal signals[];
 };
 
 enum pie_completion_state { COMPLETION_PENDING, COMPLETION_DONE, COMPLETION_FAILED };
@@ -35,6 +50,10 @@ enum pie_completion_state { COMPLETION_PENDING, COMPLETION_DONE, COMPLETION_FAIL
 static pthread_mutex_t promise_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pie_promise *promises;
 static uint32_t promise_count, promise_capacity;
+static uint64_t promise_batch;
+static struct pie_failure *failures;
+static uint32_t failure_count, failure_capacity;
+static struct pie_vk_sync *sync_handles;
 
 static pthread_mutex_t completion_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t completion_added = PTHREAD_COND_INITIALIZER;
@@ -57,6 +76,16 @@ pie_timeline(struct vk_sync *sync)
    return ((struct pie_vk_sync *)sync)->timeline;
 }
 
+void
+pie_vk_sync_track(struct vk_sync *sync)
+{
+   struct pie_vk_sync *handle = (struct pie_vk_sync *)sync;
+   pthread_mutex_lock(&promise_lock);
+   handle->next = sync_handles;
+   sync_handles = handle;
+   pthread_mutex_unlock(&promise_lock);
+}
+
 static void
 fork_child(void)
 {
@@ -66,6 +95,9 @@ fork_child(void)
    completion_done = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
    promises = NULL;
    promise_count = promise_capacity = 0;
+   promise_batch = 0;
+   failures = NULL;
+   failure_count = failure_capacity = 0;
    completions = NULL;
    completion_wake = NULL;
    completion_wake_value = 0;
@@ -177,29 +209,112 @@ promised_here(IOSurfaceTimelineRef timeline, uint64_t value, bool queued)
 {
    IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
    for (uint32_t i = 0; i < promise_count; i++) {
-      if (promises[i].queued == queued && promises[i].value >= value &&
+      if (((promises[i].queued == queued && promises[i].value >= value) ||
+           (!queued && promises[i].fail_after && promises[i].fail_after >= value)) &&
           IOSurfaceTimelineGetID(promises[i].timeline) == id)
          return true;
    }
    return false;
 }
 
-static bool
-promise_drop(IOSurfaceTimelineRef timeline, uint64_t value, bool queued_too)
+static void
+prune_failures_locked(IOSurfaceTimelineRef finished)
+{
+   for (uint32_t i = 0; i < failure_count;) {
+      struct pie_failure *f = &failures[i];
+      if ((finished && IOSurfaceTimelineGetID(f->timeline) == IOSurfaceTimelineGetID(finished)) ||
+          IOSurfaceTimelineGetReachedValue(f->timeline) >= f->value) {
+         CFRelease(f->timeline);
+         *f = failures[--failure_count];
+         continue;
+      }
+      i++;
+   }
+}
+
+static void
+prune_failures(void)
 {
    pthread_mutex_lock(&promise_lock);
-   bool found = false;
+   prune_failures_locked(NULL);
+   pthread_mutex_unlock(&promise_lock);
+}
+
+static bool
+failure_pending_locked(IOSurfaceTimelineRef timeline, uint64_t value)
+{
+   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
    for (uint32_t i = 0; i < promise_count; i++) {
-      if (promises[i].timeline == timeline && promises[i].value == value &&
-          (queued_too || !promises[i].queued)) {
-         CFRelease(promises[i].timeline);
-         promises[i] = promises[--promise_count];
-         found = true;
-         break;
+      const struct pie_promise *p = &promises[i];
+      if (p->value < value && value <= p->fail_after && IOSurfaceTimelineGetID(p->timeline) == id)
+         return true;
+   }
+   prune_failures_locked(NULL);
+   for (uint32_t i = 0; i < failure_count; i++) {
+      if (value <= failures[i].value && IOSurfaceTimelineGetID(failures[i].timeline) == id)
+         return true;
+   }
+   return false;
+}
+
+static void
+note_failure_locked(IOSurfaceTimelineRef timeline, uint64_t value)
+{
+   if (IOSurfaceTimelineGetReachedValue(timeline) >= value)
+      return;
+   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
+   for (uint32_t i = 0; i < failure_count; i++) {
+      if (IOSurfaceTimelineGetID(failures[i].timeline) == id) {
+         failures[i].value = MAX2(failures[i].value, value);
+         return;
       }
    }
-   pthread_mutex_unlock(&promise_lock);
-   return found;
+   if (failure_count == failure_capacity) {
+      uint32_t capacity = failure_capacity ? failure_capacity * 2 : 8;
+      struct pie_failure *grown = capacity > failure_capacity ?
+         realloc(failures, capacity * sizeof(*grown)) : NULL;
+      if (!grown)
+         return;
+      failures = grown;
+      failure_capacity = capacity;
+   }
+   failures[failure_count++] = (struct pie_failure) {
+      (IOSurfaceTimelineRef)CFRetain(timeline), value,
+   };
+}
+
+enum pie_reservation {
+   PIE_RESERVED, PIE_RESERVE_SKIP, PIE_RESERVE_FAILED, PIE_RESERVE_UNSUPPORTED,
+   PIE_RESERVE_LOST,
+};
+
+static enum pie_reservation
+reserve_locked(struct vk_device *device, IOSurfaceTimelineRef timeline, uint64_t value)
+{
+   for (unsigned attempt = 1;; attempt += attempt < 64) {
+      uint64_t reached, pending;
+      if (IOSurfaceTimelinePIEGetValues(timeline, &reached, &pending, NULL) != KERN_SUCCESS)
+         return PIE_RESERVE_FAILED;
+      if (reached >= value)
+         return IOSurfaceTimelineWait(timeline, value, 0, 0) == KERN_SUCCESS ?
+                PIE_RESERVE_SKIP : PIE_RESERVE_FAILED;
+      if (failure_pending_locked(timeline, value))
+         return PIE_RESERVE_SKIP;
+      kern_return_t kr = IOSurfaceTimelinePIEReserve(timeline, pending, reached, value);
+      if (kr == kIOReturnUnsupported)
+         return PIE_RESERVE_UNSUPPORTED;
+      if (kr != kIOReturnBusy)
+         return kr == KERN_SUCCESS ? PIE_RESERVED : PIE_RESERVE_FAILED;
+      if (attempt < 64)
+         continue;
+      pthread_mutex_unlock(&promise_lock);
+      kr = IOSurfaceTimelineWait(timeline, reached + 1, 0, 1000000ull);
+      pthread_mutex_lock(&promise_lock);
+      if (vk_device_is_lost_no_report(device) || pie_drm_device_error())
+         return PIE_RESERVE_LOST;
+      if (kr != KERN_SUCCESS && kr != kIOReturnTimeout && kr != kIOReturnAborted)
+         return PIE_RESERVE_FAILED;
+   }
 }
 
 static void
@@ -216,12 +331,142 @@ promise_mark_queued(IOSurfaceTimelineRef timeline, uint64_t value)
    pthread_mutex_unlock(&promise_lock);
 }
 
+static bool
+resolve_point(IOSurfaceTimelineRef timeline, uint64_t value, bool succeeded)
+{
+   if (succeeded) {
+      kern_return_t kr = IOSurfaceTimelineSignal(timeline, value);
+      if (IOSurfaceTimelineWait(timeline, value, 0, 0) == KERN_SUCCESS)
+         return true;
+      fprintf(stderr, "Mesa PIE: IOSurfaceTimeline %u signal to %llu failed, result=%#x\n",
+              IOSurfaceTimelineGetID(timeline), (unsigned long long)value, kr);
+   }
+   if (IOSurfaceTimelineFail(timeline, value) != KERN_SUCCESS) {
+      fprintf(stderr, "Mesa PIE: IOSurfaceTimeline %u failure at %llu could not be recorded\n",
+              IOSurfaceTimelineGetID(timeline), (unsigned long long)value);
+      return false;
+   }
+   note_failure_locked(timeline, value);
+   return !succeeded;
+}
+
+static bool
+fail_locked(IOSurfaceTimelineRef timeline, uint64_t value)
+{
+   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
+   struct pie_promise *before = NULL;
+   for (uint32_t i = 0; i < promise_count; i++) {
+      struct pie_promise *p = &promises[i];
+      if (p->value < value && (!before || p->value > before->value) &&
+          IOSurfaceTimelineGetID(p->timeline) == id)
+         before = p;
+   }
+   if (!before)
+      return resolve_point(timeline, value, false);
+   if (value > before->fail_after) {
+      before->fail_after = value;
+      if (IOSurfaceTimelineAddPending(timeline, value) != KERN_SUCCESS)
+         fprintf(stderr, "Mesa PIE: IOSurfaceTimeline %u deferred failure at %llu remains local\n",
+                 id, (unsigned long long)value);
+   }
+   return true;
+}
+
+static bool
+finish_promise_locked(uint32_t index, bool succeeded)
+{
+   struct pie_promise *p = &promises[index];
+   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(p->timeline);
+   bool ok = true;
+   if (succeeded && !vk_device_is_lost_no_report(p->device)) {
+      p->ready = true;
+      p->queued = true;
+   } else {
+      struct pie_promise cancelled = *p;
+      *p = promises[--promise_count];
+      ok = fail_locked(cancelled.timeline, cancelled.value);
+      if (cancelled.fail_after && !fail_locked(cancelled.timeline, cancelled.fail_after))
+         ok = false;
+      CFRelease(cancelled.timeline);
+   }
+
+   for (;;) {
+      struct pie_promise *first = NULL;
+      for (uint32_t i = 0; i < promise_count; i++) {
+         p = &promises[i];
+         if ((!first || p->value < first->value) && IOSurfaceTimelineGetID(p->timeline) == id)
+            first = p;
+      }
+      if (!first || !first->ready)
+         return ok;
+      struct pie_promise done = *first;
+      *first = promises[--promise_count];
+      bool publish = ok && !vk_device_is_lost_no_report(done.device);
+      if (!resolve_point(done.timeline, done.value, publish) &&
+          !vk_device_is_lost_no_report(done.device))
+         ok = false;
+      if (done.fail_after && !fail_locked(done.timeline, done.fail_after))
+         ok = false;
+      CFRelease(done.timeline);
+   }
+}
+
+enum pie_resolution { PIE_SIGNAL, PIE_FAIL, PIE_RELEASE, PIE_REJECT };
+
+static bool
+finish_promise(IOSurfaceTimelineRef timeline, uint64_t value, enum pie_resolution action)
+{
+   bool ok = true;
+   pthread_mutex_lock(&promise_lock);
+   uint32_t i;
+   for (i = 0; i < promise_count; i++) {
+      if (promises[i].value == value && (action != PIE_RELEASE || !promises[i].queued) &&
+          (promises[i].timeline == timeline ||
+           (action == PIE_REJECT &&
+            IOSurfaceTimelineGetID(promises[i].timeline) == IOSurfaceTimelineGetID(timeline))))
+         break;
+   }
+   if (i < promise_count)
+      ok = finish_promise_locked(i, action == PIE_SIGNAL);
+   else if (action == PIE_REJECT)
+      ok = fail_locked(timeline, value);
+   prune_failures_locked(NULL);
+   pthread_mutex_unlock(&promise_lock);
+   return ok;
+}
+
+void
+pie_vk_sync_fail(struct vk_sync *sync, uint64_t value)
+{
+   if (sync->type == &pie_vk_sync_type &&
+       !finish_promise(pie_timeline(sync), value, PIE_REJECT))
+      pie_drm_fail_current();
+}
+
 static VkResult
 signal_state(struct vk_device *device)
 {
+   if (vk_device_is_lost_no_report(device))
+      return VK_ERROR_DEVICE_LOST;
    if (pie_drm_device_error())
       return vk_device_set_lost(device, "GPU session failed or an IOSurfaceTimeline signal failed");
    return VK_SUCCESS;
+}
+
+static bool
+grow_promises_locked(void)
+{
+   if (promise_count < promise_capacity)
+      return true;
+   uint32_t capacity = promise_capacity ? promise_capacity * 2 : 16;
+   if (capacity <= promise_capacity || SIZE_MAX / capacity < sizeof(*promises))
+      return false;
+   struct pie_promise *grown = realloc(promises, capacity * sizeof(*grown));
+   if (!grown)
+      return false;
+   promises = grown;
+   promise_capacity = capacity;
+   return true;
 }
 
 VkResult
@@ -230,51 +475,72 @@ pie_vk_sync_promise(struct vk_device *device, const struct vk_sync_signal *signa
    install_hooks();
    VkResult result = signal_state(device);
    if (result != VK_SUCCESS)
-      return result;
+      goto fail;
    uint32_t needed = 0;
    for (uint32_t i = 0; i < count; i++)
       needed += signals[i].sync->type == &pie_vk_sync_type;
    if (!needed)
       return VK_SUCCESS;
    pthread_mutex_lock(&promise_lock);
-   if (needed > promise_capacity - promise_count) {
-      if (needed > UINT32_MAX / 2 - promise_count) {
-         pthread_mutex_unlock(&promise_lock);
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      uint32_t capacity = promise_capacity ? promise_capacity : 16;
-      while (capacity < promise_count + needed)
-         capacity *= 2;
-      struct pie_promise *grown = realloc(promises, capacity * sizeof(*grown));
-      if (!grown) {
-         pthread_mutex_unlock(&promise_lock);
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      promises = grown;
-      promise_capacity = capacity;
-   }
+   const uint64_t batch = ++promise_batch;
    for (uint32_t i = 0; i < count; i++) {
       if (signals[i].sync->type != &pie_vk_sync_type)
          continue;
       IOSurfaceTimelineRef timeline = pie_timeline(signals[i].sync);
-      if (IOSurfaceTimelineAddPending(timeline, signals[i].signal_value) != KERN_SUCCESS) {
-         result = VK_ERROR_DEVICE_LOST;
-         break;
+      uint64_t value = signals[i].signal_value;
+      enum pie_reservation reservation = reserve_locked(device, timeline, value);
+      if (reservation == PIE_RESERVE_SKIP)
+         continue;
+      bool oom = reservation == PIE_RESERVED && !grow_promises_locked();
+      if (reservation != PIE_RESERVED || oom) {
+         bool ok = !oom || fail_locked(timeline, value);
+         for (uint32_t j = 0; j < promise_count;) {
+            if (promises[j].batch != batch) {
+               j++;
+               continue;
+            }
+            if (!finish_promise_locked(j, false))
+               ok = false;
+            j = 0;
+         }
+         pthread_mutex_unlock(&promise_lock);
+         if (!ok)
+            pie_drm_fail_current();
+         if (oom) {
+            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto fail;
+         }
+         if (reservation == PIE_RESERVE_LOST) {
+            result = signal_state(device);
+            return result != VK_SUCCESS ? result : VK_ERROR_DEVICE_LOST;
+         }
+         if (reservation == PIE_RESERVE_UNSUPPORTED)
+            return vk_device_set_lost(device, "The loaded IOSurface kernel extension lacks timeline "
+                                              "reservation; reboot to load pieosurface 4");
+         result = vk_device_set_lost(device, "IOSurfaceTimeline pending point failed");
+         goto fail;
       }
       promises[promise_count++] = (struct pie_promise) {
-         (IOSurfaceTimelineRef)CFRetain(timeline), signals[i].signal_value, false,
+         .timeline = (IOSurfaceTimelineRef)CFRetain(timeline),
+         .value = value,
+         .device = device,
+         .batch = batch,
       };
    }
    pthread_mutex_unlock(&promise_lock);
-   if (result != VK_SUCCESS)
-      return vk_device_set_lost(device, "IOSurfaceTimeline pending point failed");
    return VK_SUCCESS;
+
+fail:
+   for (uint32_t i = 0; i < count; i++)
+      pie_vk_sync_fail(signals[i].sync, signals[i].signal_value);
+   return result;
 }
 
 void
 pie_vk_sync_release(struct vk_sync *sync, uint64_t value)
 {
-   promise_drop(pie_timeline(sync), value, false);
+   if (!finish_promise(pie_timeline(sync), value, PIE_RELEASE))
+      pie_drm_fail_current();
 }
 
 static VkResult
@@ -289,7 +555,12 @@ wait_promises_queued(struct vk_device *device, uint32_t count,
          bool blocked = promised_here(timeline, value, false) &&
                         !promised_here(timeline, value, true);
          pthread_mutex_unlock(&promise_lock);
-         if (!blocked || IOSurfaceTimelineGetValue(timeline) >= value)
+         kern_return_t state = IOSurfaceTimelineWait(timeline, value, 0, 0);
+         if (state == KERN_SUCCESS)
+            break;
+         if (state != kIOReturnTimeout)
+            return vk_device_set_lost(device, "IOSurfaceTimeline input failed");
+         if (!blocked)
             break;
          if (vk_device_is_lost_no_report(device) || pie_drm_device_error())
             return VK_ERROR_DEVICE_LOST;
@@ -310,20 +581,29 @@ completion_state(struct pie_completion *completion)
 {
    if (pie_drm_session_status(completion->session))
       return COMPLETION_FAILED;
-   while (completion->job_count) {
-      const uint32_t last = completion->job_count - 1;
-      kern_return_t kr = IOSurfaceTimelineWait(completion->jobs[last],
-                                               completion->job_values[last], 0, 0);
-      if (kr != KERN_SUCCESS)
-         return COMPLETION_PENDING;
-      int status = pie_drm_session_job_status(completion->session, completion->job_ids[last]);
+   if (vk_device_is_lost_no_report(completion->device))
+      return COMPLETION_FAILED;
+   for (uint32_t i = completion->job_count; i-- > 0;) {
+      kern_return_t kr = IOSurfaceTimelineWait(completion->jobs[i],
+                                               completion->job_values[i], 0, 0);
+      if (kr == kIOReturnTimeout)
+         continue;
+      int status = kr == KERN_SUCCESS ?
+         pie_drm_session_job_status(completion->session, completion->job_ids[i]) : EIO;
       if (status == EAGAIN)
-         return COMPLETION_PENDING;
-      if (status)
+         continue;
+      if (status) {
+         pie_drm_session_fail(completion->session);
          return COMPLETION_FAILED;
-      CFRelease(completion->jobs[last]);
-      completion->job_count = last;
+      }
+      CFRelease(completion->jobs[i]);
+      uint32_t last = --completion->job_count;
+      completion->jobs[i] = completion->jobs[last];
+      completion->job_values[i] = completion->job_values[last];
+      completion->job_ids[i] = completion->job_ids[last];
    }
+   if (completion->job_count)
+      return COMPLETION_PENDING;
    return COMPLETION_DONE;
 }
 
@@ -331,14 +611,12 @@ static void
 completion_finish(struct pie_completion *completion, bool succeeded)
 {
    for (uint32_t i = 0; i < completion->signal_count; i++) {
-      struct pie_promise *signal = &completion->signals[i];
-      if (succeeded && IOSurfaceTimelineSignal(signal->timeline, signal->value) != KERN_SUCCESS &&
-          IOSurfaceTimelineGetValue(signal->timeline) < signal->value) {
-         fprintf(stderr, "Mesa PIE: IOSurfaceTimeline %u signal to %llu failed\n",
-                 IOSurfaceTimelineGetID(signal->timeline), (unsigned long long)signal->value);
+      struct pie_signal *signal = &completion->signals[i];
+      if (!finish_promise(signal->timeline, signal->value, succeeded ? PIE_SIGNAL : PIE_FAIL) &&
+          !vk_device_is_lost_no_report(completion->device)) {
          pie_drm_session_fail(completion->session);
+         succeeded = false;
       }
-      promise_drop(signal->timeline, signal->value, true);
       CFRelease(signal->timeline);
    }
    for (uint32_t i = 0; i < completion->job_count; i++)
@@ -388,13 +666,50 @@ finish_batch_locked(struct pie_completion *finished)
    op_end_locked(&op);
 }
 
+void
+pie_vk_sync_fail_device(struct vk_device *device)
+{
+   pthread_mutex_lock(&completion_lock);
+   struct pie_completion *failed = NULL;
+   for (struct pie_completion **link = &completions; *link;) {
+      struct pie_completion *completion = *link;
+      if (completion->device != device) {
+         link = &completion->next;
+         continue;
+      }
+      *link = completion->next;
+      completion->failed = true;
+      completion->next = failed;
+      failed = completion;
+   }
+   if (failed)
+      finish_batch_locked(failed);
+   pthread_mutex_unlock(&completion_lock);
+
+   bool ok = true;
+   pthread_mutex_lock(&promise_lock);
+   for (uint32_t i = 0; i < promise_count;) {
+      if (promises[i].device != device) {
+         i++;
+         continue;
+      }
+      if (!finish_promise_locked(i, false))
+         ok = false;
+      i = 0;
+   }
+   pthread_mutex_unlock(&promise_lock);
+   if (!ok && !vk_device_is_lost_no_report(device))
+      pie_drm_fail_current();
+}
+
 static bool
 waiting_for_job_status(void)
 {
    for (struct pie_completion *completion = completions; completion;
         completion = completion->next) {
       const uint32_t last = completion->job_count - 1;
-      if (IOSurfaceTimelineGetValue(completion->jobs[last]) >= completion->job_values[last])
+      if (IOSurfaceTimelineWait(completion->jobs[last], completion->job_values[last],
+                                0, 0) != kIOReturnTimeout)
          return true;
    }
    return false;
@@ -435,6 +750,7 @@ settle_finished(struct vk_device *device)
    pthread_mutex_lock(&completion_lock);
    settle_locked(NULL, 0, false);
    pthread_mutex_unlock(&completion_lock);
+   prune_failures();
    return signal_state(device);
 }
 
@@ -476,7 +792,8 @@ completion_main(void *data)
       for (struct pie_completion *completion = completions;
            completion && count < 63; completion = completion->next) {
          const uint32_t last = completion->job_count - 1;
-         if (IOSurfaceTimelineGetValue(completion->jobs[last]) >= completion->job_values[last]) {
+         if (IOSurfaceTimelineWait(completion->jobs[last], completion->job_values[last],
+                                   0, 0) != kIOReturnTimeout) {
             reached = true;
             continue;
          }
@@ -494,7 +811,7 @@ completion_main(void *data)
          idle_status_waits = 0;
       }
       kern_return_t kr = IOSurfaceTimelineWaitMultiple(timelines, values, count, 0, timeout, NULL);
-      if (kr != KERN_SUCCESS && kr != kIOReturnTimeout)
+      if (kr != KERN_SUCCESS && kr != kIOReturnTimeout && kr != kIOReturnAborted)
          nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
       for (uint32_t i = 0; i < count; i++)
          CFRelease(timelines[i]);
@@ -536,10 +853,8 @@ finish_now(const struct vk_sync_signal *signals, uint32_t count, bool succeeded)
          continue;
       IOSurfaceTimelineRef timeline = pie_timeline(signals[i].sync);
       const uint64_t value = signals[i].signal_value;
-      if (succeeded && IOSurfaceTimelineSignal(timeline, value) != KERN_SUCCESS &&
-          IOSurfaceTimelineGetValue(timeline) < value)
+      if (!finish_promise(timeline, value, succeeded && !failed ? PIE_SIGNAL : PIE_FAIL))
          failed = true;
-      promise_drop(timeline, value, true);
    }
    return !failed;
 }
@@ -577,16 +892,19 @@ pie_vk_sync_signal_after(struct vk_device *device, struct vk_sync *done,
        pie_drm_sync_get_points(context, syncobj->syncobj, completion->jobs,
                                completion->job_values, completion->job_ids, PIE_DRM_JOB_POINTS,
                                &completion->job_count) == 0) {
+      completion->device = device;
       for (uint32_t i = 0; i < count; i++) {
          if (signals[i].sync->type != &pie_vk_sync_type)
             continue;
-         completion->signals[completion->signal_count++] = (struct pie_promise) {
-            (IOSurfaceTimelineRef)CFRetain(pie_timeline(signals[i].sync)),
-            signals[i].signal_value, true,
+         completion->signals[completion->signal_count++] = (struct pie_signal) {
+            .timeline = (IOSurfaceTimelineRef)CFRetain(pie_timeline(signals[i].sync)),
+            .value = signals[i].signal_value,
          };
       }
       pthread_mutex_lock(&completion_lock);
       enum pie_completion_state state = completion_state(completion);
+      for (uint32_t i = 0; i < completion->signal_count; i++)
+         promise_mark_queued(completion->signals[i].timeline, completion->signals[i].value);
       bool queued = state == COMPLETION_PENDING && start_completions();
       if (queued) {
          struct pie_completion **tail = &completions;
@@ -598,10 +916,6 @@ pie_vk_sync_signal_after(struct vk_device *device, struct vk_sync *done,
          op_end_locked(op);
       }
       pthread_mutex_unlock(&completion_lock);
-      for (uint32_t i = 0; i < count; i++) {
-         if (signals[i].sync->type == &pie_vk_sync_type)
-            promise_mark_queued(pie_timeline(signals[i].sync), signals[i].signal_value);
-      }
       if (queued)
          return VK_SUCCESS;
       VkResult finished = finish_registered(device, done, completion, state);
@@ -617,9 +931,11 @@ pie_vk_sync_signal_after(struct vk_device *device, struct vk_sync *done,
    }
 
    VkResult result = vk_sync_wait(device, done, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-   const bool succeeded = result == VK_SUCCESS && !pie_drm_device_error();
+   const bool succeeded = result == VK_SUCCESS && !pie_drm_device_error() &&
+                          !vk_device_is_lost_no_report(device);
    if (!finish_now(signals, count, succeeded)) {
-      pie_drm_fail_current();
+      if (!vk_device_is_lost_no_report(device))
+         pie_drm_fail_current();
       result = vk_device_set_lost(device, "IOSurfaceTimeline signal after GPU completion failed");
    } else if (result == VK_SUCCESS && !succeeded) {
       result = vk_device_set_lost(device, "GPU work for an IOSurfaceTimeline failed");
@@ -637,6 +953,9 @@ pie_vk_sync_import_wait(struct vk_device *device, struct vk_sync *point,
    struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(point);
    if (!syncobj)
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (IOSurfaceTimelineWait(pie_timeline(sync), value, kIOSurfaceTimelineWaitPending, 0)
+       != KERN_SUCCESS)
+      return vk_device_set_lost(device, "IOSurfaceTimeline input failed");
    if (pie_drm_sync_set_point(device->pie_context, syncobj->syncobj, pie_timeline(sync), value))
       return vk_device_set_lost(device, "IOSurfaceTimeline wait import failed");
    return VK_SUCCESS;
@@ -651,14 +970,40 @@ pie_timeline_init(struct vk_device *device, struct vk_sync *sync, uint64_t initi
 static void
 pie_timeline_finish(struct vk_device *device, struct vk_sync *sync)
 {
-   CFRelease(pie_timeline(sync));
+   IOSurfaceTimelineRef timeline = pie_timeline(sync);
+   struct pie_vk_sync *handle = (struct pie_vk_sync *)sync;
+   pthread_mutex_lock(&promise_lock);
+   for (struct pie_vk_sync **link = &sync_handles; *link; link = &(*link)->next) {
+      if (*link == handle) {
+         *link = handle->next;
+         break;
+      }
+   }
+   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
+   bool remaining = false;
+   for (struct pie_vk_sync *other = sync_handles; other; other = other->next) {
+      if (IOSurfaceTimelineGetID(other->timeline) == id) {
+         remaining = true;
+         break;
+      }
+   }
+   prune_failures_locked(remaining ? NULL : timeline);
+   pthread_mutex_unlock(&promise_lock);
+   CFRelease(timeline);
 }
 
 static VkResult
 pie_timeline_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
 {
-   if (IOSurfaceTimelineSignal(pie_timeline(sync), value) != KERN_SUCCESS)
+   IOSurfaceTimelineRef timeline = pie_timeline(sync);
+   pthread_mutex_lock(&promise_lock);
+   bool signalled = IOSurfaceTimelineSignal(timeline, value) == KERN_SUCCESS &&
+                    IOSurfaceTimelineWait(timeline, value, 0, 0) == KERN_SUCCESS;
+   pthread_mutex_unlock(&promise_lock);
+   if (!signalled) {
+      pie_vk_sync_fail(sync, value);
       return vk_device_set_lost(device, "IOSurfaceTimeline signal failed");
+   }
    return VK_SUCCESS;
 }
 
@@ -671,8 +1016,9 @@ pie_timeline_get_value(struct vk_device *device, struct vk_sync *sync, uint64_t 
    if (result != VK_SUCCESS)
       return result;
    IOSurfaceTimelineRef timeline = pie_timeline(sync);
-   uint64_t current = IOSurfaceTimelineGetValue(timeline);
-   if (!current && IOSurfaceTimelineWait(timeline, 0, 0, 0) != KERN_SUCCESS)
+   uint64_t current = IOSurfaceTimelineGetReachedValue(timeline);
+   if (IOSurfaceTimelineGetFailedValue(timeline) ||
+       IOSurfaceTimelineWait(timeline, current, 0, 0) != KERN_SUCCESS)
       return vk_device_set_lost(device, "IOSurfaceTimeline value read failed");
    *value = current;
    return VK_SUCCESS;
@@ -688,46 +1034,46 @@ pie_timeline_wait_many(struct vk_device *device, uint32_t count,
    const bool any = flags & VK_SYNC_WAIT_ANY;
    const IOSurfaceTimelineWaitOptions pending =
       (flags & VK_SYNC_WAIT_PENDING) ? kIOSurfaceTimelineWaitPending : 0;
-   uint32_t first = 0;
    VkResult result = settle_finished(device);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS || !count)
       return result;
-   while (first < count) {
+   for (;;) {
       if (vk_device_is_lost_no_report(device))
          return VK_ERROR_DEVICE_LOST;
       if (pie_drm_device_error())
          return vk_device_set_lost(device, "GPU session failed during IOSurfaceTimeline wait");
 
-      uint32_t n = MIN2(count - first, 64u);
-      for (uint32_t i = 0; i < n; i++) {
-         timelines[i] = pie_timeline(waits[first + i].sync);
-         values[i] = waits[first + i].wait_value;
-      }
-      uint64_t now = os_time_get_nano();
-      uint64_t delay = deadline > now ? MIN2(deadline - now, 10000000ull) : 0;
-      if (any && count > 64)
-         delay = first ? 0 : MIN2(delay, 1000000ull);
-      kern_return_t kr = n == 1 ?
-         IOSurfaceTimelineWait(timelines[0], values[0], pending, delay) :
-         IOSurfaceTimelineWaitMultiple(timelines, values, n,
-                                       (any ? 0 : kIOSurfaceTimelineWaitAll) | pending,
-                                       delay, NULL);
-      if (kr != KERN_SUCCESS && kr != kIOReturnTimeout)
-         return vk_device_set_lost(device, "IOSurfaceTimeline wait failed");
-      if (kr == KERN_SUCCESS && any)
-         return VK_SUCCESS;
-      if (kr == KERN_SUCCESS || any)
+      bool ready = !any;
+      bool slept = false;
+      for (uint32_t first = 0; first < count;) {
+         uint32_t n = MIN2(count - first, 64u);
+         for (uint32_t i = 0; i < n; i++) {
+            timelines[i] = pie_timeline(waits[first + i].sync);
+            values[i] = waits[first + i].wait_value;
+         }
+         uint64_t now = os_time_get_nano();
+         uint64_t delay = deadline > now && !slept && !(any && ready) ?
+            MIN2(deadline - now, count > 64 ? 1000000ull : 10000000ull) : 0;
+         kern_return_t kr = n == 1 ?
+            IOSurfaceTimelineWait(timelines[0], values[0], pending, delay) :
+            IOSurfaceTimelineWaitMultiple(timelines, values, n,
+                                          (any ? 0 : kIOSurfaceTimelineWaitAll) | pending,
+                                          delay, NULL);
+         if (kr != KERN_SUCCESS && kr != kIOReturnTimeout)
+            return vk_device_set_lost(device, "IOSurfaceTimeline wait failed");
+         if (kr == kIOReturnTimeout)
+            slept = true;
+         if (any)
+            ready |= kr == KERN_SUCCESS;
+         else
+            ready &= kr == KERN_SUCCESS;
          first += n;
-      if (first == count) {
-         if (!any)
-            return pending ? wait_promises_queued(device, count, waits, deadline) : VK_SUCCESS;
-         first = 0;
       }
-      if (kr == kIOReturnTimeout && (!any || !first) &&
-          (uint64_t)os_time_get_nano() >= deadline)
+      if (ready)
+         return pending && !any ? wait_promises_queued(device, count, waits, deadline) : VK_SUCCESS;
+      if ((uint64_t)os_time_get_nano() >= deadline)
          return VK_TIMEOUT;
    }
-   return VK_SUCCESS;
 }
 
 const struct vk_sync_type pie_vk_sync_type = {

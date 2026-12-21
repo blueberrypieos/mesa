@@ -5,7 +5,7 @@ Description: Build the PIE shader tools and Vulkan drivers from one tree
  Read the PIE transport and libdrm headers from debian/src.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-19
+Last-Update: 2026-12-20
 ---
 --- a/bin/meson.build
 +++ b/bin/meson.build
@@ -424,11 +424,12 @@ Last-Update: 2026-12-19
          '-I' + join_paths(meson.current_source_dir(), '.'),
 --- a/src/panfrost/meson.build
 +++ b/src/panfrost/meson.build
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,12 @@
  # Copyright © 2018 Rob Clark
  # Copyright © 2019 Collabora
  # SPDX-License-Identifier: MIT
-+# Modified 2026-12-19: Select Panfrost components for the host and target.
++# Modified 2026-12-19: Separate the Panfrost library and shader builds.
++# Modified 2026-12-13: Select Panfrost components for the host and target.
 +
 +if with_pie_shader_tools and (with_gallium_panfrost or with_panfrost_vk)
 +   error('The PIE shader tools require a separate driver build')
@@ -436,7 +437,7 @@ Last-Update: 2026-12-19
 
  inc_panfrost = include_directories([
     '.', 'shared', 'compiler', 'lib', 'libpan', 'model',
-@@ -36,7 +41,9 @@
+@@ -36,7 +42,9 @@
 
  if with_any_panfrost
     subdir('genxml')
@@ -447,7 +448,7 @@ Last-Update: 2026-12-19
  endif
 
  subdir('compiler')
-@@ -47,10 +54,12 @@
+@@ -47,10 +55,12 @@
 
  if with_gallium_panfrost or with_panfrost_vk
     subdir('libpan')
@@ -462,7 +463,7 @@ Last-Update: 2026-12-19
    files_bifrost = files(
      'compiler/bifrost/cmdline.c',
    )
-@@ -88,6 +97,6 @@
+@@ -88,6 +98,6 @@
    subdir('drm-shim')
  endif
 

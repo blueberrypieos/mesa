@@ -39,6 +39,8 @@ struct pie_gpu {
 };
 static int native_error(uint32_t result)
 {
+   if (result == (uint32_t)-ECANCELED)
+      return ECANCELED;
    switch (result) {
    case GPUD_GPU_OK: return 0;
    case GPUD_GPU_PERM: return EPERM;
@@ -451,8 +453,9 @@ int pie_gpu_point_status(struct pie_gpu *gpu, const struct pie_gpu_point *point,
       return 0;
    if (result == kIOReturnTimeout)
       return EAGAIN;
-   fatal(gpu, EIO);
-   return EIO;
+   int error = result == kIOReturnAborted ? ECANCELED : EIO;
+   fatal(gpu, error);
+   return error;
 }
 int pie_gpu_wait_job(struct pie_gpu *gpu, uint64_t job, uint64_t timeout_ns)
 {
@@ -600,9 +603,14 @@ int pie_gpu_submit(struct pie_gpu *gpu, struct gpud_gpu_call *call,
                    const struct pie_gpu_point *outputs, uint32_t output_count,
                    uint64_t *job, uint64_t deadline_ns)
 {
-   if(!gpu||!call||input_count>GPUD_GPU_MAX_FENCES||output_count>GPUD_GPU_MAX_FENCES||
-      (input_count&&!inputs)||(output_count&&!outputs)||call->bo_count>GPUD_GPU_MAX_BOS||call->blob_size>GPUD_GPU_MAX_BLOB)return EINVAL;
+   if (!gpu || output_count > GPUD_GPU_MAX_FENCES || (output_count && !outputs))
+      return EINVAL;
    mach_port_t in[GPUD_GPU_MAX_FENCES]={0},out[GPUD_GPU_MAX_FENCES]={0};int error=0;
+   if (!call || input_count > GPUD_GPU_MAX_FENCES || (input_count && !inputs) ||
+       call->bo_count > GPUD_GPU_MAX_BOS || call->blob_size > GPUD_GPU_MAX_BLOB) {
+      error = EINVAL;
+      goto done;
+   }
    call->in_fence_count=input_count;call->out_fence_count=output_count;
    memset(call->in_values,0,sizeof(call->in_values));memset(call->out_values,0,sizeof(call->out_values));
    for(unsigned i=0;i<input_count;i++){
@@ -660,6 +668,12 @@ int pie_gpu_submit(struct pie_gpu *gpu, struct gpud_gpu_call *call,
       .observed=observed_complete,.extra=observed_acknowledged,.job=reply.job,.cookie=call->cookie,.result=error);
    if(!error&&job)*job=reply.job;
 done:
+   if (error) {
+      for (unsigned i = 0; i < output_count; i++) {
+         if (outputs[i].timeline && IOSurfaceTimelineFail(outputs[i].timeline, outputs[i].value))
+            fatal(gpu, EIO);
+      }
+   }
    for(unsigned i=0;i<GPUD_GPU_MAX_FENCES;i++){if(MACH_PORT_VALID(in[i]))mach_port_deallocate(mach_task_self(),in[i]);if(MACH_PORT_VALID(out[i]))mach_port_deallocate(mach_task_self(),out[i]);}
    return error;
 }

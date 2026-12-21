@@ -121,19 +121,32 @@ int pie_sync_merge(struct pie_sync_pool *pool,uint32_t destination,const uint32_
       if(!source->payload){error=EINVAL;goto done;}
       for(unsigned j=0;j<source->payload->count;j++){
          struct pie_gpu_point point=source->payload->points[j];bool found=false;
-         for(unsigned k=0;k<merged->count;k++)if(merged->points[k].timeline==point.timeline){if(merged->points[k].value<point.value)merged->points[k]=point;found=true;break;}
+         for (unsigned k = 0; k < merged->count; k++) {
+            if (merged->points[k].timeline == point.timeline &&
+                merged->points[k].value == point.value && merged->points[k].job == point.job) {
+               found = true;
+               break;
+            }
+         }
          if(found)continue;
          if (merged->count == capacity && capacity >= MAX_POINTS) {
             unsigned keep = 0;
             for (unsigned k = 0; k < merged->count; k++) {
                struct pie_gpu_point old = merged->points[k];
-               if (!pie_gpu_point_status(pool->gpu, &old, false) &&
-                   (!old.job || !pie_gpu_job_status(pool->gpu, old.job)))
+               int status = pie_gpu_point_status(pool->gpu, &old, false);
+               if (!status && old.job)
+                  status = pie_gpu_job_status(pool->gpu, old.job);
+               if (!status) {
                   CFRelease(old.timeline);
-               else
+               } else {
                   merged->points[keep++] = old;
+                  if (status != EAGAIN && !error)
+                     error = status;
+               }
             }
             merged->count = keep;
+            if (error)
+               goto done;
          }
          if (merged->count == capacity) {
             if (capacity > UINT32_MAX / 2) {
@@ -206,7 +219,8 @@ int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t co
                if (count == 1 && !(flags & 4) && point.job && now_ns() < (uint64_t)deadline &&
                    pie_gpu_job_status(pool->gpu, point.job) == EAGAIN)
                   pending_job = point.job;
-               ready=false;break;
+               ready = false;
+               continue;
             }
             if(!(flags&4)&&point.job){
                int status=pie_gpu_job_status(pool->gpu,point.job);
@@ -214,7 +228,8 @@ int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t co
                   OBSERVE_BLOCK(3U,handles[i],point.timeline,point.value,point.value,point.job);
                   if (count == 1)
                      pending_job = point.job;
-                  ready=false;break;
+                  ready = false;
+                  continue;
                }
                if(status){pthread_mutex_unlock(&pool->lock);OBSERVE_RETURN(status);}
             }
@@ -260,7 +275,13 @@ int pie_sync_get_inputs(struct pie_sync_pool *pool,const uint32_t *handles,uint3
          int status = pie_gpu_point_status(pool->gpu, &point, false);
          if (!status) continue;
          if (status != EAGAIN) { error = status; goto done; }
-         bool found=false;for(unsigned k=0;k<*point_count;k++)if(points[k].timeline==point.timeline){if(points[k].value<point.value)points[k]=point;found=true;break;}
+         bool found = false;
+         for (unsigned k = 0; k < *point_count; k++) {
+            if (points[k].timeline == point.timeline && points[k].value == point.value) {
+               found = true;
+               break;
+            }
+         }
          if(found)continue;
          if(*point_count==capacity){error=E2BIG;goto done;}
          points[(*point_count)++]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(point.timeline),point.value,point.job};

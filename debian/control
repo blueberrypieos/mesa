@@ -12,7 +12,7 @@ Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
  vulkan-headers (>= 1.4.363.0+ds1-1),
  libwayland-dev (>= 1.26.0+ds1-1),
  wayland-protocols-dev (>= 1.49+ds1-1), pie-wayland-protocols (>= 1),
- corefoundation-dev (>= 1153.18+ds1-2), pieosurfaceframework-dev (>= 1),
+ corefoundation-dev (>= 1153.18+ds1-2), pieosurfaceframework-dev (>= 4),
  piedisplay-dev (>= 2)
 Standards-Version: 4.7.4
 Homepage: https://mesa3d.org/
@@ -23,7 +23,7 @@ Rules-Requires-Root: no
 Package: mesa-vulkan-drivers
 Architecture: darwin-arm64
 Depends: libsystem (>= 1356-5), libsystem-m (>= 0.8.8-7), libcxx (>= 0-3),
- corefoundation (>= 1153.18+ds1-2), pieosurfaceframework (>= 1), piedisplay (>= 1),
+ corefoundation (>= 1153.18+ds1-2), pieosurfaceframework (>= 4), piedisplay (>= 1),
  libwayland (>= 1.26.0+ds1-1)
 Recommends: piegpu-v3d | piegpu-panfrost
 Suggests: libvulkan (>= 1.4.363.0+ds1-1)
@@ -36,7 +36,7 @@ Description: native Vulkan drivers for PIE
 
 Package: mesa-vulkan-drivers-dev
 Architecture: darwin-arm64
-Depends: mesa-vulkan-drivers (= ${binary:Version}), pieosurfaceframework-dev (>= 1),
+Depends: mesa-vulkan-drivers (= ${binary:Version}), pieosurfaceframework-dev (>= 4),
  vulkan-headers (>= 1.4.363.0+ds1-1)
 Description: Vulkan IOSurface extension header for PIE
  Use VK_PIE_iosurface to share dedicated image memory and timeline

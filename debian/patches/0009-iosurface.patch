@@ -2,9 +2,10 @@ Description: Import dedicated IOSurfaces in PanVK on PIE
  Check image layouts, explicit plane spans and import chains in PanVK.
  Allow CPU mapping. Report imported IOSurfaces in memory events.
  Build the VK_PIE_iosurface sources.
+ Track completion per JM batch. Keep wait dependencies on empty submissions.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-19
+Last-Update: 2026-12-20
 ---
 --- a/src/panfrost/lib/kmod/pan_kmod.c
 +++ b/src/panfrost/lib/kmod/pan_kmod.c
@@ -41,25 +42,215 @@ Last-Update: 2026-12-19
        struct pan_kmod_bo **slot = (struct pan_kmod_bo **)util_sparse_array_get(
           &dev->handle_to_bo.array, bo->handle);
 
---- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
-+++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-20: Track the completion of each JM batch. */
+
+ #ifndef PANVK_CMD_BUFFER_H
+ #define PANVK_CMD_BUFFER_H
+@@ -59,6 +60,9 @@
+    } tiler;
+    struct pan_tls_info tlsinfo;
+    unsigned wls_total_size;
++#ifdef HAVE_PIE_GPU
++   uint32_t done;
++#endif
+    bool issued;
+ };
+
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
 @@ -8,6 +8,7 @@
   *
   * SPDX-License-Identifier: MIT
   */
++/* Modified 2026-12-20: Release JM batch sync objects and recording state. */
+
+ #include "genxml/gen_macros.h"
+
+@@ -66,6 +67,35 @@
+    return VK_SUCCESS;
+ }
+
++static void
++panvk_free_batch(struct panvk_cmd_buffer *cmdbuf, struct panvk_batch *batch)
++{
++#ifdef HAVE_PIE_GPU
++   if (batch->done) {
++      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++      pan_kmod_sync_destroy(dev->kmod.dev, batch->done);
++   }
++#endif
++   util_dynarray_fini(&batch->jobs);
++   util_dynarray_fini(&batch->event_ops);
++   vk_free(&cmdbuf->vk.pool->alloc, batch);
++}
++
++static void
++panvk_free_batches(struct panvk_cmd_buffer *cmdbuf)
++{
++   list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
++      list_del(&batch->node);
++      if (cmdbuf->cur_batch == batch)
++         cmdbuf->cur_batch = NULL;
++      panvk_free_batch(cmdbuf, batch);
++   }
++   if (cmdbuf->cur_batch) {
++      panvk_free_batch(cmdbuf, cmdbuf->cur_batch);
++      cmdbuf->cur_batch = NULL;
++   }
++}
++
+ void
+ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -80,7 +110,7 @@
+       if (util_dynarray_num_elements(&batch->event_ops,
+                                      struct panvk_cmd_event_op) == 0) {
+          /* Content-less batch, let's drop it */
+-         vk_free(&cmdbuf->vk.pool->alloc, batch);
++         panvk_free_batch(cmdbuf, batch);
+       } else {
+          /* Batch has no jobs but is needed for synchronization, let's add a
+           * NULL job so the SUBMIT ioctl doesn't choke on it.
+@@ -406,13 +436,7 @@
+
+    vk_command_buffer_reset(&cmdbuf->vk);
+
+-   list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
+-      list_del(&batch->node);
+-      util_dynarray_fini(&batch->jobs);
+-      util_dynarray_fini(&batch->event_ops);
+-
+-      vk_free(&cmdbuf->vk.pool->alloc, batch);
+-   }
++   panvk_free_batches(cmdbuf);
+
+    panvk_pool_reset(&cmdbuf->desc_pool);
+    panvk_pool_reset(&cmdbuf->tls_pool);
+@@ -429,13 +453,7 @@
+       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+-   list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
+-      list_del(&batch->node);
+-      util_dynarray_fini(&batch->jobs);
+-      util_dynarray_fini(&batch->event_ops);
+-
+-      vk_free(&cmdbuf->vk.pool->alloc, batch);
+-   }
++   panvk_free_batches(cmdbuf);
+
+ #if PAN_ARCH < 9
+    panvk_shader_link_cleanup(&cmdbuf->state.gfx.link);
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -8,6 +8,8 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-20: Wait for each JM batch before reissuing it. */
 +/* Modified 2026-12-18: Route threaded queue idle through the common path. */
  /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
 
  #include "genxml/gen_macros.h"
-@@ -28,6 +29,7 @@
+@@ -27,7 +29,13 @@
+
  #include "vk_drm_syncobj.h"
  #ifdef HAVE_PIE_GPU
++#include <errno.h>
++#ifndef ETIME
++#define ETIME ETIMEDOUT
++#endif
  #include "pie_drm.h"
++#include "util/os_time.h"
 +#include "vk_common_entrypoints.h"
  #endif
  #include "vk_framebuffer.h"
 
-@@ -422,7 +424,10 @@
+@@ -47,8 +55,34 @@
+       to_panvk_physical_device(dev->vk.physical);
+    int ret;
+
++#ifdef HAVE_PIE_GPU
++   if (!batch->done && pan_kmod_sync_create(dev->kmod.dev, 0, &batch->done))
++      return vk_queue_set_lost(&queue->vk, "JM batch sync creation failed: %m");
++#endif
++
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
++#ifdef HAVE_PIE_GPU
++      const bool threaded = queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
++      bool ready = false;
++      if (threaded)
++         vk_queue_unlock(&queue->vk);
++      while (!vk_device_is_lost(&dev->vk) && !pie_drm_device_error()) {
++         ret = pan_kmod_sync_wait(dev->kmod.dev, &batch->done, 1,
++                                  os_time_get_absolute_timeout(10000000ull),
++                                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++         if (!ret) {
++            ready = true;
++            break;
++         }
++         if (errno != ETIME && errno != EINTR)
++            os_time_sleep(1000);
++      }
++      if (threaded)
++         vk_queue_lock(&queue->vk);
++      if (!ready || vk_device_is_lost(&dev->vk) || pie_drm_device_error())
++         return vk_queue_set_lost(&queue->vk, "GPU lost during JM batch completion wait");
++#endif
+       util_dynarray_foreach(&batch->jobs, void *, job)
+          memset((*job), 0, 4 * 4);
+
+@@ -158,6 +192,10 @@
+    if (PANVK_DEBUG(TRACE))
+       pandecode_next_frame(dev->debug.decode_ctx);
+
++#ifdef HAVE_PIE_GPU
++   if (pie_drm_sync_merge(dev->drm_fd, batch->done, &queue->sync, 1))
++      return vk_queue_set_lost(&queue->vk, "JM batch sync transfer failed: %m");
++#endif
+    batch->issued = true;
+    return VK_SUCCESS;
+ }
+@@ -256,6 +294,9 @@
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
++#ifdef HAVE_PIE_GPU
++   bool submitted = false;
++#endif
+    unsigned nr_semaphores = submit->wait_count + 1;
+    uint32_t semaphores[nr_semaphores];
+
+@@ -331,12 +372,21 @@
+          if (result != VK_SUCCESS)
+             return result;
+
++#ifdef HAVE_PIE_GPU
++         submitted |= batch->vtc_jc.first_job || batch->frag_jc.first_job;
++#endif
+          result = panvk_signal_event_syncobjs(queue, batch);
+          if (result != VK_SUCCESS)
+             return result;
+       }
+    }
+
++#ifdef HAVE_PIE_GPU
++   if (!submitted && submit->wait_count &&
++       pie_drm_sync_merge(dev->drm_fd, queue->sync, semaphores, nr_semaphores))
++      return vk_queue_set_lost(&queue->vk, "JM wait merge failed: %m");
++#endif
++
+    /* Transfer the out fence to signal semaphores */
+    for (unsigned i = 0; i < submit->signal_count; i++) {
+       assert(vk_sync_type_is_drm_syncobj(submit->signals[i].sync->type));
+@@ -422,7 +472,10 @@
     VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
     struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 

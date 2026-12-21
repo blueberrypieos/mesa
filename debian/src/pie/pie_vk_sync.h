@@ -9,9 +9,11 @@
 struct pie_vk_sync {
    struct vk_sync base;
    IOSurfaceTimelineRef timeline;
+   struct pie_vk_sync *next;
 };
 
 extern const struct vk_sync_type pie_vk_sync_type;
+void pie_vk_sync_track(struct vk_sync *sync);
 
 struct pie_vk_sync_op {
    struct pie_vk_sync_op *next;
@@ -22,6 +24,8 @@ struct pie_vk_sync_op {
 
 VkResult pie_vk_sync_promise(struct vk_device *device, const struct vk_sync_signal *signals,
                              uint32_t count);
+void pie_vk_sync_fail_device(struct vk_device *device);
+void pie_vk_sync_fail(struct vk_sync *sync, uint64_t value);
 void pie_vk_sync_release(struct vk_sync *sync, uint64_t value);
 void pie_vk_sync_register_begin(struct pie_vk_sync_op *op, const struct vk_sync_signal *signals,
                                 uint32_t count);
