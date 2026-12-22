@@ -3912,7 +3912,8 @@ Copyright: 2022 Collabora Ltd
  2026 Arm Ltd
 License: MIT-Next-Paragraph
 
-Files: debian/src/pie/iosurface.xml
+Files: debian/src/broadcom/v3d_nir_viewport_order.c
+ debian/src/pie/iosurface.xml
  debian/src/pie/meson.build
  debian/src/pie/pie_drm.c
  debian/src/pie/pie_drm.h
@@ -4044,6 +4045,32 @@ License: MIT-Next-Paragraph
 Files: debian/patches/0011-v3dv-copy-source-bounds.patch
 Copyright: 2019 Raspberry Pi Ltd
  2021 Raspberry Pi Ltd
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
+
+Files: debian/patches/0012-panvk-link-and-logic-op.patch
+Copyright: 2024 Collabora Ltd.
+ 2026 NXP
+ 2016 Red Hat.
+ 2016 Bas Nieuwenhuizen
+ 2015 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0013-v3dv-viewports.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2020 Raspberry Pi Ltd
+ 2021 Raspberry Pi Ltd
+ 2026 Raspberry Pi Ltd
+ 2014-2017 Broadcom
+ 2015 Broadcom
+ 2016 Broadcom
+ 2016-2017 Broadcom
+ 2017 Broadcom
+ 2014 Intel Corporation
+ 2018 Red Hat
+ 2018 Valve Corporation
+ 2021 Valve Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 

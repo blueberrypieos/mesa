@@ -1,3 +1,11 @@
+mesa (26.3.2+ds1-4) blueberry-pie-os; urgency=medium
+
+  * Enable multiViewport in V3DV with up to 16 viewports.
+  * Keep primitives in order when viewports of a draw overlap, except
+    in the cases listed in the description of patch 0013.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 00:00:00 +0000
+
 mesa (26.3.2+ds1-3) blueberry-pie-os; urgency=medium
 
   * Allocate GPU buffers of 64 MiB and more.

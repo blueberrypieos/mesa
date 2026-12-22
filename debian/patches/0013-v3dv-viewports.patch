@@ -1,0 +1,2044 @@
+Description: Support 16 viewports and 16 scissors in V3DV
+ Repeat the draw for each distinct viewport and scissor.
+ Keep primitives in order when viewports overlap on the same layer,
+ except in the cases below.
+ .
+ V3DV draws in viewport order in these cases.
+  * Depth clamp uses different depth ranges.
+  * The fragment shader needs more than 64 input components.
+    The extra inputs take three for triangles and five for lines
+    and points.
+  * The extra geometry shader output does not fit in VPM.
+  * The compiler cannot build the shader for overlapping viewports.
+  * Early fragment tests use discard, memory writes, alpha to coverage,
+    depth, stencil or sample mask output, sample mask input, coverage
+    after depth testing, helper queries, subgroup operations or full
+    quad helpers.
+ .
+ The first vertex of each primitive selects its viewport.
+ Write the outputs of these geometry shaders in program order.
+ If a strip changes viewport, split it into separate primitives.
+ For large strips, run the geometry shader again for each group that
+ fits in VPM. Keep the groups in order. Pipeline creation fails if
+ this would repeat memory writes or require more than 32 invocations.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-22
+---
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Broadcom
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Build the viewport passes from debian/src.
+
+ libbroadcom_compiler_files = files(
+   'nir_to_vir.c',
+@@ -29,6 +30,7 @@
+   'v3d_nir_lower_scratch.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
++  '../../../debian/src/broadcom/v3d_nir_viewport_order.c',
+   'v3d_packing.c',
+ )
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Load viewport uniforms and bound shader inputs. */
+
+ #include <inttypes.h>
+ #include "util/format/u_format.h"
+@@ -570,7 +571,7 @@
+         if (!is_load)
+                 c->tmu_dirty_rcl = true;
+
+-        if (is_global)
++        if (is_global && instr->intrinsic != nir_intrinsic_load_global_constant)
+                 c->has_global_address = true;
+
+         bool has_index = !is_shared_or_scratch && !is_global;
+@@ -1094,9 +1095,20 @@
+         return vir_MOV(c, c_reg);
+ }
+
++static bool
++add_input_slot(struct v3d_compile *c, struct v3d_varying_slot slot)
++{
++        if (c->num_inputs >= ARRAY_SIZE(c->input_slots)) {
++                c->compilation_result = V3D_COMPILATION_FAILED;
++                return false;
++        }
++        c->input_slots[c->num_inputs++] = slot;
++        return true;
++}
++
+ static struct qreg
+ emit_fragment_varying(struct v3d_compile *c, nir_variable *var,
+-                      int8_t input_idx, uint8_t swizzle, int array_index)
++                      int input_idx, uint8_t swizzle, int array_index)
+ {
+         struct qreg c_reg; /* C coefficient */
+
+@@ -1138,10 +1150,12 @@
+                 return emit_smooth_varying(c, vary, c->payload_w, c_reg);
+         }
+
+-        int i = c->num_inputs++;
+-        c->input_slots[i] =
++        int i = c->num_inputs;
++        struct v3d_varying_slot slot =
+                 v3d_slot_from_slot_and_component(var->data.location +
+                                                  array_index, swizzle);
++        if (!add_input_slot(c, slot))
++                return c->undef;
+
+         struct qreg result;
+         switch (var->data.interpolation) {
+@@ -2534,12 +2548,13 @@
+
+                 if (var->data.compact) {
+                         for (unsigned j = 0; j < var_len; j++) {
+-                                unsigned input_idx = c->num_inputs++;
+                                 unsigned loc_frac = var->data.location_frac + j;
+                                 unsigned loc = var->data.location + loc_frac / 4;
+                                 unsigned comp = loc_frac % 4;
+-                                c->input_slots[input_idx] =
++                                struct v3d_varying_slot slot =
+                                         v3d_slot_from_slot_and_component(loc, comp);
++                                if (!add_input_slot(c, slot))
++                                        return;
+                         }
+                        continue;
+                 }
+@@ -2550,10 +2565,10 @@
+                                 4 : glsl_get_vector_elements(type);
+                         for (unsigned k = 0; k < num_elements; k++) {
+                                 unsigned chan = var->data.location_frac + k;
+-                                unsigned input_idx = c->num_inputs++;
+                                 struct v3d_varying_slot slot =
+                                         v3d_slot_from_slot_and_component(var->data.location + j, chan);
+-                                c->input_slots[input_idx] = slot;
++                                if (!add_input_slot(c, slot))
++                                        return;
+                         }
+                 }
+         }
+@@ -4110,6 +4125,16 @@
+                               vir_uniform(c, QUNIFORM_FB_LAYERS, 0));
+                 break;
+
++        case nir_intrinsic_load_viewport_mask_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_VIEWPORT_MASK, 0));
++                break;
++
++        case nir_intrinsic_load_viewport_table_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_VIEWPORT_TABLE, 0));
++                break;
++
+         case nir_intrinsic_load_sample_id:
+                 ntq_store_def(c, &instr->def, 0, vir_SAMPID(c));
+                 break;
+@@ -5146,6 +5171,9 @@
+                 UNREACHABLE("unsupported shader stage");
+         }
+
++        if (c->compilation_result == V3D_COMPILATION_FAILED)
++                return;
++
+         ntq_setup_outputs(c);
+
+         /* Find the main function and emit the body. */
+@@ -5273,6 +5301,8 @@
+         }
+
+         nir_to_vir(c);
++        if (c->compilation_result == V3D_COMPILATION_FAILED)
++                return;
+
+         bool restore_scoreboard_lock = false;
+         struct qinst *restore_last_thrsw;
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Define viewport uniforms and shader state. */
+
+ #ifndef V3D_COMPILER_H
+ #define V3D_COMPILER_H
+@@ -290,6 +291,9 @@
+          */
+         QUNIFORM_FB_LAYERS,
+
++        QUNIFORM_VIEWPORT_MASK,
++        QUNIFORM_VIEWPORT_TABLE,
++
+         /**
+          * Current value of gl_ViewIndex for Multiview rendering.
+          */
+@@ -439,6 +443,11 @@
+
+         bool is_coord;
+         bool per_vertex_point_size;
++
++        uint8_t num_render_outputs;
++        bool provoking_vertex_last;
++        bool split_strips;
++        bool viewport_order;
+ };
+
+ struct v3d_vs_key {
+@@ -670,6 +679,11 @@
+         /* True if a fragment shader reads gl_PrimitiveID */
+         bool fs_uses_primitive_id;
+
++        bool writes_viewport;
++        bool split_strips;
++        bool layer_is_viewport;
++        bool viewport_order;
++
+         /* Whether we are using the fallback scheduler. This will be set after
+          * register allocation has failed once.
+          */
+@@ -1025,6 +1039,11 @@
+         uint8_t num_invocations;
+
+         bool writes_psiz;
++
++        bool writes_viewport;
++        bool layer_is_viewport;
++        bool split_strips;
++        uint16_t viewport_order_size;
+ };
+
+ struct v3d_fs_prog_data {
+@@ -1058,6 +1077,7 @@
+          * per-sample MSAA, such as reading gl_SampleID.
+          */
+         bool force_per_sample_msaa;
++        bool can_viewport_order;
+ };
+
+ struct v3d_compute_prog_data {
+@@ -1202,6 +1222,42 @@
+ bool vir_opt_alu(struct v3d_compile *c);
+ bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
+ bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
++
++bool v3d_nir_lower_gs_viewport(struct v3d_compile *c);
++bool v3d_nir_can_lower_viewport_order_fs(const nir_shader *s,
++                                         const struct v3d_fs_key *key,
++                                         const struct v3d_fs_prog_data *fs,
++                                         unsigned primitive);
++bool v3d_viewport_order_fits_vpm(struct v3d_device_info *devinfo,
++                                 struct v3d_vs_prog_data *vs,
++                                 const struct v3d_gs_prog_data *gs);
++bool v3d_nir_lower_viewport_order_fs(nir_shader *s, bool triangles,
++                                      bool pixel_msaa);
++
++struct v3d_viewport_order_entry {
++        float xy_scale[2];
++        int32_t xy_offset[2];
++
++        float z_scale;
++        float z_offset;
++
++        float clip_z[2];
++
++        float rect[4];
++
++        float bounds_scale[4];
++        float bounds_offset[4];
++};
++
++#define V3D_VIEWPORT_ORDER_SLOT_BOUNDS  VARYING_SLOT_TEX0
++#define V3D_VIEWPORT_ORDER_SLOT_RECT    VARYING_SLOT_TEX1
++
++static inline unsigned
++v3d_viewport_order_varyings(unsigned primitive)
++{
++        return primitive == MESA_PRIM_TRIANGLE_STRIP ? 3 : 5;
++}
++
+ bool v3d_nir_lower_line_smooth(nir_shader *shader);
+ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_scratch(nir_shader *s);
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Select and transform vertices by viewport. */
+
+ #include "compiler/v3d_compiler.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -54,6 +55,9 @@
+                 /* VPM header for the current vertex */
+                 nir_variable *header_var;
+
++                nir_variable *position[4];
++                nir_variable *viewport_var;
++
+                 /* Size of the complete VPM output header */
+                 uint32_t output_header_size;
+                 /* Size of the output data for a single vertex */
+@@ -148,7 +152,14 @@
+          */
+         if (location == VARYING_SLOT_POS) {
+                 for (int i = 0; i < intr->num_components; i++) {
+-                        state->pos[start_comp + i] = nir_channel(b, src, i);
++                        if (!(nir_intrinsic_write_mask(intr) & (1 << i)))
++                                continue;
++                        nir_def *value = nir_channel(b, src, i);
++                        nir_variable *pos = state->gs.position[start_comp + i];
++                        if (pos)
++                                nir_store_var(b, pos, value, 1);
++                        else
++                                state->pos[start_comp + i] = value;
+                 }
+         }
+
+@@ -191,6 +202,9 @@
+                 nir_store_var(b, state->gs.header_var, header, 0x1);
+         }
+
++        if (location == VARYING_SLOT_VIEWPORT && state->gs.viewport_var)
++                nir_store_var(b, state->gs.viewport_var, src, 0x1);
++
+         /* Scalarize outputs if it hasn't happened already, since we want to
+          * schedule each VPM write individually.  We can skip any output
+          * components not read by the FS.
+@@ -234,6 +248,81 @@
+         nir_store_var(b, state->gs.header_var, nir_imm_int(b, header), 0x1);
+ }
+
++static nir_def *
++v3d_nir_emit_viewport_test(struct v3d_compile *c, nir_builder *b,
++                           struct v3d_nir_lower_io_state *state)
++{
++        nir_def *viewport = nir_load_var(b, state->gs.viewport_var);
++        nir_def *mask = nir_load_viewport_mask_v3d(b);
++        nir_def *in_mask =
++                nir_bcsel(b, nir_ult_imm(b, viewport, 32),
++                          nir_iand_imm(b, nir_ushr(b, mask, viewport), 1),
++                          nir_imm_int(b, 0));
++
++        if (c->s->info.gs.output_primitive == MESA_PRIM_POINTS) {
++                nir_def *xy = nir_fmax(b, nir_fabs(b, state->pos[0]),
++                                       nir_fabs(b, state->pos[1]));
++                return nir_iand(b, nir_ine_imm(b, in_mask, 0),
++                                nir_fge(b, state->pos[3], xy));
++        }
++
++        return nir_ine_imm(b, in_mask, 0);
++}
++
++static nir_def *
++load_viewport_entry(nir_builder *b, struct v3d_nir_lower_io_state *state,
++                    unsigned offset)
++{
++        nir_def *index =
++                nir_iand_imm(b, nir_load_var(b, state->gs.viewport_var), 15);
++        nir_def *entry =
++                nir_imul_imm(b, index, sizeof(struct v3d_viewport_order_entry));
++        nir_def *addr = nir_iadd(b, nir_load_viewport_table_v3d(b), entry);
++        return nir_load_global_constant(b, 4, 32,
++                                        nir_iadd_imm(b, addr, offset),
++                                        .align_mul = 16);
++}
++
++static void
++v3d_nir_emit_viewport_order_varyings(struct v3d_compile *c, nir_builder *b,
++                                     struct v3d_nir_lower_io_state *state)
++{
++        nir_def *offset_reg = nir_load_var(b, state->gs.output_offset_var);
++        nir_def *scale =
++                load_viewport_entry(b, state,
++                                    offsetof(struct v3d_viewport_order_entry,
++                                             bounds_scale));
++        nir_def *offset =
++                load_viewport_entry(b, state,
++                                    offsetof(struct v3d_viewport_order_entry,
++                                             bounds_offset));
++        nir_def *rect =
++                load_viewport_entry(b, state,
++                                    offsetof(struct v3d_viewport_order_entry,
++                                             rect));
++        for (int i = 0; i < 4; i++) {
++                int slot = v3d_varying_slot_vpm_offset(c, V3D_VIEWPORT_ORDER_SLOT_RECT, i);
++                if (slot != -1) {
++                        v3d_nir_store_output(b, state->varyings_vpm_offset + slot,
++                                             offset_reg, nir_channel(b, rect, i));
++                        BITSET_SET(state->varyings_stored, slot);
++                }
++
++                slot = v3d_varying_slot_vpm_offset(c, V3D_VIEWPORT_ORDER_SLOT_BOUNDS, i);
++                if (slot == -1)
++                        continue;
++                nir_def *bound =
++                        nir_fadd(b,
++                                 nir_fmul(b, state->pos[i],
++                                          nir_channel(b, scale, i)),
++                                 nir_fmul(b, state->pos[3],
++                                          nir_channel(b, offset, i)));
++                v3d_nir_store_output(b, state->varyings_vpm_offset + slot,
++                                     offset_reg, bound);
++                BITSET_SET(state->varyings_stored, slot);
++        }
++}
++
+ static void
+ v3d_nir_lower_emit_vertex(struct v3d_compile *c, nir_builder *b,
+                           nir_intrinsic_instr *instr,
+@@ -245,21 +334,43 @@
+         nir_def *header_offset = nir_load_var(b, state->gs.header_offset_var);
+         nir_def *output_offset = nir_load_var(b, state->gs.output_offset_var);
+
++        if (state->gs.viewport_var) {
++                for (unsigned i = 0; i < 4; i++) {
++                        state->pos[i] = nir_load_var(b, state->gs.position[i]);
++                        nir_store_var(b, state->gs.position[i], nir_undef(b, 1, 32), 1);
++                }
++        }
++
++        if (c->viewport_order && !c->gs_key->is_coord)
++                v3d_nir_emit_viewport_order_varyings(c, b, state);
++
+         /* Emit fixed function outputs */
+         v3d_nir_emit_ff_vpm_outputs(c, b, state);
+
+         /* Emit vertex header */
+         v3d_nir_store_output(b, 0, header_offset, header);
+
++        nir_def *keep = NULL;
++        if (state->gs.viewport_var)
++                keep = v3d_nir_emit_viewport_test(c, b, state);
++
+         /* Update VPM offset for next vertex output data and header */
+-        output_offset =
++        nir_def *next_output_offset =
+                 nir_iadd_imm(b, output_offset,
+                              state->gs.output_vertex_data_size);
+-
+-        header_offset = nir_iadd_imm(b, header_offset, 1);
++        nir_def *next_header_offset = nir_iadd_imm(b, header_offset, 1);
++        output_offset = keep ?
++                nir_bcsel(b, keep, next_output_offset, output_offset) :
++                next_output_offset;
++        header_offset = keep ?
++                nir_bcsel(b, keep, next_header_offset, header_offset) :
++                next_header_offset;
+
+         /* Reset the New Primitive bit */
+-        header = nir_iand_imm(b, header, 0xfffffffe);
++        nir_def *next_header = nir_iand_imm(b, header, 0xfffffffe);
++        header = keep ?
++                nir_bcsel(b, keep, next_header, nir_ior_imm(b, header, 1)) :
++                next_header;
+
+         nir_store_var(b, state->gs.output_offset_var, output_offset, 0x1);
+         nir_store_var(b, state->gs.header_offset_var, header_offset, 0x1);
+@@ -507,20 +618,55 @@
+         }
+
+         nir_def *rcp_wc = nir_frcp(b, state->pos[3]);
++        const bool viewport_order =
++                c->s->info.stage == MESA_SHADER_GEOMETRY &&
++                c->viewport_order;
+
+         if (state->pos_vpm_offset != -1) {
++                nir_def *pos[4];
++                memcpy(pos, state->pos, sizeof(pos));
++                if (viewport_order) {
++                        nir_def *xy = load_viewport_entry(b, state,
++                                offsetof(struct v3d_viewport_order_entry,
++                                         xy_scale));
++                        nir_def *range = load_viewport_entry(b, state,
++                                offsetof(struct v3d_viewport_order_entry,
++                                         z_scale));
++                        nir_def *rcp_scale =
++                                nir_frcp(b, nir_load_viewport_x_scale(b));
++                        for (int i = 0; i < 2; i++) {
++                                nir_def *offset =
++                                        nir_i2f32(b, nir_channel(b, xy, 2 + i));
++                                pos[i] = nir_fadd(b,
++                                        nir_fmul(b, pos[i], nir_channel(b, xy, i)),
++                                        nir_fmul(b, state->pos[3], offset));
++                                pos[i] = nir_fmul(b, pos[i], rcp_scale);
++                        }
++                        pos[2] = nir_fadd(b,
++                                nir_fmul(b, pos[2], nir_channel(b, range, 2)),
++                                nir_fmul(b, state->pos[3],
++                                         nir_channel(b, range, 3)));
++                }
+                 for (int i = 0; i < 4; i++) {
+                         v3d_nir_store_output(b, state->pos_vpm_offset + i,
+-                                             offset_reg, state->pos[i]);
++                                             offset_reg, pos[i]);
+                 }
+         }
+
+         if (state->vp_vpm_offset != -1) {
++                nir_def *xy = NULL;
++                if (viewport_order) {
++                        xy = load_viewport_entry(b, state,
++                                offsetof(struct v3d_viewport_order_entry,
++                                         xy_scale));
++                }
+                 for (int i = 0; i < 2; i++) {
+                         nir_def *pos;
+                         nir_def *scale;
+                         pos = state->pos[i];
+-                        if (i == 0)
++                        if (viewport_order)
++                                scale = nir_channel(b, xy, i);
++                        else if (i == 0)
+                                 scale = nir_load_viewport_x_scale(b);
+                         else
+                                 scale = nir_load_viewport_y_scale(b);
+@@ -542,6 +688,9 @@
+                         else
+                                  pos = nir_f2i32(b, nir_fround_even(b, pos));
+
++                        if (viewport_order)
++                                pos = nir_iadd(b, pos, nir_channel(b, xy, 2 + i));
++
+                        v3d_nir_store_output(b, state->vp_vpm_offset + i,
+                                             offset_reg, pos);
+                 }
+@@ -549,9 +698,20 @@
+
+         if (state->zs_vpm_offset != -1) {
+                 nir_def *z = state->pos[2];
+-                z = nir_fmul(b, z, nir_load_viewport_z_scale(b));
++                nir_def *scale, *offset;
++                if (viewport_order) {
++                        nir_def *range = load_viewport_entry(b, state,
++                                offsetof(struct v3d_viewport_order_entry,
++                                         z_scale));
++                        scale = nir_channel(b, range, 0);
++                        offset = nir_channel(b, range, 1);
++                } else {
++                        scale = nir_load_viewport_z_scale(b);
++                        offset = nir_load_viewport_z_offset(b);
++                }
++                z = nir_fmul(b, z, scale);
+                 z = nir_fmul(b, z, rcp_wc);
+-                z = nir_fadd(b, z, nir_load_viewport_z_offset(b));
++                z = nir_fadd(b, z, offset);
+                 v3d_nir_store_output(b, state->zs_vpm_offset, offset_reg, z);
+         }
+
+@@ -609,6 +769,21 @@
+         state->gs.header_var =
+                 nir_local_variable_create(impl, uint_type, "header");
+         reset_gs_header(b, state);
++
++        if (c->s->info.outputs_written & VARYING_BIT_VIEWPORT) {
++                for (unsigned i = 0; i < 4; i++) {
++                        state->gs.position[i] =
++                                nir_local_variable_create(impl, glsl_float_type(),
++                                                          "position");
++                        nir_store_var(b, state->gs.position[i], nir_undef(b, 1, 32), 1);
++                }
++                state->gs.viewport_var =
++                        nir_local_variable_create(impl, uint_type, "viewport");
++                nir_store_var(b, state->gs.viewport_var,
++                              nir_imm_int(b, 0), 0x1);
++
++                c->writes_viewport = true;
++        }
+ }
+
+ static void
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Lower viewport selection in geometry shaders. */
+
+ #include "broadcom/common/v3d_device_info.h"
+ #include "v3d_compiler.h"
+@@ -937,6 +938,21 @@
+         prog_data->vcm_cache_size = CLAMP(vpm_output_batches - 1, 2, 4);
+ }
+
++static bool
++v3d_gs_set_output_size(struct v3d_gs_prog_data *prog_data, unsigned words)
++{
++        prog_data->vpm_output_size = align(words, 8) / 8;
++        prog_data->simd_width = 16;
++        while ((prog_data->simd_width > 1 && prog_data->vpm_output_size > 16) ||
++               prog_data->simd_width == 2) {
++                prog_data->simd_width >>= 1;
++                prog_data->vpm_output_size =
++                        align(prog_data->vpm_output_size, 2) / 2;
++        }
++        assert(prog_data->simd_width != 2);
++        return prog_data->vpm_output_size <= 16;
++}
++
+ static void
+ v3d_gs_set_prog_data(struct v3d_compile *c,
+                      struct v3d_gs_prog_data *prog_data)
+@@ -954,7 +970,6 @@
+                                           SYSTEM_VALUE_PRIMITIVE_ID);
+
+         /* Output segment size is in sectors (8 rows of 32 bits per channel) */
+-        prog_data->vpm_output_size = align(c->vpm_output_size, 8) / 8;
+
+         /* Compute SIMD dispatch width and update VPM output size accordingly
+          * to ensure we can fit our program in memory. Available widths are
+@@ -964,18 +979,20 @@
+          * requirements from other stages and choose a smaller dispatch
+          * width if needed to fit the program in VPM memory.
+          */
+-        prog_data->simd_width = 16;
+-        while ((prog_data->simd_width > 1 && prog_data->vpm_output_size > 16) ||
+-               prog_data->simd_width == 2) {
+-                prog_data->simd_width >>= 1;
+-                prog_data->vpm_output_size =
+-                        align(prog_data->vpm_output_size, 2) / 2;
+-        }
+-        assert(prog_data->vpm_output_size <= 16);
+-        assert(prog_data->simd_width != 2);
++        UNUSED bool fits = v3d_gs_set_output_size(prog_data, c->vpm_output_size);
++        assert(fits);
+
+         prog_data->out_prim_type = c->s->info.gs.output_primitive;
+         prog_data->num_invocations = c->s->info.gs.invocations;
++        prog_data->writes_viewport = c->writes_viewport;
++        prog_data->layer_is_viewport = c->layer_is_viewport;
++        prog_data->split_strips = c->split_strips;
++        if (c->writes_viewport && !c->viewport_order) {
++                unsigned extra = c->gs_key->is_coord ? 0 :
++                        v3d_viewport_order_varyings(prog_data->out_prim_type);
++                prog_data->viewport_order_size = c->vpm_output_size +
++                        c->s->info.gs.vertices_out * extra;
++        }
+
+         prog_data->writes_psiz =
+             c->s->info.outputs_written & VARYING_BIT_PSIZ;
+@@ -1070,17 +1087,15 @@
+ }
+
+ static uint64_t *
+-v3d_return_qpu_insts(struct v3d_compile *c, uint32_t *final_assembly_size)
++v3d_return_qpu_insts(struct v3d_compile *c, uint32_t size)
+ {
+-        *final_assembly_size = c->qpu_inst_count * sizeof(uint64_t);
+-
+-        uint64_t *qpu_insts = malloc(*final_assembly_size);
++        uint64_t *qpu_insts = malloc(size);
+         if (!qpu_insts) {
+                 vir_compile_destroy(c);
+                 return NULL;
+         }
+
+-        memcpy(qpu_insts, c->qpu_insts, *final_assembly_size);
++        memcpy(qpu_insts, c->qpu_insts, size);
+
+         vir_compile_destroy(c);
+
+@@ -1392,6 +1407,12 @@
+
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_output:
++                if (c->writes_viewport) {
++                        dep->klass = V3D_DEPENDENCY_CLASS_GS_VPM_OUTPUT_0;
++                        dep->type = NIR_SCHEDULE_WRITE_DEPENDENCY;
++                        return true;
++                }
++
+                 /* Writing to location 0 overwrites the value passed in for
+                  * gl_PrimitiveID on geometry shaders
+                  */
+@@ -1990,6 +2011,10 @@
+                 break;
+         case MESA_SHADER_GEOMETRY:
+                 v3d_nir_lower_gs_late(c);
++                if (!v3d_nir_lower_gs_viewport(c)) {
++                        c->compilation_result = V3D_COMPILATION_FAILED;
++                        return;
++                }
+                 break;
+         case MESA_SHADER_FRAGMENT:
+                 v3d_nir_lower_fs_late(c);
+@@ -2357,7 +2382,8 @@
+ {
+         assert(p->probe_only);
+         p->probe_only = false;
+-        v3d_nir_to_vir_finish(p);
++        if (p->compilation_result != V3D_COMPILATION_FAILED)
++                v3d_nir_to_vir_finish(p);
+ }
+
+ /* qsort comparator: order by pre-spill pressure, breaking ties on the strategy
+@@ -2612,6 +2638,7 @@
+ {
+         struct v3d_compile *c = NULL;
+         struct v3d_compile *best_c = NULL;
++        *final_assembly_size = 0;
+
+         MESA_TRACE_FUNC();
+
+@@ -2696,7 +2723,12 @@
+
+         struct v3d_prog_data *prog_data;
+
++        *final_assembly_size = c->qpu_inst_count * sizeof(uint64_t);
+         prog_data = rzalloc_size(NULL, v3d_prog_data_size(c->s->info.stage));
++        if (!prog_data) {
++                vir_compile_destroy(c);
++                return NULL;
++        }
+
+         v3d_set_prog_data(c, prog_data);
+
+@@ -2712,7 +2744,7 @@
+                 free(shaderdb);
+         }
+
+-       return v3d_return_qpu_insts(c, final_assembly_size);
++        return v3d_return_qpu_insts(c, *final_assembly_size);
+ }
+
+ void
+@@ -3077,6 +3109,18 @@
+ }
+
+ bool
++v3d_viewport_order_fits_vpm(struct v3d_device_info *devinfo,
++                            struct v3d_vs_prog_data *vs,
++                            const struct v3d_gs_prog_data *gs)
++{
++   struct v3d_gs_prog_data order = { 0 };
++   struct vpm_config cfg;
++   return gs->viewport_order_size &&
++          v3d_gs_set_output_size(&order, gs->viewport_order_size) &&
++          compute_vpm_config_gs(devinfo, vs, &order, &cfg);
++}
++
++bool
+ v3d_compute_vpm_config(struct v3d_device_info *devinfo,
+                        struct v3d_vs_prog_data *vs_bin,
+                        struct v3d_vs_prog_data *vs,
+--- a/src/broadcom/compiler/vir_dump.c
++++ b/src/broadcom/compiler/vir_dump.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Name the viewport mask and table uniforms. */
+
+ #include "broadcom/common/v3d_device_info.h"
+ #include "v3d_compiler.h"
+@@ -37,6 +38,8 @@
+                 [QUNIFORM_VIEWPORT_Y_SCALE] = "vp_y_scale",
+                 [QUNIFORM_VIEWPORT_Z_OFFSET] = "vp_z_offset",
+                 [QUNIFORM_VIEWPORT_Z_SCALE] = "vp_z_scale",
++                [QUNIFORM_VIEWPORT_MASK] = "vp_mask",
++                [QUNIFORM_VIEWPORT_TABLE] = "vp_table",
+                 [QUNIFORM_SHARED_OFFSET] = "shared_offset",
+         };
+
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Repeat draws by viewport and handle overlap. */
+ /* Modified 2026-12-15: Propagate recording errors through graphics and compute commands. */
+
+ #include "broadcom/common/v3d_csd.h"
+@@ -2242,7 +2243,8 @@
+    float s = vp_state->scale[vp_idx][2];
+
+    assert(cmd_buffer->state.gfx.pipeline);
+-   if (cmd_buffer->state.gfx.pipeline->negative_one_to_one) {
++   if (vp_idx != V3DV_COMMON_VIEWPORT &&
++       cmd_buffer->state.gfx.pipeline->negative_one_to_one) {
+       t = (t + vk_vp_state->viewports[vp_idx].maxDepth) * 0.5f;
+       s *= 0.5f;
+    }
+@@ -2281,11 +2283,6 @@
+    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES);
+ }
+
+-/* We keep a custom CmdSetViewport because we want to cache the outcome of
+- * viewport_compute_xform, and because we need to set the viewport count. This
+- * is specially relevant to our case because we are pushing/popping the
+- * dynamic state as part of the meta operations.
+- */
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdSetViewport(VkCommandBuffer commandBuffer,
+                     uint32_t firstViewport,
+@@ -2300,9 +2297,14 @@
+    assert(firstViewport < MAX_VIEWPORTS);
+    assert(total_count >= 1 && total_count <= MAX_VIEWPORTS);
+
+-   vk_common_CmdSetViewportWithCount(commandBuffer,
+-                                     total_count,
+-                                     pViewports);
++   if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT)) {
++      dyn->vp.viewport_count = total_count;
++      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
++      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
++   }
++
++   vk_common_CmdSetViewport(commandBuffer, firstViewport, viewportCount,
++                            pViewports);
+
+    for (uint32_t i = firstViewport; i < total_count; i++) {
+       v3d_X((&cmd_buffer->device->devinfo), viewport_compute_xform)
+@@ -2316,41 +2318,39 @@
+                              uint32_t viewportCount,
+                              const VkViewport *pViewports)
+ {
++   vk_common_CmdSetViewportWithCount(commandBuffer, viewportCount, pViewports);
+    v3dv_CmdSetViewport(commandBuffer, 0, viewportCount, pViewports);
+ }
+
+-/* We keep a custom CmdSetScissor because we need to set the scissor
+- * count. This is specially relevant to our case because we are
+- * pushing/popping the dynamic state as part of the meta operations.
+- */
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdSetScissor(VkCommandBuffer commandBuffer,
+                    uint32_t firstScissor,
+                    uint32_t scissorCount,
+                    const VkRect2D *pScissors)
+ {
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
++
+    assert(firstScissor < MAX_SCISSORS);
+    assert(firstScissor + scissorCount >= 1 &&
+           firstScissor + scissorCount <= MAX_SCISSORS);
+
+-   vk_common_CmdSetScissorWithCount(commandBuffer,
+-                                    firstScissor + scissorCount,
+-                                    pScissors);
++   if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT)) {
++      dyn->vp.scissor_count = firstScissor + scissorCount;
++      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
++      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
++   }
++
++   vk_common_CmdSetScissor(commandBuffer, firstScissor, scissorCount,
++                           pScissors);
+ }
+
+-static void
+-emit_scissor(struct v3dv_cmd_buffer *cmd_buffer)
++static VkRect2D
++get_clip_window(struct v3dv_cmd_buffer *cmd_buffer, uint32_t vp_idx)
+ {
+-   if (cmd_buffer->vk.dynamic_graphics_state.vp.viewport_count == 0)
+-      return;
+-
+    struct v3dv_dynamic_state *dynamic = &cmd_buffer->state.dynamic;
+-
+-   /* FIXME: right now we only support one viewport. viewports[0] would work
+-    * now, but would need to change if we allow multiple viewports.
+-    */
+-   float *vptranslate = dynamic->viewport.translate[0];
+-   float *vpscale = dynamic->viewport.scale[0];
++   float *vptranslate = dynamic->viewport.translate[vp_idx];
++   float *vpscale = dynamic->viewport.scale[vp_idx];
+    assert(vpscale[0] >= 0);
+
+    float vp_minx = vptranslate[0] - vpscale[0];
+@@ -2388,14 +2388,11 @@
+                         cmd_buffer->state.render_area.extent.height);
+
+    /* Clip against user provided scissor if needed.
+-    *
+-    * FIXME: right now we only allow one scissor. Below would need to be
+-    * updated if we support more
+     */
+-   struct vk_dynamic_graphics_state *vk_dyn =
++   const struct vk_dynamic_graphics_state *vk_dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   if (vk_dyn->vp.scissor_count > 0) {
+-      VkRect2D *scissor = &vk_dyn->vp.scissors[0];
++   if (vp_idx < vk_dyn->vp.scissor_count) {
++      const VkRect2D *scissor = &vk_dyn->vp.scissors[vp_idx];
+       minx = MAX2(minx, scissor->offset.x);
+       miny = MAX2(miny, scissor->offset.y);
+       maxx = MIN2(maxx, scissor->offset.x + scissor->extent.width);
+@@ -2410,10 +2407,25 @@
+    if (miny > maxy)
+       maxy = miny;
+
+-   cmd_buffer->state.clip_window.offset.x = minx;
+-   cmd_buffer->state.clip_window.offset.y = miny;
+-   cmd_buffer->state.clip_window.extent.width = maxx - minx;
+-   cmd_buffer->state.clip_window.extent.height = maxy - miny;
++   return (VkRect2D) {
++      .offset = { minx, miny },
++      .extent = { maxx - minx, maxy - miny },
++   };
++}
++
++static void
++emit_scissor(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct vk_dynamic_graphics_state *vk_dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++
++   if (vk_dyn->vp.viewport_count == 0)
++      return;
++
++   const uint32_t vp_idx = cmd_buffer->state.active_viewport;
++   cmd_buffer->state.clip_window = vp_idx == V3DV_COMMON_VIEWPORT ?
++      cmd_buffer->state.common_viewport.rect :
++      get_clip_window(cmd_buffer, vp_idx);
+
+    v3d_X((&cmd_buffer->device->devinfo), job_emit_clip_window)
+       (cmd_buffer->state.job, &cmd_buffer->state.clip_window);
+@@ -2421,6 +2433,85 @@
+    BITSET_CLEAR(vk_dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+ }
+
++static void
++emit_viewport_table(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct v3dv_job *job = state->job;
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   const struct v3dv_viewport_state *vps = &state->dynamic.viewport;
++
++   if (state->common_viewport.table_job == job)
++      return;
++
++   const uint32_t entry_count = MAX_VIEWPORTS;
++   v3dv_cl_ensure_space(&job->indirect,
++                        entry_count * sizeof(struct v3d_viewport_order_entry),
++                        16);
++   v3dv_return_if_oom(cmd_buffer, NULL);
++
++   const float granularity =
++      cmd_buffer->device->devinfo.clipper_xy_granularity;
++   const float *common_scale = vps->scale[V3DV_COMMON_VIEWPORT];
++   const float *common_translate = vps->translate[V3DV_COMMON_VIEWPORT];
++   const bool negative_one_to_one = state->gfx.pipeline->negative_one_to_one;
++   const bool z_clip = cmd_buffer->device->devinfo.ver == 42 ||
++      vk_rasterization_state_depth_clip_enable(&dyn->rs);
++
++   struct v3dv_cl_reloc address = v3dv_cl_get_address(&job->indirect);
++   struct v3d_viewport_order_entry *entry = (void *)cl_start(&job->indirect);
++
++   u_foreach_bit(i, state->viewport_mask) {
++      struct v3d_viewport_order_entry e = { 0 };
++      float translate[3], scale[3];
++      memcpy(translate, vps->translate[i], sizeof(translate));
++      memcpy(scale, vps->scale[i], sizeof(scale));
++      v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, i,
++                                                 &translate[2], &scale[2]);
++
++      for (int c = 0; c < 2; c++) {
++         const float offset =
++            roundf(translate[c] * 256.0f) / 256.0f - common_translate[c];
++         e.xy_scale[c] = scale[c] * granularity;
++         e.xy_offset[c] = lroundf(offset * granularity);
++      }
++      e.z_scale = scale[2];
++      e.z_offset = translate[2];
++
++      if (state->common_viewport.same_depth_range) {
++         e.clip_z[0] = 1.0f;
++         e.clip_z[1] = 0.0f;
++      } else {
++         e.clip_z[0] = scale[2] / common_scale[2];
++         e.clip_z[1] = (translate[2] - common_translate[2]) / common_scale[2];
++      }
++
++      const VkRect2D rect = get_clip_window(cmd_buffer, i);
++      const float half[2] = { rect.extent.width * 0.5f, rect.extent.height * 0.5f };
++      const float center[2] = { rect.offset.x + half[0], rect.offset.y + half[1] };
++      for (int c = 0; c < 2; c++) {
++         e.rect[c] = center[c];
++         e.rect[2 + c] = half[c];
++         e.bounds_scale[c] = scale[c] / half[c];
++         e.bounds_offset[c] = (translate[c] - center[c]) / half[c];
++      }
++
++      if (z_clip && !state->common_viewport.same_depth_range) {
++         const float margin = 1.0f - 1e-6f;
++         e.bounds_scale[2] = negative_one_to_one ? margin : 2.0f * margin;
++         e.bounds_offset[2] = negative_one_to_one ? 0.0f : -margin;
++      }
++
++      entry[i] = e;
++   }
++
++   cl_advance_and_end(&job->indirect, entry_count * sizeof(*entry));
++
++   state->common_viewport.table_job = job;
++   state->common_viewport.table_address = address.bo->offset + address.offset;
++}
++
+ static bool
+ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+ {
+@@ -2500,6 +2591,9 @@
+                                    has_new_descriptors_gs;
+
+       if (needs_gs_update) {
++         if (pipeline->viewport_order)
++            emit_viewport_table(cmd_buffer);
++
+          struct v3dv_shader_variant *gs_variant =
+             pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY];
+
+@@ -2523,7 +2617,7 @@
+       has_new_push_constants &&
+       (cmd_buffer->state.dirty_push_constants_stages & VK_SHADER_STAGE_VERTEX_BIT);
+
+-   const bool needs_vs_update = has_new_viewport ||
++   const bool needs_vs_update = (has_new_viewport && !pipeline->has_gs) ||
+                                 has_new_view_index ||
+                                 has_new_draw_id ||
+                                 has_new_pipeline ||
+@@ -2608,6 +2702,8 @@
+    state->meta.gfx.pipeline = state->gfx.pipeline;
+    vk_dynamic_graphics_state_copy(&state->meta.dynamic_graphics_state,
+                                   &cmd_buffer->vk.dynamic_graphics_state);
++   state->meta.dynamic_graphics_state.vp =
++      cmd_buffer->vk.dynamic_graphics_state.vp;
+    memcpy(&state->meta.dynamic, &state->dynamic, sizeof(state->dynamic));
+
+    struct v3dv_descriptor_state *gfx_descriptor_state =
+@@ -2682,8 +2778,12 @@
+    }
+
+    /* Restore dynamic state */
+-   vk_dynamic_graphics_state_copy(&cmd_buffer->vk.dynamic_graphics_state,
+-                                  &state->meta.dynamic_graphics_state);
++   struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   vk_dynamic_graphics_state_copy(dyn, &state->meta.dynamic_graphics_state);
++   dyn->vp = state->meta.dynamic_graphics_state.vp;
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+    memcpy(&state->dynamic, &state->meta.dynamic, sizeof(state->dynamic));
+    state->dirty = ~0;
+
+@@ -3138,6 +3238,233 @@
+    }
+ }
+
++static ALWAYS_INLINE void
++cmd_buffer_set_viewport(struct v3dv_cmd_buffer *cmd_buffer,
++                        uint32_t viewport, uint32_t viewport_mask)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++
++   if (viewport == state->active_viewport &&
++       viewport_mask == state->viewport_mask) {
++      return;
++   }
++
++   state->active_viewport = viewport;
++   state->viewport_mask = viewport_mask;
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
++}
++
++struct draw_passes {
++   uint32_t all_views;
++   uint32_t views;
++   uint32_t viewport_count;
++   uint32_t next_viewport;
++};
++
++static bool
++viewports_overlap(const struct v3dv_viewport_passes *passes, const VkRect2D *rects)
++{
++   for (uint32_t i = 0; i < passes->count; i++) {
++      const VkRect2D *a = &rects[passes->viewports[i]];
++      for (uint32_t j = i + 1; j < passes->count; j++) {
++         const VkRect2D *b = &rects[passes->viewports[j]];
++         if (a->offset.x < b->offset.x + (int32_t)b->extent.width &&
++             b->offset.x < a->offset.x + (int32_t)a->extent.width &&
++             a->offset.y < b->offset.y + (int32_t)b->extent.height &&
++             b->offset.y < a->offset.y + (int32_t)a->extent.height)
++            return true;
++      }
++   }
++   return false;
++}
++
++static void
++cmd_buffer_set_pipeline_variant(struct v3dv_cmd_buffer *cmd_buffer,
++                                struct v3dv_pipeline *pipeline)
++{
++   if (cmd_buffer->state.gfx.pipeline != pipeline) {
++      cmd_buffer->state.gfx.pipeline = pipeline;
++      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_PIPELINE;
++   }
++}
++
++static bool
++cmd_buffer_set_common_viewport(struct v3dv_cmd_buffer *cmd_buffer,
++                               const struct v3dv_viewport_passes *passes,
++                               const VkRect2D *rects)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   const VkViewport *viewports = dyn->vp.viewports;
++
++   const uint32_t first = passes->viewports[0];
++   int32_t min[2] = { INT32_MAX, INT32_MAX };
++   int32_t max[2] = { INT32_MIN, INT32_MIN };
++   float min_depth = 1.0f, max_depth = 0.0f;
++   bool same_depth_range = true;
++   uint32_t mask = 0;
++   for (uint32_t p = 0; p < passes->count; p++) {
++      const uint32_t i = passes->viewports[p];
++      min[0] = MIN2(min[0], rects[i].offset.x);
++      min[1] = MIN2(min[1], rects[i].offset.y);
++      max[0] = MAX2(max[0], rects[i].offset.x + (int32_t)rects[i].extent.width);
++      max[1] = MAX2(max[1], rects[i].offset.y + (int32_t)rects[i].extent.height);
++      min_depth = MIN3(min_depth, viewports[i].minDepth, viewports[i].maxDepth);
++      max_depth = MAX3(max_depth, viewports[i].minDepth, viewports[i].maxDepth);
++      same_depth_range &= viewports[i].minDepth == viewports[first].minDepth &&
++                          viewports[i].maxDepth == viewports[first].maxDepth;
++      mask |= passes->masks[p];
++   }
++
++   if (dyn->rs.depth_clamp_enable && !same_depth_range)
++      return false;
++
++   float *translate = state->dynamic.viewport.translate[V3DV_COMMON_VIEWPORT];
++   float *scale = state->dynamic.viewport.scale[V3DV_COMMON_VIEWPORT];
++   for (int c = 0; c < 2; c++) {
++      translate[c] = min[c] + (max[c] - min[c]) / 2;
++      scale[c] = max[c] - translate[c];
++   }
++   scale[0] = scale[1] = MAX2(scale[0], scale[1]);
++
++   if (same_depth_range) {
++      v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, first,
++                                                 &translate[2], &scale[2]);
++   } else {
++      const float range = MAX2(max_depth - min_depth, 0.01f);
++      const bool center = state->gfx.pipeline->negative_one_to_one;
++      translate[2] = center ? min_depth + range * 0.5f : min_depth;
++      scale[2] = center ? range * 0.5f : range;
++   }
++
++   state->common_viewport.rect = (VkRect2D) {
++      .offset = { min[0], min[1] },
++      .extent = { max[0] - min[0], max[1] - min[1] },
++   };
++   state->common_viewport.same_depth_range = same_depth_range;
++   state->common_viewport.viewport_count = dyn->vp.viewport_count;
++   state->common_viewport.scissor_count = dyn->vp.scissor_count;
++   state->common_viewport.table_job = NULL;
++
++   state->active_viewport = V3DV_COMMON_VIEWPORT;
++   state->viewport_mask = mask;
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
++   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
++   return true;
++}
++
++static ATTRIBUTE_NOINLINE uint32_t
++cmd_buffer_init_viewport_passes(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct v3dv_viewport_passes *passes = &state->viewport_passes;
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   const struct vk_viewport_state *vp = &dyn->vp;
++   struct v3dv_pipeline *pipeline = state->gfx.pipeline;
++   VkRect2D rects[MAX_VIEWPORTS];
++
++   if (pipeline->viewport_order &&
++       state->active_viewport == V3DV_COMMON_VIEWPORT &&
++       state->common_viewport.viewport_count == vp->viewport_count &&
++       state->common_viewport.scissor_count == vp->scissor_count &&
++       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) &&
++       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS)) {
++      return 1;
++   }
++
++   if (pipeline->viewport_order)
++      pipeline = pipeline->viewport_order_owner;
++
++   passes->count = 0;
++   for (uint32_t i = 0; i < vp->viewport_count; i++) {
++      uint32_t p;
++      for (p = 0; p < passes->count; p++) {
++         const uint32_t j = passes->viewports[p];
++         if (!memcmp(&vp->viewports[i], &vp->viewports[j],
++                     sizeof(vp->viewports[i])) &&
++             !memcmp(&vp->scissors[i], &vp->scissors[j],
++                     sizeof(vp->scissors[i]))) {
++            passes->masks[p] |= BITFIELD_BIT(i);
++            break;
++         }
++      }
++      if (p < passes->count)
++         continue;
++
++      rects[i] = get_clip_window(cmd_buffer, i);
++      if (rects[i].extent.width == 0 || rects[i].extent.height == 0)
++         continue;
++
++      passes->viewports[p] = i;
++      passes->masks[p] = BITFIELD_BIT(i);
++      passes->count++;
++   }
++
++   if (passes->count == 0) {
++      passes->viewports[0] = 0;
++      passes->masks[0] = BITFIELD_BIT(0);
++      passes->count = 1;
++   }
++
++   if (passes->count > 1 && pipeline->viewports_share_layers &&
++       viewports_overlap(passes, rects)) {
++      if (pipeline->viewport_order_pipeline &&
++          cmd_buffer_set_common_viewport(cmd_buffer, passes, rects)) {
++         cmd_buffer_set_pipeline_variant(cmd_buffer,
++                                         pipeline->viewport_order_pipeline);
++         return 1;
++      }
++      perf_debug("Viewports overlap: primitives are drawn in viewport order, "
++                 "not in API order.\n");
++   }
++
++   cmd_buffer_set_pipeline_variant(cmd_buffer, pipeline);
++   cmd_buffer_set_viewport(cmd_buffer, passes->viewports[0],
++                           passes->masks[0]);
++   return passes->count;
++}
++
++static ALWAYS_INLINE void
++draw_passes_init(struct draw_passes *passes, struct v3dv_cmd_buffer *cmd_buffer)
++{
++   const struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   const struct v3dv_pipeline *pipeline = state->gfx.pipeline;
++
++   passes->all_views = state->pass->multiview_enabled ?
++      state->pass->subpasses[state->subpass_idx].view_mask : 1;
++   passes->views = passes->all_views;
++   passes->next_viewport = 1;
++
++   if (unlikely(pipeline->gs_writes_viewport)) {
++      passes->viewport_count = cmd_buffer_init_viewport_passes(cmd_buffer);
++   } else {
++      passes->viewport_count = 1;
++      cmd_buffer_set_viewport(cmd_buffer, 0, BITFIELD_BIT(0));
++   }
++}
++
++static ALWAYS_INLINE bool
++draw_passes_next(struct draw_passes *passes, struct v3dv_cmd_buffer *cmd_buffer)
++{
++   if (!passes->views) {
++      if (likely(passes->next_viewport >= passes->viewport_count))
++         return false;
++      const struct v3dv_viewport_passes *vps =
++         &cmd_buffer->state.viewport_passes;
++      const uint32_t vp = passes->next_viewport++;
++      cmd_buffer_set_viewport(cmd_buffer, vps->viewports[vp], vps->masks[vp]);
++      passes->views = passes->all_views;
++   }
++
++   cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&passes->views));
++   return true;
++}
++
+ static void
+ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+                 struct v3dv_draw_info *info)
+@@ -3145,17 +3472,9 @@
+    uint32_t vertex_count =
+       info->vertex_count * info->instance_count;
+
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw)(cmd_buffer, info);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++   struct draw_passes passes;
++   draw_passes_init(&passes, cmd_buffer);
++   while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, false, vertex_count);
+       v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw)(cmd_buffer, info);
+    }
+@@ -3225,19 +3544,9 @@
+
+    uint32_t vertex_count = indexCount * instanceCount;
+
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-         (cmd_buffer, indexCount, instanceCount,
+-          firstIndex, vertexOffset, firstInstance);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++   struct draw_passes passes;
++   draw_passes_init(&passes, cmd_buffer);
++   while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+       v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+          (cmd_buffer, indexCount, instanceCount,
+@@ -3267,18 +3576,9 @@
+       cmd_buffer->state.draw_id = i;
+       cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
+
+-      struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-      if (likely(!pass->multiview_enabled)) {
+-         cmd_buffer_set_view_index(cmd_buffer, 0);
+-         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
+-         continue;
+-      }
+-      uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-      while (view_mask) {
+-         cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++      struct draw_passes passes;
++      draw_passes_init(&passes, cmd_buffer);
++      while (draw_passes_next(&passes, cmd_buffer)) {
+          v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+          v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+             (cmd_buffer, draw->indexCount, instanceCount,
+@@ -3301,18 +3601,9 @@
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++   struct draw_passes passes;
++   draw_passes_init(&passes, cmd_buffer);
++   while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, true, 0);
+       v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indirect)
+          (cmd_buffer, buffer, offset, drawCount, stride);
+@@ -3333,18 +3624,9 @@
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_indexed_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++   struct draw_passes passes;
++   draw_passes_init(&passes, cmd_buffer);
++   while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, true, 0);
+       v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_indexed_indirect)
+          (cmd_buffer, buffer, offset, drawCount, stride);
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Track viewport passes and the common viewport. */
+ /* Modified 2026-12-15: Track the first host or device allocation error. */
+ #ifndef V3DV_CMD_BUFFER_H
+ #define V3DV_CMD_BUFFER_H
+@@ -495,6 +496,24 @@
+    /* Current view index for multiview rendering */
+    uint32_t view_index;
+
++   uint32_t active_viewport;
++   uint32_t viewport_mask;
++
++   struct v3dv_viewport_passes {
++      uint32_t count;
++      uint8_t viewports[MAX_VIEWPORTS];
++      uint16_t masks[MAX_VIEWPORTS];
++   } viewport_passes;
++
++   struct {
++      VkRect2D rect;
++      bool same_depth_range;
++      uint32_t viewport_count;
++      uint32_t scissor_count;
++      struct v3dv_job *table_job;
++      uint32_t table_address;
++   } common_viewport;
++
+    /* Current draw ID for multidraw */
+    uint32_t draw_id;
+
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Enable multiViewport. */
+ /* Modified 2026-12-19: Report imported IOSurfaces in memory events. */
+ /* Modified 2026-12-18: Validate IOSurface imports, track CPU maps, size explicit layouts to their data and refuse buffers on IOSurface memory. */
+ /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
+@@ -375,7 +376,7 @@
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = true,
+-      .multiViewport = false,
++      .multiViewport = true,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = true,
+       .textureCompressionASTC_LDR = true,
+--- a/src/broadcom/vulkan/v3dv_limits.h
++++ b/src/broadcom/vulkan/v3dv_limits.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Allow 16 viewports and 16 scissors. */
+ /* Modified 2026-12-13: Use the negotiated allocation limit on PIE. */
+ #ifndef V3DV_LIMITS_H
+ #define V3DV_LIMITS_H
+@@ -34,12 +35,8 @@
+ #endif
+
+
+-/* From vulkan spec "If the multiple viewports feature is not enabled,
+- * scissorCount must be 1", ditto for viewportCount. For now we don't support
+- * that feature.
+- */
+-#define MAX_VIEWPORTS 1
+-#define MAX_SCISSORS  1
++#define MAX_VIEWPORTS 16
++#define MAX_SCISSORS  16
+
+ #define MAX_VBS 16
+ #define MAX_VERTEX_ATTRIBS 16
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Build a pipeline for overlapping viewports. */
+
+ #include "vk_util.h"
+
+@@ -127,6 +128,8 @@
+       pipeline->default_attribute_values = NULL;
+    }
+
++   v3dv_destroy_pipeline(pipeline->viewport_order_pipeline, device, pAllocator);
++
+    ralloc_free(pipeline->executables.mem_ctx);
+
+    if (pipeline->layout)
+@@ -1378,6 +1381,10 @@
+
+    key->is_coord = broadcom_shader_stage_is_binning(p_stage->stage);
+
++   key->viewport_order = pipeline->viewport_order;
++   key->num_render_outputs =
++      pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs->num_inputs;
++
+    assert(key->base.is_last_geometry_stage);
+    if (key->is_coord) {
+       /* Output varyings in the last binning shader are only used for transform
+@@ -1582,6 +1589,7 @@
+    bool ok = v3dv_bo_map(pipeline->device, bo, total_size);
+    if (!ok) {
+       mesa_loge("Failed to map source shader buffer");
++      v3dv_bo_free(pipeline->device, bo, 0);
+       return false;
+    }
+
+@@ -1670,7 +1678,7 @@
+ /* Checks that the pipeline has enough spill size to use for any of their
+  * variants
+  */
+-static void
++static VkResult
+ pipeline_check_spill_size(struct v3dv_pipeline *pipeline)
+ {
+    uint32_t max_spill_size = 0;
+@@ -1703,8 +1711,11 @@
+          v3dv_bo_alloc(device, total_spill_size, "spill", true,
+                        VK_OBJECT_TYPE_PIPELINE,
+                        vk_object_to_u64_handle(&pipeline->base));
++      if (!pipeline->spill.bo)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       pipeline->spill.size_per_thread = max_spill_size;
+    }
++   return VK_SUCCESS;
+ }
+
+ /**
+@@ -1787,7 +1798,7 @@
+
+    uint64_t *qpu_insts;
+    uint32_t qpu_insts_size;
+-   struct v3d_prog_data *prog_data;
++   struct v3d_prog_data *prog_data = NULL;
+    uint32_t prog_data_size = v3d_prog_data_size(gl_stage);
+
+    qpu_insts = v3d_compile(compiler,
+@@ -1803,7 +1814,10 @@
+       mesa_loge("Failed to compile %s prog %d NIR to VIR",
+                 broadcom_shader_stage_name(p_stage->stage),
+                 p_stage->program_id);
+-      *out_vk_result = VK_ERROR_UNKNOWN;
++      pipeline->shader_compile_failed = qpu_insts_size == 0;
++      *out_vk_result = pipeline->shader_compile_failed ?
++         VK_ERROR_UNKNOWN : VK_ERROR_OUT_OF_HOST_MEMORY;
++      ralloc_free(prog_data);
+    } else {
+       variant =
+          v3dv_shader_variant_create(pipeline->device, p_stage->stage,
+@@ -1811,6 +1825,10 @@
+                                     0, /* assembly_offset, no final value yet */
+                                     qpu_insts, qpu_insts_size,
+                                     out_vk_result);
++      if (!variant) {
++         free(qpu_insts);
++         ralloc_free(prog_data);
++      }
+    }
+    /* At this point we don't need anymore the nir shader, but we are freeing
+     * all the temporary p_stage structs used during the pipeline creation when
+@@ -2022,7 +2040,8 @@
+
+ static VkResult
+ pipeline_compile_geometry_shader(struct v3dv_pipeline *pipeline,
+-                                 const VkAllocationCallbacks *pAllocator)
++                                 const VkAllocationCallbacks *pAllocator,
++                                 const struct vk_graphics_pipeline_state *state)
+ {
+    struct v3dv_pipeline_stage *p_stage_gs =
+       pipeline->stages[BROADCOM_SHADER_GEOMETRY];
+@@ -2031,14 +2050,21 @@
+
+    assert(p_stage_gs);
+    assert(p_stage_gs_bin != NULL);
++
+    if (p_stage_gs_bin->nir == NULL) {
+       assert(p_stage_gs->nir);
+       p_stage_gs_bin->nir = nir_shader_clone(NULL, p_stage_gs->nir);
+    }
+
++   const bool provoking_vertex_last =
++      (p_stage_gs->nir->info.outputs_written & VARYING_BIT_VIEWPORT) &&
++      state->rs &&
++      state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++
+    VkResult vk_result;
+    struct v3d_gs_key key;
+    pipeline_populate_v3d_gs_key(&key, p_stage_gs);
++   key.provoking_vertex_last = provoking_vertex_last;
+    pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY] =
+       pipeline_compile_shader_variant(p_stage_gs, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+@@ -2046,6 +2072,9 @@
+       return vk_result;
+
+    pipeline_populate_v3d_gs_key(&key, p_stage_gs_bin);
++   key.provoking_vertex_last = provoking_vertex_last;
++   key.split_strips =
++      pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs->split_strips;
+    pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN] =
+       pipeline_compile_shader_variant(p_stage_gs_bin, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+@@ -2075,11 +2104,26 @@
+       NIR_PASS(_, p_stage_fs->nir, v3d_nir_lower_point_coord);
+    }
+
++   if (pipeline->viewport_order) {
++      const bool triangles =
++         p_stage_gs->nir->info.gs.output_primitive == MESA_PRIM_TRIANGLE_STRIP;
++      NIR_PASS(_, p_stage_fs->nir, v3d_nir_lower_viewport_order_fs, triangles,
++               key.msaa && !pipeline->sample_rate_shading);
++   }
++
+    VkResult vk_result;
+    pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT] =
+       pipeline_compile_shader_variant(p_stage_fs, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+
++   if (vk_result == VK_SUCCESS && p_stage_gs && !pipeline->viewport_order &&
++       (p_stage_gs->nir->info.outputs_written & VARYING_BIT_VIEWPORT)) {
++      struct v3d_fs_prog_data *fs =
++         pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs;
++      fs->can_viewport_order =
++         v3d_nir_can_lower_viewport_order_fs(p_stage_fs->nir, &key, fs,
++                                            p_stage_gs->nir->info.gs.output_primitive);
++   }
+    return vk_result;
+ }
+
+@@ -2095,6 +2139,9 @@
+    memset(key, 0, sizeof(*key));
+
+    key->line_smooth = pipeline->line_smooth;
++   key->viewport_order = pipeline->viewport_order;
++   key->viewport_order_sample_rate =
++      pipeline->viewport_order && pipeline->sample_rate_shading;
+
+    const struct vk_input_assembly_state *ia = state->ia;
+    assert(ia);
+@@ -2665,17 +2712,35 @@
+     */
+    bool needs_executable_info =
+       pipeline->flags & VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
++   const bool last = pipeline->has_gs && state->rs &&
++      state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++   struct v3dv_pipeline_key pipeline_key;
++   pipeline_populate_graphics_key(pipeline, &pipeline_key, pCreateInfo, state);
++   pipeline_hash_graphics(pipeline, &pipeline_key, pipeline->blake3);
+    if (!needs_executable_info) {
+-      struct v3dv_pipeline_key pipeline_key;
+-      pipeline_populate_graphics_key(pipeline, &pipeline_key, pCreateInfo, state);
+-      pipeline_hash_graphics(pipeline, &pipeline_key, pipeline->blake3);
+-
+       bool cache_hit = false;
+-
+       pipeline->shared_data =
+-         v3dv_pipeline_cache_search_for_pipeline(cache,
+-                                                 pipeline->blake3,
+-                                                 &cache_hit);
++         v3dv_pipeline_cache_search_for_pipeline(cache, pipeline->blake3, &cache_hit);
++
++      if (last && pipeline->shared_data) {
++         const struct v3d_gs_prog_data *gs =
++            pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs;
++         if (gs->writes_viewport) {
++            v3dv_pipeline_shared_data_unref(device, pipeline->shared_data);
++            pipeline->shared_data = NULL;
++         }
++      }
++      if (last && !pipeline->shared_data && cache) {
++         unsigned char last_hash[BLAKE3_KEY_LEN];
++         struct v3dv_pipeline_key probe = pipeline_key;
++         probe.provoking_vertex_last = true;
++         pipeline_hash_graphics(pipeline, &probe, last_hash);
++         cache_hit = false;
++         pipeline->shared_data =
++            v3dv_pipeline_cache_search_for_pipeline(cache, last_hash, &cache_hit);
++         if (pipeline->shared_data)
++            memcpy(pipeline->blake3, last_hash, sizeof(last_hash));
++      }
+
+       if (pipeline->shared_data != NULL) {
+          /* A correct pipeline must have at least a VS and FS */
+@@ -2772,9 +2837,17 @@
+
+    if (p_stage_gs) {
+       vk_result =
+-         pipeline_compile_geometry_shader(pipeline, pAllocator);
++         pipeline_compile_geometry_shader(pipeline, pAllocator, state);
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
++
++      const struct v3d_gs_prog_data *gs =
++         pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs;
++      if (last && gs->writes_viewport) {
++         pipeline_key.provoking_vertex_last = true;
++         pipeline_hash_graphics(pipeline, &pipeline_key, pipeline->blake3);
++         memcpy(pipeline->shared_data->blake3_key, pipeline->blake3, BLAKE3_KEY_LEN);
++      }
+    }
+
+    assert(!pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX] &&
+@@ -2794,11 +2867,13 @@
+    pipeline_check_buffer_device_address(pipeline);
+
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+-   write_creation_feedback(pipeline,
+-                           pCreateInfo->pNext,
+-                           &pipeline_feedback,
+-                           pCreateInfo->stageCount,
+-                           pCreateInfo->pStages);
++   if (!pipeline->viewport_order) {
++      write_creation_feedback(pipeline,
++                              pCreateInfo->pNext,
++                              &pipeline_feedback,
++                              pCreateInfo->stageCount,
++                              pCreateInfo->pStages);
++   }
+
+    /* Since we have the variants in the pipeline shared data we can now free
+     * the pipeline stages.
+@@ -2806,7 +2881,9 @@
+    if (!needs_executable_info)
+       pipeline_free_stages(device, pipeline, pAllocator);
+
+-   pipeline_check_spill_size(pipeline);
++   vk_result = pipeline_check_spill_size(pipeline);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
+
+    return compute_vpm_config(pipeline);
+ }
+@@ -2830,6 +2907,8 @@
+          pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN];
+       gs = gs_variant->prog_data.gs;
+       gs_bin = gs_bin_variant->prog_data.gs;
++      pipeline->gs_writes_viewport = gs->writes_viewport;
++      pipeline->viewports_share_layers = !gs->layer_is_viewport;
+    }
+
+    if (!v3d_compute_vpm_config(&pipeline->device->devinfo,
+@@ -3032,15 +3111,12 @@
+    struct v3dv_dynamic_state *v3dv_dyn = &pipeline->dynamic;
+    struct vk_dynamic_graphics_state *dyn = &pipeline->dynamic_graphics_state;
+
+-   if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+-       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS)) {
+-      /* FIXME: right now we don't support multiViewport so viewports[0] would
+-       * work now, but would need to change if we allow multiple viewports.
+-       */
+-      v3d_X((&device->devinfo), viewport_compute_xform)(&dyn->vp.viewports[0],
+-                                             v3dv_dyn->viewport.scale[0],
+-                                             v3dv_dyn->viewport.translate[0]);
+-
++   if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS)) {
++      for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
++         v3d_X((&device->devinfo), viewport_compute_xform)
++            (&dyn->vp.viewports[i], v3dv_dyn->viewport.scale[i],
++             v3dv_dyn->viewport.translate[i]);
++      }
+    }
+
+    v3dv_dyn->color_write_enable =
+@@ -3185,6 +3261,55 @@
+ }
+
+ static VkResult
++pipeline_create_viewport_order(struct v3dv_pipeline *pipeline,
++                               struct v3dv_pipeline_cache *cache,
++                               const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                               const VkAllocationCallbacks *pAllocator)
++{
++   struct v3dv_device *device = pipeline->device;
++   const struct vk_dynamic_graphics_state *dyn =
++      &pipeline->dynamic_graphics_state;
++
++   if (!pipeline->gs_writes_viewport || !pipeline->viewports_share_layers ||
++       !pipeline->rasterization_enabled)
++      return VK_SUCCESS;
++
++   if (BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) &&
++       dyn->vp.viewport_count < 2)
++      return VK_SUCCESS;
++
++   struct v3dv_shader_variant **variants = pipeline->shared_data->variants;
++   if (!variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs->can_viewport_order ||
++       !variants[BROADCOM_SHADER_GEOMETRY_BIN]->prog_data.gs->viewport_order_size ||
++       !v3d_viewport_order_fits_vpm(&device->devinfo,
++                                    variants[BROADCOM_SHADER_VERTEX]->prog_data.vs,
++                                    variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs))
++      return VK_SUCCESS;
++
++   struct v3dv_pipeline *order =
++      vk_object_zalloc(&device->vk, pAllocator, sizeof(*order),
++                       VK_OBJECT_TYPE_PIPELINE);
++   if (!order)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   order->flags = pipeline->flags;
++   order->viewport_order = true;
++   order->viewport_order_owner = pipeline;
++
++   VkResult result =
++      pipeline_init(order, device, cache, pCreateInfo, pAllocator);
++   if (result == VK_SUCCESS) {
++      pipeline->viewport_order_pipeline = order;
++      return VK_SUCCESS;
++   }
++
++   if (result == VK_ERROR_UNKNOWN && order->shader_compile_failed)
++      result = VK_SUCCESS;
++   v3dv_destroy_pipeline(order, device, pAllocator);
++   return result;
++}
++
++static VkResult
+ graphics_pipeline_create(VkDevice _device,
+                          VkPipelineCache _cache,
+                          const VkGraphicsPipelineCreateInfo *pCreateInfo,
+@@ -3213,6 +3338,10 @@
+
+    pipeline->flags = *flags;
+    result = pipeline_init(pipeline, device, cache, pCreateInfo, pAllocator);
++   if (result == VK_SUCCESS) {
++      result = pipeline_create_viewport_order(pipeline, cache, pCreateInfo,
++                                              pAllocator);
++   }
+
+    if (result != VK_SUCCESS) {
+       v3dv_destroy_pipeline(pipeline, device, pAllocator);
+@@ -3442,9 +3571,7 @@
+    if (!needs_executable_info)
+       pipeline_free_stages(device, pipeline, alloc);
+
+-   pipeline_check_spill_size(pipeline);
+-
+-   return VK_SUCCESS;
++   return pipeline_check_spill_size(pipeline);
+ }
+
+ static VkResult
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Store pipeline state for overlapping viewports. */
+ #ifndef V3DV_PIPELINE_H
+ #define V3DV_PIPELINE_H
+
+@@ -70,6 +71,9 @@
+    uint32_t va_swap_rb_mask;
+    bool has_multiview;
+    bool line_smooth;
++   bool provoking_vertex_last;
++   bool viewport_order;
++   bool viewport_order_sample_rate;
+ };
+
+ struct v3dv_pipeline_cache_stats {
+@@ -267,9 +271,11 @@
+    struct vk_pipeline_robustness_state robustness;
+ };
+
++#define V3DV_COMMON_VIEWPORT MAX_VIEWPORTS
++
+ struct v3dv_viewport_state {
+-   float translate[MAX_VIEWPORTS][3];
+-   float scale[MAX_VIEWPORTS][3];
++   float translate[MAX_VIEWPORTS + 1][3];
++   float scale[MAX_VIEWPORTS + 1][3];
+ };
+
+ enum v3dv_cmd_dirty_bits {
+@@ -349,6 +355,14 @@
+    /* Flags for whether optional pipeline stages are present, for convenience */
+    bool has_gs;
+
++   bool gs_writes_viewport;
++   bool viewports_share_layers;
++   bool viewport_order;
++   bool shader_compile_failed;
++
++   struct v3dv_pipeline *viewport_order_pipeline;
++   struct v3dv_pipeline *viewport_order_owner;
++
+    /* Whether any stage in this pipeline uses VK_KHR_buffer_device_address */
+    bool uses_buffer_device_address;
+
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -24,6 +24,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Write uniforms for the active viewport. */
+ /* Modified 2026-12-15: Stop writing uniforms when buffer allocation or mapping fails. */
+
+ #include "v3dv_device.h"
+@@ -484,6 +485,7 @@
+    struct v3d_uniform_list *uinfo =
+       &variant->prog_data.base->uniforms;
+    struct v3dv_dynamic_state *dynamic = &cmd_buffer->state.dynamic;
++   const uint32_t vp_idx = cmd_buffer->state.active_viewport;
+
+    struct v3dv_job *job = cmd_buffer->state.job;
+    assert(job);
+@@ -532,20 +534,20 @@
+          break;
+
+       case QUNIFORM_VIEWPORT_X_SCALE: {
+-         cl_aligned_f(&uniforms, dynamic->viewport.scale[0][0] *
++         cl_aligned_f(&uniforms, dynamic->viewport.scale[vp_idx][0] *
+                                  devinfo->clipper_xy_granularity);
+          break;
+       }
+
+       case QUNIFORM_VIEWPORT_Y_SCALE: {
+-         cl_aligned_f(&uniforms, dynamic->viewport.scale[0][1] *
++         cl_aligned_f(&uniforms, dynamic->viewport.scale[vp_idx][1] *
+                                  devinfo->clipper_xy_granularity);
+          break;
+       }
+
+       case QUNIFORM_VIEWPORT_Z_OFFSET: {
+          float translate_z;
+-         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
++         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, vp_idx,
+                                                     &translate_z, NULL);
+          cl_aligned_f(&uniforms, translate_z);
+          break;
+@@ -553,12 +555,22 @@
+
+       case QUNIFORM_VIEWPORT_Z_SCALE: {
+          float scale_z;
+-         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
++         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, vp_idx,
+                                                     NULL, &scale_z);
+          cl_aligned_f(&uniforms, scale_z);
+          break;
+       }
+
++      case QUNIFORM_VIEWPORT_MASK:
++         cl_aligned_u32(&uniforms, cmd_buffer->state.viewport_mask);
++         break;
++
++      case QUNIFORM_VIEWPORT_TABLE:
++         assert(cmd_buffer->state.common_viewport.table_job == job);
++         cl_aligned_u32(&uniforms,
++                        cmd_buffer->state.common_viewport.table_address);
++         break;
++
+       case QUNIFORM_SSBO_OFFSET:
+       case QUNIFORM_UBO_ADDR:
+       case QUNIFORM_GET_SSBO_SIZE:
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Emit the active viewport transform. */
+ /* Modified 2026-12-15: Check space for color masks and suspend packets. Release failed clones. */
+
+ #include "v3dv_device.h"
+@@ -1356,11 +1357,9 @@
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
+    assert(pipeline);
+
+-   /* FIXME: right now we don't support multiViewport so viewports[0] would
+-    * work now, but would need to change if we allow multiple viewports.
+-    */
+-   float *vptranslate = dynamic->viewport.translate[0];
+-   float *vpscale = dynamic->viewport.scale[0];
++   const uint32_t vp_idx = cmd_buffer->state.active_viewport;
++   float *vptranslate = dynamic->viewport.translate[vp_idx];
++   float *vpscale = dynamic->viewport.scale[vp_idx];
+
+    struct v3dv_job *job = cmd_buffer->state.job;
+    assert(job);
+@@ -1387,7 +1386,7 @@
+ #endif
+
+    float translate_z, scale_z;
+-   v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
++   v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, vp_idx,
+                                               &translate_z, &scale_z);
+
+ #if V3D_VERSION == 42
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -21,6 +21,7 @@
+  * IN THE SOFTWARE.
+  *
+  */
++/* Modified 2026-12-22: Treat V3D viewport loads as uniform. */
+
+ #include "nir.h"
+
+@@ -273,6 +274,8 @@
+    case nir_intrinsic_load_rasterization_stream:
+    case nir_intrinsic_load_num_vertices:
+    case nir_intrinsic_load_fb_layers_v3d:
++   case nir_intrinsic_load_viewport_mask_v3d:
++   case nir_intrinsic_load_viewport_table_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_tcs_tess_levels_to_tes_amd:
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -21,6 +21,7 @@
+ # FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ # IN THE SOFTWARE.
+ #
++# Modified 2026-12-22: Define V3D viewport mask and table loads.
+
+ # This file defines all the available intrinsics in one place.
+ #
+@@ -2473,6 +2474,12 @@
+ # the target framebuffer
+ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+
++intrinsic("load_viewport_mask_v3d", dest_comp=1, bit_sizes=[32],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
++intrinsic("load_viewport_table_v3d", dest_comp=1, bit_sizes=[32],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # V3D-specific intrinsic to load W coordinate from the fragment shader payload
+ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+
+--- a/src/compiler/nir/nir_opt_preamble.c
++++ b/src/compiler/nir/nir_opt_preamble.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Allow V3D viewport loads in the preamble. */
+
+ #include "util/set.h"
+ #include "nir.h"
+@@ -163,6 +164,8 @@
+    case nir_intrinsic_load_line_width:
+    case nir_intrinsic_load_aa_line_width:
+    case nir_intrinsic_load_fb_layers_v3d:
++   case nir_intrinsic_load_viewport_mask_v3d:
++   case nir_intrinsic_load_viewport_table_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_sample_positions_pan:
