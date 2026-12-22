@@ -546,7 +546,8 @@ int pie_gpu_bo_create_flags(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo 
    CFMutableDictionaryRef props=CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
    if(!props)return ENOMEM;
    const CFStringRef keys[]={kIOSurfaceAllocSize,kIOSurfaceWidth,kIOSurfaceHeight,kIOSurfaceBytesPerRow,kIOSurfaceBytesPerElement,CFSTR("IOSurfaceCacheMode")};
-   const int64_t values[]={(int64_t)size,1024,(int64_t)size/4096,4096,4,4};
+   const int64_t row=size>(64ULL<<20)?16384:4096;
+   const int64_t values[]={(int64_t)size,row/4,(int64_t)size/row,row,4,4};
    for(unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);i++){
       CFNumberRef number=CFNumberCreate(NULL,kCFNumberSInt64Type,&values[i]);
       if(!number){CFRelease(props);return ENOMEM;}CFDictionarySetValue(props,keys[i],number);CFRelease(number);

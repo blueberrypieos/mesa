@@ -1,3 +1,12 @@
+mesa (26.3.2+ds1-3) blueberry-pie-os; urgency=medium
+
+  * Allocate GPU buffers of 64 MiB and more.
+  * Link the shaders again on Mali Bifrost when a draw changes the vertex
+    shader and keeps the fragment shader. Such draws could lose the device.
+  * Logic operations on Mali use the contents of the attachment.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 23:01:54 +0000
+
 mesa (26.3.2+ds1-2) blueberry-pie-os; urgency=medium
 
   * Fail IOSurface timeline points for failed and discarded GPU work.

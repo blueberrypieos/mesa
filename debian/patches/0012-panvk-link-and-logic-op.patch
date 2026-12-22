@@ -1,0 +1,57 @@
+Description: Link changed vertex shaders and load the logic operation destination
+ Link the varyings again when a draw changes the vertex shader and keeps the
+ fragment shader.
+ Load the attachment for logic operations.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-21
+---
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-21: Link the shaders again when the vertex shader changes. */
+ 
+ #include "genxml/gen_macros.h"
+ 
+@@ -1205,7 +1206,7 @@ prepare_draw(struct panvk_cmd_buffer *cm
+       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+    }
+ 
+-   if (fs_user_dirty(cmdbuf)) {
++   if (gfx_state_dirty(cmdbuf, VS) || fs_user_dirty(cmdbuf)) {
+       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
+       if (result != VK_SUCCESS)
+          return result;
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-21: Load the destination for logic operations. */
+ 
+ #include "util/u_dynarray.h"
+ 
+@@ -132,7 +133,8 @@ emit_blend_desc(const struct pan_blend_s
+       }
+ 
+       cfg.srgb = util_format_is_srgb(rt->format);
+-      cfg.load_destination = pan_blend_reads_dest(rt->equation);
++      cfg.load_destination =
++         state->logicop_enable || pan_blend_reads_dest(rt->equation);
+       cfg.round_to_fb_precision = true;
+       cfg.blend_constant = constant;
+ 
+@@ -360,7 +362,8 @@ panvk_per_arch(blend_emit_descs)(struct
+        */
+       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
+ 
+-      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
++      blend_info->any_dest_read |=
++         bs.logicop_enable || pan_blend_reads_dest(rt->equation);
+ 
+       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
+          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;

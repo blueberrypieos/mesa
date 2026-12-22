@@ -9,3 +9,4 @@
 0009-iosurface.patch
 0010-iosurface-v3dv-runtime.patch
 0011-v3dv-copy-source-bounds.patch
+0012-panvk-link-and-logic-op.patch
