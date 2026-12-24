@@ -4095,6 +4095,24 @@ Copyright: 2019 Raspberry Pi Ltd
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 
+Files: debian/patches/0016-v3dv-uif-modifier-layout.patch
+ debian/patches/0017-v3dv-modifier-plane-count.patch
+ debian/patches/0019-v3dv-compressed-uploads.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
+
+Files: debian/patches/0018-panvk-plane-layout-error.patch
+Copyright: 2026 NXP
+ 2025 Arm Ltd.
+ 2021 Collabora Ltd.
+ 2026 Google LLC
+ 2016 Red Hat.
+ 2016 Bas Nieuwenhuizen
+ 2015 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
 License: Apache-2.0
  Apache License
  .

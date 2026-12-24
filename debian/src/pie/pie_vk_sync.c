@@ -257,12 +257,22 @@ failure_pending_locked(IOSurfaceTimelineRef timeline, uint64_t value)
    return false;
 }
 
+static bool
+tracked_locked(IOSurfaceTimelineID id)
+{
+   for (struct pie_vk_sync *handle = sync_handles; handle; handle = handle->next) {
+      if (IOSurfaceTimelineGetID(handle->timeline) == id)
+         return true;
+   }
+   return false;
+}
+
 static void
 note_failure_locked(IOSurfaceTimelineRef timeline, uint64_t value)
 {
-   if (IOSurfaceTimelineGetReachedValue(timeline) >= value)
-      return;
    IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
+   if (IOSurfaceTimelineGetReachedValue(timeline) >= value || !tracked_locked(id))
+      return;
    for (uint32_t i = 0; i < failure_count; i++) {
       if (IOSurfaceTimelineGetID(failures[i].timeline) == id) {
          failures[i].value = MAX2(failures[i].value, value);
@@ -536,11 +546,46 @@ fail:
    return result;
 }
 
-void
+static void
 pie_vk_sync_release(struct vk_sync *sync, uint64_t value)
 {
    if (!finish_promise(pie_timeline(sync), value, PIE_RELEASE))
       pie_drm_fail_current();
+}
+
+static struct vk_sync *
+hold_sync(struct pie_vk_sync_refs *refs, struct vk_sync *sync)
+{
+   struct pie_vk_sync *held = &refs->syncs[refs->sync_count++];
+   held->base = *sync;
+   held->timeline = (IOSurfaceTimelineRef)CFRetain(pie_timeline(sync));
+   return &held->base;
+}
+
+void
+pie_vk_sync_hold(struct pie_vk_sync_refs *refs, struct vk_sync_wait *waits, uint32_t wait_count,
+                 struct vk_sync_signal *signals, uint32_t signal_count)
+{
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (waits[i].sync->type == &pie_vk_sync_type)
+         waits[i].sync = hold_sync(refs, waits[i].sync);
+   }
+   for (uint32_t i = 0; i < signal_count; i++) {
+      if (signals[i].sync->type != &pie_vk_sync_type)
+         continue;
+      signals[i].sync = hold_sync(refs, signals[i].sync);
+      refs->signals[refs->signal_count++] = signals[i];
+   }
+}
+
+void
+pie_vk_sync_drop(struct pie_vk_sync_refs *refs)
+{
+   for (uint32_t i = 0; i < refs->signal_count; i++)
+      pie_vk_sync_release(refs->signals[i].sync, refs->signals[i].signal_value);
+   for (uint32_t i = 0; i < refs->sync_count; i++)
+      CFRelease(refs->syncs[i].timeline);
+   refs->sync_count = refs->signal_count = 0;
 }
 
 static VkResult
@@ -666,6 +711,14 @@ finish_batch_locked(struct pie_completion *finished)
    op_end_locked(&op);
 }
 
+static void
+wait_for_ops_locked(struct vk_sync *const *fences, uint32_t count, bool finishing)
+{
+   const uint64_t generation = completion_generation;
+   while (ops_before(generation, fences, count, finishing))
+      pthread_cond_wait(&completion_done, &completion_lock);
+}
+
 void
 pie_vk_sync_fail_device(struct vk_device *device)
 {
@@ -684,6 +737,7 @@ pie_vk_sync_fail_device(struct vk_device *device)
    }
    if (failed)
       finish_batch_locked(failed);
+   wait_for_ops_locked(NULL, 0, true);
    pthread_mutex_unlock(&completion_lock);
 
    bool ok = true;
@@ -718,9 +772,7 @@ waiting_for_job_status(void)
 static void
 settle_locked(struct vk_sync *const *fences, uint32_t count, bool finishing)
 {
-   const uint64_t generation = completion_generation;
-   while (ops_before(generation, fences, count, finishing))
-      pthread_cond_wait(&completion_done, &completion_lock);
+   wait_for_ops_locked(fences, count, finishing);
    struct pie_completion *finished = take_completions();
    if (finished)
       finish_batch_locked(finished);
@@ -979,15 +1031,7 @@ pie_timeline_finish(struct vk_device *device, struct vk_sync *sync)
          break;
       }
    }
-   IOSurfaceTimelineID id = IOSurfaceTimelineGetID(timeline);
-   bool remaining = false;
-   for (struct pie_vk_sync *other = sync_handles; other; other = other->next) {
-      if (IOSurfaceTimelineGetID(other->timeline) == id) {
-         remaining = true;
-         break;
-      }
-   }
-   prune_failures_locked(remaining ? NULL : timeline);
+   prune_failures_locked(tracked_locked(IOSurfaceTimelineGetID(timeline)) ? NULL : timeline);
    pthread_mutex_unlock(&promise_lock);
    CFRelease(timeline);
 }

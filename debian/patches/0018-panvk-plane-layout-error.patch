@@ -1,0 +1,31 @@
+Description: Report refused explicit plane layouts in PanVK
+ An explicit offset or pitch that the GPU can not use returns
+ VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT from vkCreateImage.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-23
+---
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -10,8 +10,9 @@
+  * Copyright © 2015 Intel Corporation
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-23: Report refused explicit plane layouts. */
+ /* Modified 2026-12-19: Unmap temporary CRC mappings through the PIE GPU service. */
+ /* Modified 2026-12-18: Validate explicit IOSurface image layouts. */
+
+ #include "pan_afbc.h"
+@@ -528,9 +529,10 @@
+       const uint8_t pan_plane = PAN_IMAGE_PLANE_INDEX_FROM(arch, image, plane);
+
+       pan_img->planes[pan_plane] = &image->planes[plane].plane;
+       if (!pan_image_layout_init(arch, pan_img, pan_plane, &plane_layout)) {
+-         return panvk_error(image->vk.base.device,
++         return panvk_error(image->vk.base.device, explicit_info ?
++                            VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT :
+                             VK_ERROR_INITIALIZATION_FAILED);
+       }
+
+       uint64_t size = image->planes[plane].plane.layout.data_size_B;

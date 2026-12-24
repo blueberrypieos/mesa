@@ -1,0 +1,478 @@
+Description: Use the UIF layout for V3DV images with the UIF modifier
+ Level zero of an image with DRM_FORMAT_MOD_BROADCOM_UIF uses UIF at
+ every size. Other processes and drivers expect this layout. Import tiled
+ IOSurfaces only into images with this layout.
+ An explicit UIF layout must have the pitch that the hardware derives
+ from the width. Report the depth pitch of the requested mip level.
+ Keep the original layout when copying compressed blocks. Alias one mip
+ level at a time with its size in blocks and its padding, for images of
+ every size. Read each layer from the original image. Copy between
+ compressed and other images with the shader, also from linear images.
+ Copy each layer of a linear image from its own place.
+ Size the image that stands for a buffer by the copied rows. The image
+ height of the buffer sets the distance of the layers.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -20,7 +20,9 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Report the depth pitch of the requested mip level. */
+ /* Modified 2026-12-23: Refuse linear images with rows that the tile buffer cannot address. */
++/* Modified 2026-12-22: Use UIF at level zero and the exact pitch for images with the UIF modifier. */
+ /* Modified 2026-12-18: Validate and record explicit image layouts. */
+
+ #include "v3dv_device.h"
+@@ -139,7 +141,8 @@
+           image->vk.samples == VK_SAMPLE_COUNT_4_BIT);
+    bool msaa = image->vk.samples != VK_SAMPLE_COUNT_1_BIT;
+
+-   bool uif_top = msaa;
++   bool uif_top = msaa ||
++                  image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+
+    assert(image->vk.array_layers > 0);
+    assert(depth > 0);
+@@ -244,7 +247,7 @@
+             return false;
+          if (plane_layouts[plane].rowPitch % image->planes[plane].cpp)
+             return false;
+-         if (image->tiled && (plane_layouts[plane].rowPitch % (4 * uif_block_w)))
++         if (image->tiled && plane_layouts[plane].rowPitch != slice->stride)
+             return false;
+          if (!image->tiled && plane_layouts[plane].rowPitch > V3DV_TLB_MAX_STRIDE)
+             return false;
+@@ -664,8 +667,7 @@
+       v3dv_layer_offset(image, subresource->mipLevel, subresource->arrayLayer,
+                         plane) - image->planes[plane].mem_offset;
+    layout->rowPitch = slice->stride;
+-   layout->depthPitch = image->vk.image_type == VK_IMAGE_TYPE_3D ?
+-                        image->planes[plane].cube_map_stride : 0;
++   layout->depthPitch = image->vk.image_type == VK_IMAGE_TYPE_3D ? slice->size : 0;
+    layout->arrayPitch = image->vk.array_layers > 1 ?
+                         image->planes[plane].cube_map_stride : 0;
+
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -20,6 +20,8 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Copy linear images to compressed images and each of their layers from its own place, size read-back images by the copied rows. */
++/* Modified 2026-12-23: Preserve compressed image layouts and alias each layer and mip level separately. */
+ /* Modified 2026-12-24: Check raster strides, copy linear images inside their buffers and report failed copies. */
+ /* Modified 2026-12-22: Pad the update buffer source and check the row length of TFU copies. */
+ /* Modified 2026-12-18: Bind the linear copy source at its image offset. */
+@@ -803,7 +805,9 @@
+       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+       .imageType = VK_IMAGE_TYPE_2D,
+       .format = info->dst_format,
+-      .extent = { info->buf_width, info->buf_height, 1 },
++      .extent = { info->buf_width,
++                  DIV_ROUND_UP(region->imageExtent.height, info->block_height),
++                  1 },
+       .mipLevels = 1,
+       .arrayLayers = 1,
+       .samples = VK_SAMPLE_COUNT_1_BIT,
+@@ -842,6 +846,26 @@
+    return result;
+ }
+
++/* Give the only level of alias the layout of mip_level in image. The texture
++ * unit derives the tiling from the size of the plane, so use the padded size.
++ */
++static void
++set_alias_level(struct v3dv_image *alias, const struct v3dv_image *image,
++                uint8_t plane, uint32_t mip_level)
++{
++   const uint32_t cpp = image->planes[plane].cpp;
++   struct v3d_resource_slice *slice = &alias->planes[plane].slices[0];
++   *slice = image->planes[plane].slices[mip_level];
++   slice->width = alias->vk.extent.width;
++   slice->height = alias->vk.extent.height;
++   alias->planes[plane].width = slice->stride / cpp;
++   alias->planes[plane].height =
++      slice->padded_height - slice->ub_pad * 2 * v3d_utile_height(cpp);
++   alias->planes[plane].cube_map_stride =
++      image->vk.image_type == VK_IMAGE_TYPE_3D ?
++      slice->size : image->planes[plane].cube_map_stride;
++}
++
+ /**
+  * Creates an image with a single mip level that aliases the memory of a
+  * mip level in another image, re-interpreting the memory with an uncompressed
+@@ -904,10 +928,10 @@
+     * optimal performance).
+     */
+    V3DV_FROM_HANDLE(v3dv_image, v3dv_alias, *alias);
+-   v3dv_alias->planes[plane].slices[0] = image->planes[plane].slices[mip_level];
+-   v3dv_alias->planes[plane].slices[0].width = info.extent.width;
+-   v3dv_alias->planes[plane].slices[0].height = info.extent.height;
++   set_alias_level(v3dv_alias, image, plane, mip_level);
+    v3dv_alias->planes[plane].slices[0].offset = 0;
++   v3dv_alias->planes[plane].size = image->planes[plane].slices[mip_level].size;
++   v3dv_alias->non_disjoint_size = v3dv_alias->planes[plane].size;
+    v3dv_alias->planes[plane].alignment = 64;
+
+    v3dv_cmd_buffer_add_private_obj(
+@@ -964,9 +988,11 @@
+    /* Copy requested layers */
+    VkResult result;
+    VkImageBlit2 blit_region;
+-   uint32_t mip_level = region->imageSubresource.mipLevel;
+-   uint32_t base_layer = region->imageSubresource.baseArrayLayer;
+    for (uint32_t i = 0; i < num_layers; i++) {
++      struct v3dv_image *src = image;
++      VkOffset3D offset = region->imageOffset;
++      uint32_t mip_level = region->imageSubresource.mipLevel;
++      uint32_t base_layer = region->imageSubresource.baseArrayLayer;
+       uint32_t layer_offset = i;
+
+       if (vk_format_is_compressed(image->vk.format)) {
+@@ -988,7 +1014,7 @@
+          VkImage alias;
+          if (!create_image_mip_level_alias(cmd_buffer, image, info.dst_format,
+                                            info.plane, mip_level,
+-                                           base_layer + layer_offset,
++                                           base_layer + offset.z + layer_offset,
+                                            &alias)) {
+             v3dv_flag_oom(cmd_buffer, NULL);
+             return handled;
+@@ -997,7 +1023,8 @@
+          /* We are aliasing the selected mip level and layer with a
+           * single-mip and single-layer image.
+           */
+-         image = v3dv_image_from_handle(alias);
++         src = v3dv_image_from_handle(alias);
++         offset.z = 0;
+          mip_level = 0;
+          base_layer = 0;
+          layer_offset = 0;
+@@ -1022,7 +1049,7 @@
+        * stencil format we support).
+        */
+       blit_region =
+-         blit_region_for_image_to_buffer(&region->imageOffset,
++         blit_region_for_image_to_buffer(&offset,
+                                          &region->imageExtent,
+                                          mip_level, base_layer, layer_offset,
+                                          &info);
+@@ -1030,7 +1057,7 @@
+       handled = blit_shader(cmd_buffer,
+                             v3dv_image_from_handle(buffer_image),
+                             info.dst_format,
+-                            image, info.src_format,
++                            src, info.src_format,
+                             info.cmask, &info.cswizzle,
+                             &blit_region, VK_FILTER_NEAREST, false);
+       if (!handled) {
+@@ -1469,6 +1496,12 @@
+       v3dv_plane_from_aspect(region->dstSubresource.aspectMask);
+    assert(dst_plane < dst->plane_count);
+
++   /* The region is in texels of the source image. */
++   if (vk_format_is_compressed(dst->vk.format) !=
++       vk_format_is_compressed(src->vk.format)) {
++      return false;
++   }
++
+    VkFormat fb_format;
+    if (!v3dv_meta_can_use_tlb(src, src_plane, region->srcSubresource.mipLevel,
+                               &region->srcOffset, NULL, &fb_format) ||
+@@ -1564,7 +1597,7 @@
+  * the same specification and aliases the same memory storage, except that:
+  *
+  *   - It has the uncompressed format passed in.
+- *   - Its original width/height are scaled by the factors passed in.
++ *   - It has the mip level passed in only, with its size in blocks.
+  *
+  * This is useful to implement copies from compressed images using the blit
+  * path. The idea is that we create uncompressed "image views" of both the
+@@ -1574,8 +1607,7 @@
+ static struct v3dv_image *
+ create_image_alias(struct v3dv_cmd_buffer *cmd_buffer,
+                    struct v3dv_image *src,
+-                   float width_scale,
+-                   float height_scale,
++                   uint32_t mip_level,
+                    VkFormat format)
+ {
+    assert(!vk_format_is_compressed(format));
+@@ -1589,11 +1621,13 @@
+       .imageType = src->vk.image_type,
+       .format = format,
+       .extent = {
+-         .width = src->vk.extent.width * width_scale,
+-         .height = src->vk.extent.height * height_scale,
+-         .depth = src->vk.extent.depth,
++         .width = DIV_ROUND_UP(u_minify(src->vk.extent.width, mip_level),
++                               vk_format_get_blockwidth(src->vk.format)),
++         .height = DIV_ROUND_UP(u_minify(src->vk.extent.height, mip_level),
++                                vk_format_get_blockheight(src->vk.format)),
++         .depth = u_minify(src->vk.extent.depth, mip_level),
+       },
+-      .mipLevels = src->vk.mip_levels,
++      .mipLevels = 1,
+       .arrayLayers = src->vk.array_layers,
+       .samples = src->vk.samples,
+       .tiling = src->tiled ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
+@@ -1613,8 +1647,11 @@
+        (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImage);
+
+     struct v3dv_image *image = v3dv_image_from_handle(_image);
+-    image->planes[0].mem = src->planes[0].mem;
+-    image->planes[0].mem_offset = src->planes[0].mem_offset;
++    image->non_disjoint_size = src->non_disjoint_size;
++    image->explicit_layout = src->explicit_layout;
++    image->planes[0] = src->planes[0];
++    image->planes[0].vk_format = format;
++    set_alias_level(image, src, 0, mip_level);
+     return image;
+ }
+
+@@ -1646,8 +1683,6 @@
+       vk_format_get_blockwidth(dst->planes[dst_plane].vk_format);
+    const uint32_t dst_block_h =
+       vk_format_get_blockheight(dst->planes[dst_plane].vk_format);
+-   const float block_scale_w = (float)src_block_w / (float)dst_block_w;
+-   const float block_scale_h = (float)src_block_h / (float)dst_block_h;
+
+    /* We need to choose a single format for the blit to ensure that this is
+     * really a copy and there are not format conversions going on. Since we
+@@ -1655,11 +1690,10 @@
+     * both rendered to and textured from.
+     */
+    VkFormat format;
+-   float src_scale_w = 1.0f;
+-   float src_scale_h = 1.0f;
+-   float dst_scale_w = block_scale_w;
+-   float dst_scale_h = block_scale_h;
+-   if (vk_format_is_compressed(src->vk.format)) {
++   VkImageSubresourceLayers src_layers = region->srcSubresource;
++   VkImageSubresourceLayers dst_layers = region->dstSubresource;
++   if (vk_format_is_compressed(src->vk.format) ||
++       vk_format_is_compressed(dst->vk.format)) {
+       /* If we are copying from a compressed format we should be aware that we
+        * are going to texture from the source image, and the texture setup
+        * knows the actual size of the image, so we need to choose a format
+@@ -1697,16 +1731,12 @@
+       /* Create image views of the src/dst images that we can interpret in
+        * terms of the canonical format.
+        */
+-      src_scale_w /= src_block_w;
+-      src_scale_h /= src_block_h;
+-      dst_scale_w /= src_block_w;
+-      dst_scale_h /= src_block_h;
+-
+-      src = create_image_alias(cmd_buffer, src,
+-                               src_scale_w, src_scale_h, format);
+-
+-      dst = create_image_alias(cmd_buffer, dst,
+-                               dst_scale_w, dst_scale_h, format);
++      src = create_image_alias(cmd_buffer, src, src_layers.mipLevel, format);
++      dst = create_image_alias(cmd_buffer, dst, dst_layers.mipLevel, format);
++      if (!src || !dst)
++         return true;
++      src_layers.mipLevel = 0;
++      dst_layers.mipLevel = 0;
+    } else if (src->planes[src_plane].vk_format ==
+               VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+       /* Sampling B10G11R11_UFLOAT in the blit shader canonicalizes NaN
+@@ -1747,16 +1777,12 @@
+     * (since the region dimensions are already specified in terms of the source
+     * image).
+     */
+-   uint32_t region_width = region->extent.width * src_scale_w;
+-   uint32_t region_height = region->extent.height * src_scale_h;
+-   if (src_block_w > 1)
+-      region_width = util_next_power_of_two(region_width);
+-   if (src_block_h > 1)
+-      region_height = util_next_power_of_two(region_height);
++   uint32_t region_width = DIV_ROUND_UP(region->extent.width, src_block_w);
++   uint32_t region_height = DIV_ROUND_UP(region->extent.height, src_block_h);
+
+    const VkOffset3D src_start = {
+-      region->srcOffset.x * src_scale_w,
+-      region->srcOffset.y * src_scale_h,
++      region->srcOffset.x / src_block_w,
++      region->srcOffset.y / src_block_h,
+       region->srcOffset.z,
+    };
+    const VkOffset3D src_end = {
+@@ -1766,8 +1792,8 @@
+    };
+
+    const VkOffset3D dst_start = {
+-      region->dstOffset.x * dst_scale_w,
+-      region->dstOffset.y * dst_scale_h,
++      region->dstOffset.x / dst_block_w,
++      region->dstOffset.y / dst_block_h,
+       region->dstOffset.z,
+    };
+    const VkOffset3D dst_end = {
+@@ -1778,9 +1804,9 @@
+
+    const VkImageBlit2 blit_region = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+-      .srcSubresource = region->srcSubresource,
++      .srcSubresource = src_layers,
+       .srcOffsets = { src_start, src_end },
+-      .dstSubresource = region->dstSubresource,
++      .dstSubresource = dst_layers,
+       .dstOffsets = { dst_start, dst_end },
+    };
+    bool handled = blit_shader(cmd_buffer,
+@@ -1804,12 +1830,7 @@
+       return false;
+
+    /* Implementations are allowed to restrict linear images like this */
+-   assert(region->dstOffset.z == 0);
+    assert(region->srcSubresource.mipLevel == 0);
+-   assert(region->srcSubresource.layerCount == 1);
+-   assert(region->dstSubresource.mipLevel == 0);
+-   assert(region->dstSubresource.baseArrayLayer == 0);
+-   assert(region->dstSubresource.layerCount == 1);
+
+    uint8_t src_plane =
+       v3dv_plane_from_aspect(region->srcSubresource.aspectMask);
+@@ -1848,13 +1869,25 @@
+       .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+    };
+
++   /* Write to a compressed image through an alias of the level with its size
++    * in blocks. The region is in texels of the source image.
++    */
++   VkImageSubresourceLayers dst_layers = region->dstSubresource;
++   VkOffset3D dst_offset = region->dstOffset;
++   if (vk_format_is_compressed(dst->vk.format)) {
++      dst_offset.x /= vk_format_get_blockwidth(dst->vk.format);
++      dst_offset.y /= vk_format_get_blockheight(dst->vk.format);
++      dst = create_image_alias(cmd_buffer, dst, dst_layers.mipLevel, format);
++      if (!dst)
++         return true;
++      dst_layers.mipLevel = 0;
++   }
++   dst_layers.layerCount = 1;
++
++   const uint32_t num_layers = src->vk.image_type == VK_IMAGE_TYPE_3D ?
++      region->extent.depth :
++      vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+    const uint32_t buf_stride = src->planes[src_plane].slices[0].stride;
+-   const uint32_t src_layer =
+-      region->srcSubresource.baseArrayLayer + region->srcOffset.z;
+-   const VkDeviceSize buf_offset =
+-      v3dv_layer_offset(src, 0, src_layer, src_plane) -
+-      v3dv_layer_offset(src, 0, 0, src_plane) +
+-      region->srcOffset.y * buf_stride + region->srcOffset.x * bpp;
+
+    struct v3dv_buffer src_buffer;
+    vk_object_base_init(&cmd_buffer->device->vk, &src_buffer.base,
+@@ -1877,26 +1910,42 @@
+    };
+    v3dv_buffer_bind_memory(&buf_bind_info);
+
+-   const VkBufferImageCopy2 copy_region = {
+-      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+-      .pNext = NULL,
+-      .bufferOffset = buf_offset,
+-      .bufferRowLength = buf_stride / bpp,
+-      .bufferImageHeight = src->vk.extent.height,
+-      .imageSubresource = region->dstSubresource,
+-      .imageOffset = region->dstOffset,
+-      .imageExtent = region->extent,
+-   };
++   /* Copy one layer at a time. The layers of a linear image are aligned. */
++   for (uint32_t i = 0; i < num_layers; i++) {
++      const uint32_t src_layer =
++         region->srcSubresource.baseArrayLayer + region->srcOffset.z + i;
++      const VkBufferImageCopy2 copy_region = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
++         .pNext = NULL,
++         .bufferOffset = v3dv_layer_offset(src, 0, src_layer, src_plane) -
++                         v3dv_layer_offset(src, 0, 0, src_plane) +
++                         region->srcOffset.y * buf_stride +
++                         region->srcOffset.x * bpp,
++         .bufferRowLength = buf_stride / bpp,
++         .bufferImageHeight = src->vk.extent.height,
++         .imageSubresource = dst_layers,
++         .imageOffset = dst_offset,
++         .imageExtent = { region->extent.width, region->extent.height, 1 },
++      };
++
++      if (!texel_buffer_shader_copy(cmd_buffer,
++                                    dst_layers.aspectMask,
++                                    dst,
++                                    format,
++                                    format,
++                                    &src_buffer,
++                                    src->planes[src_plane].cpp,
++                                    0 /* color mask: full */, &ident_swizzle,
++                                    1, &copy_region))
++         return false;
+
+-   return texel_buffer_shader_copy(cmd_buffer,
+-                                   region->dstSubresource.aspectMask,
+-                                   dst,
+-                                   format,
+-                                   format,
+-                                   &src_buffer,
+-                                   src->planes[src_plane].cpp,
+-                                   0 /* color mask: full */, &ident_swizzle,
+-                                   1, &copy_region);
++      if (dst->vk.image_type == VK_IMAGE_TYPE_3D)
++         dst_offset.z++;
++      else
++         dst_layers.baseArrayLayer++;
++   }
++
++   return true;
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Import tiled IOSurfaces only into images with the UIF layout. */
+ /* Modified 2026-12-22: Offer tessellation shaders and the V3DV_TESSELLATION option. */
+ /* Modified 2026-12-22: Enable multiViewport. */
+ /* Modified 2026-12-19: Report imported IOSurfaces in memory events. */
+@@ -2590,6 +2591,22 @@
+    free_memory(device, mem, pAllocator);
+ }
+
++#ifdef HAVE_PIE_GPU
++/* Small images with optimal tiling record the UIF modifier and use another
++ * layout.
++ */
++static bool
++image_has_modifier_layout(const VkMemoryAllocateInfo *info)
++{
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++   V3DV_FROM_HANDLE(v3dv_image, image, dedicated->image);
++   const enum v3d_tiling_mode tiling = image->planes[0].slices[0].tiling;
++   return !image->tiled || tiling == V3D_TILING_UIF_NO_XOR ||
++          tiling == V3D_TILING_UIF_XOR;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_AllocateMemory(VkDevice _device,
+                     const VkMemoryAllocateInfo *pAllocateInfo,
+@@ -2606,7 +2623,8 @@
+    const VkImportMemoryIOSurfaceInfoPIE *pie_info =
+       pie_find_import_memory(pAllocateInfo->pNext);
+    if (pie_info &&
+-       pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS)
++       (pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS ||
++        !image_has_modifier_layout(pAllocateInfo)))
+       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ #endif
+

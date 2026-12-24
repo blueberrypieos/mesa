@@ -1,3 +1,39 @@
+mesa (26.3.2+ds1-6) blueberry-pie-os; urgency=medium
+
+  * Present tiled images on Wayland when the compositor offers the UIF
+    layout.
+  * Follow the order of the formats and layouts in the surface feedback.
+  * Use the UIF layout for V3DV images of every size with the UIF modifier.
+  * Refuse explicit UIF layouts in V3DV with another pitch than the hardware
+    uses.
+  * Import tiled IOSurfaces in V3DV only into images with the UIF layout.
+  * Copy partial regions of compressed V3DV images of every size across array
+    layers and mip levels.
+  * Copy compressed V3DV images into larger uncompressed images block by
+    block.
+  * Copy linear images and linear IOSurfaces to compressed images in V3DV.
+  * Copy each layer of a linear image in V3DV from its own place.
+  * Read parts of compressed images in V3DV into buffers with a large image
+    height.
+  * Report the depth pitch of the requested mip level in V3DV.
+  * Import single planes of YCbCr IOSurfaces with VkIOSurfacePlaneInfoPIE.
+  * Import IOSurfaces with 16-bit, 10-bit, half-float and one- and
+    two-component formats.
+  * Raise the specification version of VK_PIE_iosurface to 2.
+  * Refuse IOSurfaces without planes whose image does not start at their
+    allocation.
+  * Report the plane count of YCbCr format modifiers in V3DV.
+  * Report refused explicit plane layouts with their own error in PanVK.
+  * Hold the IOSurface timelines of a submission until its cleanup. A program
+    can destroy its semaphores as soon as the submission has completed.
+  * Finish a device after the completion thread has published its work.
+  * Use the size of the mip level when V3DV writes a buffer to a part of a
+    compressed image or from long buffer rows.
+  * Depend on libsystem-m 0.8.8-8. The drivers use its __exp10 function, which
+    calls itself in older versions.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 23 Dec 2026 12:00:00 +0000
+
 mesa (26.3.2+ds1-5) blueberry-pie-os; urgency=medium
 
   * Enable tessellationShader in V3DV. Set V3DV_TESSELLATION=0 to turn it

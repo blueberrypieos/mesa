@@ -15,6 +15,12 @@ struct pie_vk_sync {
 extern const struct vk_sync_type pie_vk_sync_type;
 void pie_vk_sync_track(struct vk_sync *sync);
 
+struct pie_vk_sync_refs {
+   struct pie_vk_sync *syncs;
+   struct vk_sync_signal *signals;
+   uint32_t sync_count, signal_count;
+};
+
 struct pie_vk_sync_op {
    struct pie_vk_sync_op *next;
    uint64_t generation;
@@ -26,7 +32,9 @@ VkResult pie_vk_sync_promise(struct vk_device *device, const struct vk_sync_sign
                              uint32_t count);
 void pie_vk_sync_fail_device(struct vk_device *device);
 void pie_vk_sync_fail(struct vk_sync *sync, uint64_t value);
-void pie_vk_sync_release(struct vk_sync *sync, uint64_t value);
+void pie_vk_sync_hold(struct pie_vk_sync_refs *refs, struct vk_sync_wait *waits,
+                      uint32_t wait_count, struct vk_sync_signal *signals, uint32_t signal_count);
+void pie_vk_sync_drop(struct pie_vk_sync_refs *refs);
 void pie_vk_sync_register_begin(struct pie_vk_sync_op *op, const struct vk_sync_signal *signals,
                                 uint32_t count);
 void pie_vk_sync_register_end(struct pie_vk_sync_op *op);

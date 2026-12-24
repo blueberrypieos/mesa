@@ -12,9 +12,11 @@ Description: Import dedicated IOSurfaces and timeline semaphores in V3DV and the
  Leave the signal points unreserved when the kernel extension lacks
  reservation or the device is lost.
  Track shared timeline semaphore handles.
+ Hold the shared timelines of a submission until its cleanup and keep records of
+ failed points while a semaphore uses their timeline.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-20
+Last-Update: 2026-12-23
 ---
 --- a/src/broadcom/vulkan/v3dv_device.c
 +++ b/src/broadcom/vulkan/v3dv_device.c
@@ -417,10 +419,11 @@ Last-Update: 2026-12-20
     va_list ap;
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
-@@ -20,12 +20,15 @@
+@@ -20,12 +20,16 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
   * IN THE SOFTWARE.
   */
++/* Modified 2026-12-23: Hold the IOSurface timelines of each submission until its cleanup. */
 +/* Modified 2026-12-20: Fail reserved IOSurface points on rejected or abandoned submissions. */
 +/* Modified 2026-12-18: Retire submissions, bridge IOSurface timelines, promise their points at submit and signal them after the GPU completes. */
  /* Modified 2026-12-15: Report GPU session errors before queue submission. */
@@ -433,7 +436,7 @@ Last-Update: 2026-12-20
  #endif
 
  #include "util/perf/cpu_trace.h"
-@@ -63,8 +66,6 @@
+@@ -63,8 +67,6 @@
 
     simple_mtx_init(&queue->lock, mtx_plain);
 
@@ -442,7 +445,7 @@ Last-Update: 2026-12-20
     queue->flags = pCreateInfo->flags;
     queue->queue_family_index = pCreateInfo->queueFamilyIndex;
 
-@@ -81,19 +82,19 @@
+@@ -81,19 +83,19 @@
     list_inithead(&queue->submit.submits);
 
     ret = mtx_init(&queue->submit.mutex, mtx_plain);
@@ -465,7 +468,7 @@ Last-Update: 2026-12-20
        result = vk_errorf(queue, VK_ERROR_UNKNOWN, "cnd_init failed");
        goto fail_pop;
     }
-@@ -106,6 +107,7 @@
+@@ -106,6 +108,7 @@
 
     queue->labels = UTIL_DYNARRAY_INIT;
     queue->region_begin = true;
@@ -473,7 +476,7 @@ Last-Update: 2026-12-20
 
     return VK_SUCCESS;
 
-@@ -116,6 +118,8 @@
+@@ -116,6 +119,8 @@
  fail_push:
     mtx_destroy(&queue->submit.mutex);
  fail_mutex:
@@ -482,7 +485,7 @@ Last-Update: 2026-12-20
     return result;
  }
 
-@@ -137,6 +141,9 @@
+@@ -137,6 +142,9 @@
     va_end(ap);
 
     p_atomic_inc(&queue->base.device->_lost.lost);
@@ -492,21 +495,43 @@ Last-Update: 2026-12-20
 
     if (debug_get_bool_option("MESA_VK_ABORT_ON_DEVICE_LOSS", false)) {
        _vk_device_report_lost(queue->base.device);
-@@ -209,6 +216,13 @@
+@@ -176,6 +184,12 @@
+    VK_MULTIALLOC_DECL(&ma, struct vk_sync_signal, signals, signal_count);
+    VK_MULTIALLOC_DECL(&ma, struct vk_sync *, wait_temps, wait_count);
+
++#ifdef HAVE_PIE_GPU
++   VK_MULTIALLOC_DECL(&ma, struct pie_vk_sync_refs, pie_refs, 1);
++   VK_MULTIALLOC_DECL(&ma, struct pie_vk_sync, pie_syncs, wait_count + signal_count);
++   VK_MULTIALLOC_DECL(&ma, struct vk_sync_signal, pie_signals, signal_count);
++#endif
++
+    struct vk_sync_timeline_point **wait_points = NULL, **signal_points = NULL;
+    if (queue->base.device->timeline_mode == VK_DEVICE_TIMELINE_MODE_EMULATED) {
+       vk_multialloc_add(&ma, &wait_points,
+@@ -200,6 +214,11 @@
+    submit->_wait_temps     = wait_temps;
+    submit->_wait_points    = wait_points;
+    submit->_signal_points  = signal_points;
++#ifdef HAVE_PIE_GPU
++   pie_refs->syncs         = pie_syncs;
++   pie_refs->signals       = pie_signals;
++   submit->_pie_refs       = pie_refs;
++#endif
+    submit->is_protected    = is_protected;
+
+    return submit;
+@@ -209,6 +228,10 @@
  vk_queue_submit_cleanup(struct vk_queue *queue,
                          struct vk_queue_submit *submit)
  {
 +#ifdef HAVE_PIE_GPU
-+   for (uint32_t i = 0; i < submit->signal_count; i++) {
-+      if (submit->signals[i].sync->type == &pie_vk_sync_type)
-+         pie_vk_sync_release(submit->signals[i].sync, submit->signals[i].signal_value);
-+   }
++   pie_vk_sync_drop(submit->_pie_refs);
 +#endif
 +
     for (uint32_t i = 0; i < submit->wait_count; i++) {
        if (submit->_wait_temps[i] != NULL)
           vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
-@@ -526,7 +540,8 @@
+@@ -526,7 +549,8 @@
            first->_image_bind_entry_count + second->_image_bind_entry_count);
 
     merged->_has_binary_permanent_semaphore_wait =
@@ -516,7 +541,7 @@ Last-Update: 2026-12-20
 
     typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
     typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
-@@ -551,14 +566,22 @@
+@@ -551,14 +575,22 @@
     return merged;
  }
 
@@ -540,7 +565,7 @@ Last-Update: 2026-12-20
  }
 
  static VkResult
-@@ -568,20 +591,16 @@
+@@ -568,20 +600,16 @@
 
     mtx_lock(&queue->submit.mutex);
     while (!list_is_empty(&queue->submit.submits)) {
@@ -564,7 +589,7 @@ Last-Update: 2026-12-20
  }
 
  static VkResult
-@@ -602,15 +621,17 @@
+@@ -602,15 +630,17 @@
        if (wait_point != NULL)
           submit->_wait_points[i] = wait_point;
        if (unlikely(result != VK_SUCCESS))
@@ -584,7 +609,7 @@ Last-Update: 2026-12-20
           continue;
        }
 
-@@ -621,8 +642,11 @@
+@@ -621,8 +651,11 @@
        if (wait_count < i) {
           submit->waits[wait_count] = submit->waits[i];
           submit->_wait_temps[wait_count] = submit->_wait_temps[i];
@@ -597,7 +622,7 @@ Last-Update: 2026-12-20
        }
        wait_count++;
     }
-@@ -637,7 +661,7 @@
+@@ -637,7 +670,7 @@
        if (signal_point != NULL)
           submit->_signal_points[i] = signal_point;
        if (unlikely(result != VK_SUCCESS))
@@ -606,7 +631,7 @@ Last-Update: 2026-12-20
     }
 
     /* For queues participating in emulation, redirect the submission to the
-@@ -742,25 +766,121 @@
+@@ -742,25 +775,122 @@
     return result;
  }
 
@@ -693,7 +718,8 @@ Last-Update: 2026-12-20
 +   submit->signals = signals;
 +   submit->signal_count = signal_count;
 +   if (result == VK_SUCCESS)
-+      result = pie_vk_sync_signal_after(device, done, signals, signal_count, &registration);
++      result = pie_vk_sync_signal_after(device, done, submit->_pie_refs->signals,
++                                        submit->_pie_refs->signal_count, &registration);
 +   else
 +      pie_vk_sync_register_end(&registration);
 +   vk_sync_destroy(device, done);
@@ -733,7 +759,7 @@ Last-Update: 2026-12-20
        struct vk_queue_submit *submit =
           list_first_entry(&queue->submit.submits,
                            struct vk_queue_submit, link);
-@@ -772,14 +892,20 @@
+@@ -772,14 +902,20 @@
                                   submit->wait_count, submit->waits,
                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
        if (unlikely(result != VK_SUCCESS)) {
@@ -758,7 +784,7 @@ Last-Update: 2026-12-20
        }
 
        /* Do all our cleanup of individual fences etc. outside the lock.
-@@ -800,8 +926,16 @@
+@@ -800,8 +936,16 @@
        cnd_broadcast(&queue->submit.pop);
     }
 
@@ -776,7 +802,7 @@ Last-Update: 2026-12-20
  }
 
  static VkResult
-@@ -816,8 +950,10 @@
+@@ -816,8 +960,10 @@
     ret = thrd_create(&queue->submit.thread,
                       vk_queue_submit_thread_func,
                       queue);
@@ -788,7 +814,7 @@ Last-Update: 2026-12-20
 
     return VK_SUCCESS;
  }
-@@ -1066,6 +1202,17 @@
+@@ -1066,6 +1212,17 @@
     struct vk_device *device = queue->base.device;
     VkResult result;
 
@@ -806,7 +832,7 @@ Last-Update: 2026-12-20
     /* If this device supports threaded submit, we can't rely on the client
      * ordering requirements to ensure submits happen in the right order.  Even
      * if this queue doesn't have a submit thread, another queue (possibly in a
-@@ -1147,7 +1294,9 @@
+@@ -1147,7 +1304,9 @@
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -817,7 +843,7 @@ Last-Update: 2026-12-20
        return vk_device_flush(queue->base.device);
 
     case VK_QUEUE_SUBMIT_MODE_THREADED:
-@@ -1155,9 +1304,14 @@
+@@ -1155,9 +1314,16 @@
        if (unlikely(result != VK_SUCCESS))
           goto fail;
 
@@ -825,6 +851,8 @@ Last-Update: 2026-12-20
 -
 -      return VK_SUCCESS;
 +#ifdef HAVE_PIE_GPU
++      pie_vk_sync_hold(submit->_pie_refs, submit->waits, submit->wait_count,
++                       submit->signals, submit->signal_count);
 +      result = pie_vk_sync_promise(device, submit->signals, submit->signal_count);
 +      if (unlikely(result != VK_SUCCESS)) {
 +         vk_queue_submit_destroy(queue, submit);
@@ -835,7 +863,7 @@ Last-Update: 2026-12-20
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1165,6 +1319,10 @@
+@@ -1165,6 +1331,10 @@
     UNREACHABLE("Invalid submit mode");
 
  fail:
@@ -846,7 +874,7 @@ Last-Update: 2026-12-20
     vk_queue_submit_destroy(queue, submit);
     return result;
  }
-@@ -1218,12 +1376,13 @@
+@@ -1218,12 +1388,13 @@
        return result;
 
     case VK_QUEUE_SUBMIT_MODE_DEFERRED:
@@ -863,7 +891,7 @@ Last-Update: 2026-12-20
 
     case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
        UNREACHABLE("Invalid vk_queue::submit.mode");
-@@ -1294,11 +1453,16 @@
+@@ -1294,11 +1465,16 @@
     VK_FROM_HANDLE(vk_fence, fence, _fence);
     VkResult result;
 
@@ -884,7 +912,7 @@ Last-Update: 2026-12-20
  #endif
 
     if (submitCount == 0) {
-@@ -1310,7 +1474,7 @@
+@@ -1310,7 +1486,7 @@
     }
 
     struct vk_queue_submit *last_submit = NULL;
@@ -893,7 +921,7 @@ Last-Update: 2026-12-20
        struct vulkan_submit_info info = {
           .pNext = pSubmits[i].pNext,
           .command_buffer_count = pSubmits[i].commandBufferInfoCount,
-@@ -1324,21 +1488,35 @@
+@@ -1324,21 +1500,35 @@
        };
        struct vk_queue_submit *submit;
        result = vk_queue_submit_create(queue, &info, &submit);
@@ -938,7 +966,7 @@ Last-Update: 2026-12-20
  }
 
  VKAPI_ATTR VkResult VKAPI_CALL
-@@ -1495,11 +1673,16 @@
+@@ -1495,11 +1685,16 @@
        return result;
 
     result = vk_queue_signal_sync(queue, sync, 0);
@@ -1664,3 +1692,23 @@ Last-Update: 2026-12-20
     for (uint32_t i = 0; i < layer_count; i++) {
        /* Since the TFU path doesn't handle scaling, Z mirroring for 3D images
         * only involves reversing the order of the slices.
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Hold the IOSurface timelines of each submission. */
+
+ #ifndef VK_QUEUE_H
+ #define VK_QUEUE_H
+@@ -301,6 +302,9 @@
+    struct vk_sync **_wait_temps;
+    struct vk_sync_timeline_point **_wait_points;
+    struct vk_sync_timeline_point **_signal_points;
++#ifdef HAVE_PIE_GPU
++   struct pie_vk_sync_refs *_pie_refs;
++#endif
+    bool is_protected;
+ };
+

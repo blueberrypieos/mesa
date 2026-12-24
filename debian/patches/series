@@ -13,3 +13,7 @@
 0013-v3dv-viewports.patch
 0014-v3dv-tessellation.patch
 0015-v3dv-tfu-copies.patch
+0016-v3dv-uif-modifier-layout.patch
+0017-v3dv-modifier-plane-count.patch
+0018-panvk-plane-layout-error.patch
+0019-v3dv-compressed-uploads.patch

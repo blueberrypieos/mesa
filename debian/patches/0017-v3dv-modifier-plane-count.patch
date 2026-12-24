@@ -1,0 +1,53 @@
+Description: Report the plane count of format modifiers in V3DV
+ YCbCr formats with two or three planes list that number of memory planes
+ for each modifier.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-23
+---
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Report the plane count of each format modifier. */
+
+ #include "v3dv_device.h"
+ #include "v3dv_image.h"
+@@ -368,7 +369,7 @@
+             vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT,
+                                      &out, mod_props) {
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+-               mod_props->drmFormatModifierPlaneCount = 1;
++               mod_props->drmFormatModifierPlaneCount = v3dv_format->plane_count;
+                mod_props->drmFormatModifierTilingFeatures =
+                   pFormatProperties->formatProperties.linearTilingFeatures;
+             }
+@@ -377,7 +378,7 @@
+             vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT,
+                                      &out, mod_props) {
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_BROADCOM_UIF;
+-               mod_props->drmFormatModifierPlaneCount = 1;
++               mod_props->drmFormatModifierPlaneCount = v3dv_format->plane_count;
+                mod_props->drmFormatModifierTilingFeatures =
+                   pFormatProperties->formatProperties.optimalTilingFeatures;
+             }
+@@ -393,7 +394,7 @@
+             vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT,
+                                      &out, mod_props) {
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+-               mod_props->drmFormatModifierPlaneCount = 1;
++               mod_props->drmFormatModifierPlaneCount = v3dv_format->plane_count;
+                mod_props->drmFormatModifierTilingFeatures = linear2;
+             }
+          }
+@@ -401,7 +402,7 @@
+             vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT,
+                                      &out, mod_props) {
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_BROADCOM_UIF;
+-               mod_props->drmFormatModifierPlaneCount = 1;
++               mod_props->drmFormatModifierPlaneCount = v3dv_format->plane_count;
+                mod_props->drmFormatModifierTilingFeatures = optimal2;
+             }
+          }

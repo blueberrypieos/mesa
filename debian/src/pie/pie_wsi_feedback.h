@@ -4,38 +4,103 @@
 #define PIE_WSI_FEEDBACK_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include "drm-uapi/drm_fourcc.h"
+
+#define PIE_WSI_PAIRS 16U
+
+struct pie_wsi_pair {
+   uint32_t format;
+   bool scanout;
+   uint64_t modifier;
+};
+
+/* Format and modifier pairs, best first. */
+struct pie_wsi_pairs {
+   struct pie_wsi_pair pair[PIE_WSI_PAIRS];
+   unsigned count;
+};
 
 struct pie_wsi_feedback {
-   uint32_t tranche_formats, pending_seen, pending_scanout;
-   uint32_t formats, scanout;
+   struct pie_wsi_pairs current, pending;
+   unsigned tranche_start;
    bool tranche_scanout;
 };
 
 static inline void
+pie_wsi_pairs_add(struct pie_wsi_pairs *pairs, uint32_t format, uint64_t modifier)
+{
+   if (pairs->count < PIE_WSI_PAIRS)
+      pairs->pair[pairs->count++] = (struct pie_wsi_pair) {
+         .format = format,
+         .modifier = modifier,
+      };
+}
+
+static inline bool
+pie_wsi_pairs_contain(const struct pie_wsi_pairs *pairs, unsigned count,
+                      const struct pie_wsi_pair *pair)
+{
+   for (unsigned i = 0; i < count; i++) {
+      if (pairs->pair[i].format == pair->format &&
+          pairs->pair[i].modifier == pair->modifier &&
+          pairs->pair[i].scanout == pair->scanout)
+         return true;
+   }
+   return false;
+}
+
+static inline void
 pie_wsi_feedback_end_tranche(struct pie_wsi_feedback *feedback)
 {
-   uint32_t fresh = feedback->tranche_formats & ~feedback->pending_seen;
-   feedback->pending_seen |= fresh;
-   if (feedback->tranche_scanout)
-      feedback->pending_scanout |= fresh;
-   feedback->tranche_formats = 0;
+   struct pie_wsi_pairs *pending = &feedback->pending;
+   unsigned end = pending->count;
+   pending->count = feedback->tranche_start;
+   for (unsigned i = feedback->tranche_start; i < end; i++) {
+      struct pie_wsi_pair pair = pending->pair[i];
+      if (feedback->tranche_scanout &&
+          pie_wsi_pairs_contain(pending, pending->count, &pair))
+         continue;
+      pair.scanout = feedback->tranche_scanout;
+      if (!pie_wsi_pairs_contain(pending, pending->count, &pair))
+         pending->pair[pending->count++] = pair;
+   }
+   feedback->tranche_start = pending->count;
    feedback->tranche_scanout = false;
 }
 
 static inline void
 pie_wsi_feedback_done(struct pie_wsi_feedback *feedback)
 {
-   feedback->formats = feedback->pending_seen;
-   feedback->scanout = feedback->pending_scanout;
-   feedback->pending_seen = feedback->pending_scanout = 0;
+   feedback->current = feedback->pending;
+   feedback->pending.count = 0;
+   feedback->tranche_start = 0;
 }
 
 static inline bool
-pie_wsi_feedback_scanout(const struct pie_wsi_feedback *feedback,
-                          uint32_t supported, uint32_t format)
+pie_wsi_feedback_scanout(const struct pie_wsi_feedback *feedback)
 {
-   return (feedback->scanout & supported & format) != 0;
+   for (unsigned i = 0; i < feedback->current.count; i++) {
+      if (feedback->current.pair[i].scanout)
+         return true;
+   }
+   return false;
+}
+
+/* Return the first allowed pair for format. */
+static inline const struct pie_wsi_pair *
+pie_wsi_pairs_choose(const struct pie_wsi_pairs *pairs, uint32_t format,
+                     bool scanout, bool linear, bool tiled)
+{
+   for (unsigned i = 0; i < pairs->count; i++) {
+      const struct pie_wsi_pair *pair = &pairs->pair[i];
+      if (pair->format == format && (scanout || !pair->scanout) &&
+          (pair->modifier == DRM_FORMAT_MOD_LINEAR ? linear :
+           pair->modifier == DRM_FORMAT_MOD_BROADCOM_UIF && tiled))
+         return pair;
+   }
+   return NULL;
 }
 
 #define PIE_WSI_SCANOUT_RETRY_NS 1000000000ULL

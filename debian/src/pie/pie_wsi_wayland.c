@@ -55,6 +55,7 @@ struct pie_surface {
    mach_port_t service;
    uint32_t manager_name;
    uint32_t formats;
+   struct pie_wsi_pairs pairs;
    struct pie_wsi_feedback feedback_state;
    struct pie_wsi_scanout_retry scanout_retry;
    bool done, lost;
@@ -93,8 +94,10 @@ struct pie_chain {
    struct pie_image *images;
    VkSubresourceLayout plane;
    VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
-   uint32_t format, next_image;
-   bool scanout, suboptimal, retired;
+   VkImageDrmFormatModifierListCreateInfoEXT modifiers;
+   struct pie_wsi_pair pair;
+   uint32_t next_image;
+   bool linear, tiled, retired;
 };
 
 static uint32_t
@@ -114,11 +117,32 @@ to_surface(VkIcdSurfaceBase *base)
 }
 
 static bool
-surface_scanout(struct pie_surface *surface, uint32_t format, uint64_t now)
+modifier_known(uint64_t modifier)
 {
-   return pie_wsi_scanout_retry_allowed(&surface->scanout_retry, now) &&
-          pie_wsi_feedback_scanout(&surface->feedback_state, surface->formats,
-                                      format_bit(format));
+   return modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_BROADCOM_UIF;
+}
+
+static struct pie_wsi_pair
+surface_choose(struct pie_surface *surface, uint32_t format,
+               bool scanout, bool linear, bool tiled)
+{
+   const struct pie_wsi_pair *pair =
+      pie_wsi_pairs_choose(&surface->feedback_state.current, format, scanout, linear, tiled);
+   if (!pair)
+      pair = pie_wsi_pairs_choose(&surface->pairs, format, scanout, linear, tiled);
+   return pair ? *pair : (struct pie_wsi_pair) {
+      .format = format,
+      .modifier = linear ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_BROADCOM_UIF,
+   };
+}
+
+static bool
+chain_differs(const struct pie_chain *chain, uint64_t now)
+{
+   bool scanout = pie_wsi_scanout_retry_allowed(&chain->surface->scanout_retry, now);
+   struct pie_wsi_pair pair = surface_choose(chain->surface, chain->pair.format,
+                                             scanout, chain->linear, chain->tiled);
+   return pair.scanout != chain->pair.scanout || pair.modifier != chain->pair.modifier;
 }
 
 static void
@@ -141,8 +165,12 @@ manager_modifier(void *data, struct pie_iosurface_manager_v1 *manager,
                   uint32_t format, uint32_t hi, uint32_t lo)
 {
    struct pie_surface *surface = data;
-   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
+   uint64_t modifier = (uint64_t)hi << 32 | lo;
+   if (!format_bit(format) || !modifier_known(modifier))
+      return;
+   if (modifier == DRM_FORMAT_MOD_LINEAR)
       surface->formats |= format_bit(format);
+   pie_wsi_pairs_add(&surface->pairs, format, modifier);
 }
 
 static void
@@ -196,8 +224,11 @@ feedback_modifier(void *data, struct pie_iosurface_feedback_v1 *feedback,
                     uint32_t format, uint32_t hi, uint32_t lo)
 {
    struct pie_surface *surface = data;
-   if (hi == 0 && lo == DRM_FORMAT_MOD_LINEAR)
-      surface->feedback_state.tranche_formats |= format_bit(format);
+   uint64_t modifier = (uint64_t)hi << 32 | lo;
+   const struct pie_wsi_pair pair = { .format = format, .modifier = modifier };
+   if (format_bit(format) && modifier_known(modifier) &&
+       pie_wsi_pairs_contain(&surface->pairs, surface->pairs.count, &pair))
+      pie_wsi_pairs_add(&surface->feedback_state.pending, format, modifier);
 }
 
 static void
@@ -220,16 +251,10 @@ static void
 feedback_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
 {
    struct pie_surface *surface = data;
-   bool offered = surface->feedback_state.scanout != 0;
+   bool offered = pie_wsi_feedback_scanout(&surface->feedback_state);
    pie_wsi_feedback_done(&surface->feedback_state);
-   if (!offered && surface->feedback_state.scanout)
+   if (!offered && pie_wsi_feedback_scanout(&surface->feedback_state))
       pie_wsi_scanout_retry_reset(&surface->scanout_retry);
-   uint64_t now = os_time_get_nano();
-   struct pie_chain *chain;
-   wl_list_for_each(chain, &surface->chains, link) {
-      if (!chain->retired && chain->scanout != surface_scanout(surface, chain->format, now))
-         chain->suboptimal = true;
-   }
 }
 
 static const struct pie_iosurface_feedback_v1_listener feedback_listener = {
@@ -433,24 +458,36 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
    const struct wsi_device *wsi = base->wsi;
    VkMemoryRequirements req;
    wsi->GetImageMemoryRequirements(base->device, image->base.image, &req);
+   if (chain->pair.modifier != DRM_FORMAT_MOD_LINEAR) {
+      const VkImageSubresource subresource = {
+         .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+      };
+      wsi->GetImageSubresourceLayout(base->device, image->base.image, &subresource,
+                                     &chain->plane);
+      if (chain->plane.offset || !chain->plane.rowPitch || chain->plane.rowPitch > INT32_MAX)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
    uint64_t bytes = MAX2(req.size, chain->plane.rowPitch * info->create.extent.height);
    if (bytes > INT64_MAX - 16383)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    bytes = ALIGN_POT(bytes, 16384);
-   const IOSurfacePIEFormat *format = IOSurfacePIEFormatForDRMFormat(chain->format);
+   const IOSurfacePIEFormat *format = IOSurfacePIEFormatForDRMFormat(chain->pair.format);
    if (!format)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerRow,
       kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceAllocSize,
-      kIOSurfaceCacheMode };
+      kIOSurfacePIEDRMModifier, kIOSurfaceCacheMode };
    int64_t numbers[] = { info->create.extent.width, info->create.extent.height,
-      chain->plane.rowPitch, 4, format->pixelFormat, bytes, kIOSurfaceCopybackCache };
-   const unsigned key_count = ARRAY_SIZE(keys) - (chain->scanout ? 1 : 0);
+      chain->plane.rowPitch, 4, format->pixelFormat, bytes,
+      chain->pair.modifier, kIOSurfaceCopybackCache };
    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
    if (!props)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   for (unsigned i = 0; i < key_count; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(keys); i++) {
+      if ((keys[i] == kIOSurfacePIEDRMModifier && numbers[i] == DRM_FORMAT_MOD_LINEAR) ||
+          (keys[i] == kIOSurfaceCacheMode && chain->pair.scanout))
+         continue;
       CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &numbers[i]);
       if (!number) {
          CFRelease(props);
@@ -459,7 +496,7 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
       CFDictionarySetValue(props, keys[i], number);
       CFRelease(number);
    }
-   if (chain->scanout)
+   if (chain->pair.scanout)
       CFDictionarySetValue(props, kIOSurfacePIEScanout, kCFBooleanTrue);
    image->surface = IOSurfaceCreate(props);
    CFRelease(props);
@@ -469,9 +506,9 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
        IOSurfaceGetHeight(image->surface) != info->create.extent.height ||
        IOSurfaceGetBytesPerRow(image->surface) != chain->plane.rowPitch ||
        IOSurfaceGetAllocSize(image->surface) < bytes ||
-       IOSurfacePIEGetDRMFormat(image->surface) != chain->format ||
-       IOSurfacePIEGetDRMModifier(image->surface) != DRM_FORMAT_MOD_LINEAR ||
-       (chain->scanout && !IOSurfacePIEIsScanout(image->surface)))
+       IOSurfacePIEGetDRMFormat(image->surface) != chain->pair.format ||
+       IOSurfacePIEGetDRMModifier(image->surface) != chain->pair.modifier ||
+       (chain->pair.scanout && !IOSurfacePIEIsScanout(image->surface)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    const VkImportMemoryIOSurfaceInfoPIE import = {
@@ -494,7 +531,7 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    image->base.num_planes = 1;
    image->base.row_pitches[0] = chain->plane.rowPitch;
-   image->base.drm_modifier = DRM_FORMAT_MOD_LINEAR;
+   image->base.drm_modifier = chain->pair.modifier;
    VkResult result = wsi->AllocateMemory(base->device, &alloc, &base->alloc, &image->base.memory);
    if (result != VK_SUCCESS && pie_drm_device_error())
       return VK_ERROR_DEVICE_LOST;
@@ -511,6 +548,17 @@ pie_wsi_configure_image(const struct wsi_swapchain *base,
    if (result != VK_SUCCESS)
       return result;
    info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   info->create_mem = image_memory;
+   info->image_type = WSI_IMAGE_TYPE_PIE;
+   if (chain->pair.modifier != DRM_FORMAT_MOD_LINEAR) {
+      chain->modifiers = (VkImageDrmFormatModifierListCreateInfoEXT) {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = 1,
+         .pDrmFormatModifiers = &chain->pair.modifier,
+      };
+      __vk_append_struct(&info->create, &chain->modifiers);
+      return VK_SUCCESS;
+   }
    chain->plane = (VkSubresourceLayout) {
       .rowPitch = ALIGN_POT((uint64_t)create->imageExtent.width * 4, 64),
    };
@@ -521,8 +569,6 @@ pie_wsi_configure_image(const struct wsi_swapchain *base,
       .pPlaneLayouts = &chain->plane,
    };
    __vk_append_struct(&info->create, &chain->layout);
-   info->create_mem = image_memory;
-   info->image_type = WSI_IMAGE_TYPE_PIE;
    return VK_SUCCESS;
 }
 
@@ -691,7 +737,7 @@ chain_acquire(struct wsi_swapchain *base, const VkAcquireNextImageInfoKHR *info,
             chain->next_image = (i + 1) % base->image_count;
             image->held = true;
             *index = i;
-            result = chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+            result = chain_differs(chain, os_time_get_nano()) ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
             goto done;
          }
          waits[count++] = (struct vk_sync_wait) {
@@ -792,10 +838,7 @@ chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
       image->queued = true;
       if (++chain->count == 1)
          pthread_cond_signal(&chain->work);
-      if (!chain->scanout && surface->scanout_retry.failures &&
-          surface_scanout(surface, chain->format, os_time_get_nano()))
-         chain->suboptimal = true;
-      if (chain->suboptimal)
+      if (chain_differs(chain, os_time_get_nano()))
          result = VK_SUBOPTIMAL_KHR;
    }
    pthread_mutex_unlock(&surface->lock);
@@ -1090,6 +1133,54 @@ surface_rectangles(VkIcdSurfaceBase *base, struct wsi_device *wsi,
    return vk_outarray_status(&out);
 }
 
+static bool
+modifier_supported(struct wsi_device *wsi, const VkSwapchainCreateInfoKHR *create,
+                   uint64_t modifier)
+{
+   VkDrmFormatModifierPropertiesListEXT list = {
+      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+   };
+   VkFormatProperties2 properties = {
+      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+      .pNext = &list,
+   };
+   VkDrmFormatModifierPropertiesEXT modifiers[32];
+   wsi->GetPhysicalDeviceFormatProperties2(wsi->pdevice, create->imageFormat, &properties);
+   list.drmFormatModifierCount = MIN2(list.drmFormatModifierCount, ARRAY_SIZE(modifiers));
+   list.pDrmFormatModifierProperties = modifiers;
+   wsi->GetPhysicalDeviceFormatProperties2(wsi->pdevice, create->imageFormat, &properties);
+   bool listed = false;
+   for (uint32_t i = 0; i < list.drmFormatModifierCount; i++)
+      listed |= modifiers[i].drmFormatModifier == modifier &&
+                modifiers[i].drmFormatModifierPlaneCount == 1;
+   if (!listed)
+      return false;
+
+   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+      .drmFormatModifier = modifier,
+      .sharingMode = create->imageSharingMode,
+      .queueFamilyIndexCount = create->queueFamilyIndexCount,
+      .pQueueFamilyIndices = create->pQueueFamilyIndices,
+   };
+   const VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &modifier_info,
+      .format = create->imageFormat,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = vk_swapchain_usage_flags(create),
+      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+   };
+   VkImageFormatProperties2 image = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+   };
+   return wsi->GetPhysicalDeviceImageFormatProperties2(wsi->pdevice, &info,
+                                                       &image) == VK_SUCCESS &&
+          create->imageExtent.width <= image.imageFormatProperties.maxExtent.width &&
+          create->imageExtent.height <= image.imageFormatProperties.maxExtent.height;
+}
+
 static VkResult
 surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device *wsi,
                         const VkSwapchainCreateInfoKHR *create,
@@ -1132,8 +1223,16 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       goto done;
    }
    uint64_t now = os_time_get_nano();
-   bool scanout = surface_scanout(surface, format, now);
-   for (unsigned attempt = 0; attempt < 2; attempt++) {
+   const struct pie_wsi_pair tiled_pair = {
+      .format = format,
+      .modifier = DRM_FORMAT_MOD_BROADCOM_UIF,
+   };
+   bool tiled = pie_wsi_pairs_contain(&surface->pairs, surface->pairs.count, &tiled_pair) &&
+                modifier_supported(wsi, create, tiled_pair.modifier);
+   bool linear = !tiled || modifier_supported(wsi, create, DRM_FORMAT_MOD_LINEAR);
+   bool scanout = pie_wsi_scanout_retry_allowed(&surface->scanout_retry, now);
+   for (;;) {
+      const struct pie_wsi_pair pair = surface_choose(surface, format, scanout, linear, tiled);
       struct pie_chain *chain = vk_zalloc(alloc, sizeof(*chain), 8,
                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!chain) {
@@ -1141,8 +1240,9 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
          goto done;
       }
       chain->surface = surface;
-      chain->format = format;
-      chain->scanout = scanout;
+      chain->pair = pair;
+      chain->linear = linear;
+      chain->tiled = tiled;
       wl_list_init(&chain->link);
       const struct wsi_base_image_params params = { .image_type = WSI_IMAGE_TYPE_PIE };
       result = wsi_swapchain_init(wsi, &chain->base, device, create, &params, alloc);
@@ -1169,22 +1269,24 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
          }
       }
       if (result == VK_SUCCESS &&
-          wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0)
+          (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
+           surface->lost))
          result = VK_ERROR_SURFACE_LOST_KHR;
       if (result == VK_SUCCESS)
          result = start_present_thread(chain);
       if (result == VK_SUCCESS) {
-         if (chain->scanout)
+         if (pair.scanout)
             pie_wsi_scanout_retry_reset(&surface->scanout_retry);
-         chain->suboptimal = chain->scanout != surface_scanout(surface, chain->format, now);
          wl_list_insert(&surface->chains, &chain->link);
          *out = &chain->base;
-         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s linear scanout=%u cached=%u images=%u FIFO",
+         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s %s scanout=%u cached=%u images=%u FIFO",
             create->imageExtent.width, create->imageExtent.height,
             format == DRM_FORMAT_XRGB8888 ? "XRGB8888" : "ARGB8888",
-            chain->scanout, !chain->scanout, chain->base.image_count);
+            pair.modifier == DRM_FORMAT_MOD_LINEAR ? "linear" : "uif",
+            pair.scanout, !pair.scanout, chain->base.image_count);
          goto done;
       }
+      bool registered = chain->images && chain->images[0].buffer;
       if (chain->images) {
          for (uint32_t i = 0; i < chain->base.image_count; i++)
             image_finish(chain, &chain->images[i]);
@@ -1192,15 +1294,29 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       vk_free(alloc, chain->images);
       wsi_swapchain_finish(&chain->base);
       vk_free(alloc, chain);
-      if (!scanout || result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+      if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
          goto done;
-      uint64_t retry = pie_wsi_scanout_retry_failed(&surface->scanout_retry, now);
-      scanout = false;
-      if (retry)
-         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces, retry in %llu s",
-                   (unsigned long long)(retry / 1000000000ULL));
-      else
-         mesa_logw("PIE WSI: scan-out allocation failed; using ordinary linear IOSurfaces until scan-out is offered again");
+      if (pair.scanout) {
+         scanout = false;
+         uint64_t retry = pie_wsi_scanout_retry_failed(&surface->scanout_retry, now);
+         if (retry)
+            mesa_logw("PIE WSI: scan-out allocation failed. Retry in %llu s",
+                      (unsigned long long)(retry / 1000000000ULL));
+         else
+            mesa_logw("PIE WSI: scan-out allocation failed. Wait for a new offer");
+      } else if (pair.modifier == DRM_FORMAT_MOD_BROADCOM_UIF) {
+         tiled = false;
+         linear = true;
+         mesa_logw("PIE WSI: tiled allocation failed. Using linear IOSurfaces");
+      } else {
+         goto done;
+      }
+      if (registered &&
+          (wl_display_roundtrip_queue(surface->base.display, surface->queue) < 0 ||
+           surface->lost)) {
+         result = VK_ERROR_SURFACE_LOST_KHR;
+         goto done;
+      }
    }
 done:
    surface_release_sync(surface);

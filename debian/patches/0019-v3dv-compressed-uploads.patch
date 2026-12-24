@@ -1,0 +1,43 @@
+Description: Write to mip levels of compressed V3DV images with their size
+ The shader copy from a buffer to a compressed image writes through an alias
+ of the mip level. The alias has the size of the level in blocks. Parts of a
+ level and long buffer rows use this copy.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Write buffers to compressed images through an alias of the mip level. */
+ /* Modified 2026-12-24: Copy linear images to compressed images and each of their layers from its own place, size read-back images by the copied rows. */
+ /* Modified 2026-12-23: Preserve compressed image layouts and alias each layer and mip level separately. */
+ /* Modified 2026-12-24: Check raster strides, copy linear images inside their buffers and report failed copies. */
+@@ -3256,6 +3257,15 @@
+    const uint32_t block_height =
+       vk_format_get_blockheight(image->planes[plane].vk_format);
+
++   /* Write through an alias of the level with its size in blocks. */
++   uint32_t mip_level = regions[0].imageSubresource.mipLevel;
++   if (vk_format_is_compressed(image->vk.format)) {
++      image = create_image_alias(cmd_buffer, image, mip_level, dst_format);
++      if (!image)
++         return handled;
++      mip_level = 0;
++   }
++
+    /* Copy regions by uploading each region to a temporary tiled image. All
+     * layers of a region use the same memory.
+     */
+@@ -3405,7 +3415,7 @@
+             },
+             .dstSubresource = {
+                .aspectMask = aspect,
+-               .mipLevel = region->imageSubresource.mipLevel,
++               .mipLevel = mip_level,
+                .baseArrayLayer = region->imageSubresource.baseArrayLayer + i,
+                .layerCount = 1,
+             },
