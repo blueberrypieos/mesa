@@ -1,0 +1,3005 @@
+Description: Support tessellation shaders in V3DV
+ Run tessellation control and evaluation shaders on the tessellation stage
+ of the GPU. Support all domains and spacings, point mode, up to
+ 32 control points, levels up to 64 and a geometry shader behind them.
+ Set V3DV_TESSELLATION=0 to turn the feature off.
+ .
+ The kernel resets a job when its control list stands still for half a
+ second to a second. V3DV estimates the binning time of a patch at the
+ highest level from the shaders. It splits draws into packets of 1 to 256
+ patches, and instanced draws between instances. A draw has at most
+ 16384 packets, so the packets of very long draws are larger.
+ With small packets it repeats the shader state between them, so that the
+ list waits for the patches. It sends these draws in one packet.
+  * Indirect draws.
+  * Indexed draws with primitive restart. Their instances are split.
+  * Instanced draws with a vertex attribute divisor above 1.
+ .
+ Control and evaluation shaders read back 64 for a level set to positive
+ infinity. They read back 1 for an inner level set to negative infinity
+ or NaN.
+ .
+ A geometry shader behind tessellation runs with one lane if a batch of
+ all stages needs more than 27 sectors of vertex memory, or more than 20
+ when the vertex shader writes 8 or more.
+ .
+ The kernel can still reset a rendering job when the patches of one tile
+ take more than about a second. The device is then lost. On the Pi 500+
+ this happened in a draw of 40 patches at level 64, each about 740 pixels
+ large, with a geometry shader that declares 1024 output components.
+ .
+ Draws are in viewport order, as patch 0013 describes, if the extra
+ geometry shader output does not fit in VPM.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-23
+---
+--- a/src/broadcom/common/v3d_util.h
++++ b/src/broadcom/common/v3d_util.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Name the draw modes of patches. */
+ 
+ #ifndef V3D_UTIL_H
+ #define V3D_UTIL_H
+@@ -72,6 +73,11 @@ v3d_choose_tile_size(const struct v3d_device_info *devinfo,
+ uint32_t
+ v3d_translate_pipe_swizzle(enum pipe_swizzle swizzle);
+ 
++/* Draw mode of patches with one control point. The modes of larger patches
++ * follow it, up to 32 control points.
++ */
++#define V3D_PRIM_PATCHES_1 32
++
+ uint32_t
+ v3d_hw_prim_type(enum mesa_prim prim_type);
+ 
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Broadcom
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Build the tessellation pass from debian/src.
+ # Modified 2026-12-22: Build the viewport passes from debian/src.
+ 
+ libbroadcom_compiler_files = files(
+@@ -30,6 +31,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_scratch.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
++  '../../../debian/src/broadcom/v3d_nir_lower_tess_io.c',
+   '../../../debian/src/broadcom/v3d_nir_viewport_order.c',
+   'v3d_packing.c',
+ )
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Compile the accesses and the end of tessellation shaders. */
+ /* Modified 2026-12-22: Load viewport uniforms and bound shader inputs. */
+ 
+ #include <inttypes.h>
+@@ -2246,6 +2247,13 @@ emit_vert_end(struct v3d_compile *c)
+                 vir_VPMWT(c);
+ }
+ 
++static void
++emit_tess_end(struct v3d_compile *c)
++{
++        /* The next stage reads the outputs when the shader ends. */
++        vir_VPMWT(c);
++}
++
+ static void
+ emit_geom_end(struct v3d_compile *c)
+ {
+@@ -2575,6 +2583,14 @@ ntq_setup_gs_inputs(struct v3d_compile *c)
+ }
+ 
+ 
++static struct qreg
++add_primitive_id_base(struct v3d_compile *c, struct qreg id)
++{
++        if (!c->key->primitive_id_base)
++                return id;
++        return vir_ADD(c, id, vir_uniform(c, QUNIFORM_PRIMITIVE_ID_BASE, 0));
++}
++
+ static void
+ ntq_setup_fs_inputs(struct v3d_compile *c)
+ {
+@@ -3109,7 +3125,8 @@ emit_store_output_gs(struct v3d_compile *c, nir_intrinsic_instr *instr)
+ static void
+ emit_store_output_vs(struct v3d_compile *c, nir_intrinsic_instr *instr)
+ {
+-        assert(c->s->info.stage == MESA_SHADER_VERTEX);
++        assert(c->s->info.stage == MESA_SHADER_VERTEX ||
++               c->s->info.stage == MESA_SHADER_TESS_EVAL);
+         assert(instr->num_components == 1);
+ 
+         uint32_t base = nir_intrinsic_base(instr);
+@@ -3129,6 +3146,44 @@ emit_store_output_vs(struct v3d_compile *c, nir_intrinsic_instr *instr)
+         }
+ }
+ 
++static void
++emit_store_output_tcs(struct v3d_compile *c, nir_intrinsic_instr *instr)
++{
++        struct qreg row = vir_uniform_ui(c, nir_intrinsic_base(instr));
++        struct qreg val = ntq_get_src(c, instr->src[0], 0);
++
++        const bool nonuniform = vir_in_nonuniform_control_flow(c);
++        if (nonuniform) {
++                vir_set_pf(c, vir_MOV_dest(c, vir_nop_reg(), c->execute),
++                           V3D_QPU_PF_PUSHZ);
++        }
++
++        struct qinst *inst =
++                instr->intrinsic == nir_intrinsic_store_output ?
++                        vir_STVPMP(c, row, val) : vir_STVPMV(c, row, val);
++        if (nonuniform)
++                vir_set_cond(inst, V3D_QPU_COND_IFA);
++
++        c->vpm_writes_pending = true;
++}
++
++/* Reads a control shader output that this or another invocation wrote. */
++static void
++emit_load_output_tcs(struct v3d_compile *c, nir_intrinsic_instr *instr)
++{
++        if (c->vpm_writes_pending) {
++                vir_VPMWT(c);
++                c->vpm_writes_pending = false;
++        }
++
++        struct qreg row = vir_uniform_ui(c, nir_intrinsic_base(instr));
++        struct qreg result =
++                instr->intrinsic == nir_intrinsic_load_output ?
++                        vir_LDVPMP(c, row) :
++                        vir_LDVPMG_OUT(c, row, ntq_get_src(c, instr->src[0], 0));
++        ntq_store_def(c, &instr->def, 0, result);
++}
++
+ static void
+ ntq_emit_store_output(struct v3d_compile *c, nir_intrinsic_instr *instr)
+ {
+@@ -3136,6 +3191,8 @@ ntq_emit_store_output(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                ntq_emit_color_write(c, instr);
+         else if (c->s->info.stage == MESA_SHADER_GEOMETRY)
+                emit_store_output_gs(c, instr);
++        else if (c->s->info.stage == MESA_SHADER_TESS_CTRL)
++               emit_store_output_tcs(c, instr);
+         else
+                emit_store_output_vs(c, instr);
+ }
+@@ -3908,6 +3965,11 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 break;
+ 
+         case nir_intrinsic_load_input:
++                if (c->s->info.stage == MESA_SHADER_TESS_EVAL) {
++                        ntq_store_def(c, &instr->def, 0,
++                                      vir_LDVPMP(c, vir_uniform_ui(c, nir_intrinsic_base(instr))));
++                        break;
++                }
+                 ntq_emit_load_input(c, instr);
+                 break;
+ 
+@@ -3983,7 +4045,16 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 ntq_flush_tmu(c);
+ 
+                 if (nir_intrinsic_execution_scope(instr) != SCOPE_NONE) {
+-                        if (c->s->info.stage == MESA_SHADER_COMPUTE)
++                        if (c->s->info.stage == MESA_SHADER_TESS_CTRL) {
++                                vir_VPMWT(c);
++                                c->vpm_writes_pending = false;
++                                /* All the invocations of a small patch run in
++                                 * one thread.
++                                 */
++                                if (c->s->info.tess.tcs_vertices_out <= V3D_CHANNELS)
++                                        break;
++                                emit_compute_barrier(c);
++                        } else if (c->s->info.stage == MESA_SHADER_COMPUTE)
+                                 emit_compute_barrier(c);
+                         else
+                                 emit_barrier(c);
+@@ -4061,7 +4132,38 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 break;
+         }
+ 
++        case nir_intrinsic_store_per_vertex_output:
++                ntq_emit_store_output(c, instr);
++                break;
++
++        case nir_intrinsic_load_output:
++        case nir_intrinsic_load_per_vertex_output:
++                emit_load_output_tcs(c, instr);
++                break;
++
++        case nir_intrinsic_load_tess_coord:
++                for (int i = 0; i < instr->def.num_components; i++)
++                        ntq_store_def(c, &instr->def, i,
++                                      vir_MOV(c, c->tess_coord[i]));
++                break;
++
++        case nir_intrinsic_load_patch_vertices_in:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_LDVPMP(c, vir_uniform_ui(c, V3D_PATCH_WORD_VERTICES_IN)));
++                break;
++
+         case nir_intrinsic_load_per_vertex_input: {
++                if (c->s->info.stage != MESA_SHADER_GEOMETRY) {
++                        struct qreg row =
++                                vir_uniform_ui(c, nir_intrinsic_base(instr));
++                        struct qreg vertex = ntq_get_src(c, instr->src[0], 0);
++                        ntq_store_def(c, &instr->def, 0,
++                                      c->s->info.stage == MESA_SHADER_TESS_CTRL ?
++                                              vir_LDVPMG_IN(c, row, vertex) :
++                                              vir_LDVPMG_OUT(c, row, vertex));
++                        break;
++                }
++
+                 /* The vertex shader writes all its used outputs into
+                  * consecutive VPM offsets, so if any output component is
+                  * unused, its VPM offset is used by the next used
+@@ -4110,9 +4212,11 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                  * VPM output header. According to docs, we should read this
+                  * using ldvpm(v,d)_in (See Table 71).
+                  */
+-                assert(c->s->info.stage == MESA_SHADER_GEOMETRY);
+-                ntq_store_def(c, &instr->def, 0,
+-                              vir_LDVPMV_IN(c, vir_uniform_ui(c, 0)));
++                struct qreg id =
++                        c->s->info.stage == MESA_SHADER_GEOMETRY ?
++                        vir_LDVPMV_IN(c, vir_uniform_ui(c, 0)) :
++                        vir_LDVPMP(c, vir_uniform_ui(c, V3D_PATCH_WORD_PRIMITIVE_ID));
++                ntq_store_def(c, &instr->def, 0, add_primitive_id_base(c, id));
+                 break;
+         }
+ 
+@@ -4829,6 +4933,8 @@ ntq_emit_instr(struct v3d_compile *c, nir_instr *instr)
+ static void
+ ntq_emit_block(struct v3d_compile *c, nir_block *block)
+ {
++        c->vpm_writes_pending = c->s->info.stage == MESA_SHADER_TESS_CTRL;
++
+         nir_foreach_instr(instr, block) {
+                 ntq_emit_instr(c, instr);
+         }
+@@ -5078,7 +5184,7 @@ nir_to_vir(struct v3d_compile *c)
+                                                         VARYING_SLOT_PRIMITIVE_ID);
+                 if (c->fs_uses_primitive_id && !c->fs_key->has_gs) {
+                        c->primitive_id =
+-                               emit_fragment_varying(c, NULL, -1, 0, 0);
++                               add_primitive_id_base(c, emit_fragment_varying(c, NULL, -1, 0, 0));
+                 }
+ 
+                 if (c->fs_key->is_points && program_reads_point_coord(c)) {
+@@ -5159,6 +5265,18 @@ nir_to_vir(struct v3d_compile *c)
+         case MESA_SHADER_VERTEX:
+                 ntq_setup_vs_inputs(c);
+                 break;
++        case MESA_SHADER_TESS_EVAL:
++                /* The hardware writes the coordinates where the shader writes
++                 * its outputs.
++                 */
++                if (BITSET_TEST(c->s->info.system_values_read,
++                                SYSTEM_VALUE_TESS_COORD)) {
++                        for (int i = 0; i < 3; i++)
++                                c->tess_coord[i] = ntq_emit_vpm_read(c, i);
++                }
++                break;
++        case MESA_SHADER_TESS_CTRL:
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 ntq_setup_gs_inputs(c);
+                 break;
+@@ -5317,6 +5435,10 @@ v3d_nir_to_vir(struct v3d_compile *c)
+         case MESA_SHADER_FRAGMENT:
+                 emit_frag_end(c);
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++        case MESA_SHADER_TESS_EVAL:
++                emit_tess_end(c);
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 emit_geom_end(c);
+                 break;
+--- a/src/broadcom/compiler/qpu_schedule.c
++++ b/src/broadcom/compiler/qpu_schedule.c
+@@ -21,6 +21,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Schedule accesses of tessellation control outputs. */
+ 
+ /**
+  * @file
+@@ -71,6 +72,7 @@ struct schedule_node {
+ enum direction { F, R };
+ 
+ struct schedule_state {
++        bool is_tcs;
+         const struct v3d_device_info *devinfo;
+         struct dag *dag;
+         struct schedule_node *last_r[6];
+@@ -284,6 +286,8 @@ process_waddr_deps(struct schedule_state *state, struct schedule_node *n,
+                          */
+                         add_write_dep(state, &state->last_tmu_write, n);
+                         add_write_dep(state, &state->last_tmu_read, n);
++                        if (state->is_tcs)
++                                add_write_dep(state, &state->last_vpm, n);
+                         break;
+ 
+                 case V3D_QPU_WADDR_UNIFA:
+@@ -395,8 +399,17 @@ calculate_deps(struct schedule_state *state, struct schedule_node *n)
+                         add_write_dep(state, &state->last_vpm, n);
+                 break;
+ 
++        case V3D_QPU_A_LDVPMV_OUT:
++        case V3D_QPU_A_LDVPMD_OUT:
++        case V3D_QPU_A_LDVPMG_OUT:
++                add_write_dep(state, &state->last_vpm, n);
++                break;
++
+         case V3D_QPU_A_VPMWT:
+-                add_read_dep(state, state->last_vpm, n);
++                if (state->is_tcs)
++                        add_write_dep(state, &state->last_vpm, n);
++                else
++                        add_read_dep(state, state->last_vpm, n);
+                 break;
+ 
+         case V3D_QPU_A_MSF:
+@@ -498,6 +511,8 @@ calculate_deps(struct schedule_state *state, struct schedule_node *n)
+ 
+                 add_write_dep(state, &state->last_tmu_write, n);
+                 add_write_dep(state, &state->last_tmu_config, n);
++                if (state->is_tcs)
++                        add_write_dep(state, &state->last_vpm, n);
+         }
+ 
+         if (v3d_qpu_waits_on_tmu(inst)) {
+@@ -551,6 +566,7 @@ calculate_forward_deps(struct v3d_compile *c, struct dag *dag,
+         memset(&state, 0, sizeof(state));
+         state.dag = dag;
+         state.devinfo = c->devinfo;
++        state.is_tcs = c->s->info.stage == MESA_SHADER_TESS_CTRL;
+         state.dir = F;
+ 
+         list_for_each_entry(struct schedule_node, node, schedule_list, link)
+@@ -566,6 +582,7 @@ calculate_reverse_deps(struct v3d_compile *c, struct dag *dag,
+         memset(&state, 0, sizeof(state));
+         state.dag = dag;
+         state.devinfo = c->devinfo;
++        state.is_tcs = c->s->info.stage == MESA_SHADER_TESS_CTRL;
+         state.dir = R;
+ 
+         list_for_each_entry_rev(struct schedule_node, node, schedule_list,
+@@ -2214,6 +2231,13 @@ qpu_inst_after_thrsw_valid_in_delay_slot(struct v3d_compile *c,
+         if (qinst->qpu.alu.add.op == V3D_QPU_A_BARRIERID)
+                 return false;
+ 
++        /* A control shader accesses the outputs of other invocations after
++         * the barrier.
++         */
++        if (c->s->info.stage == MESA_SHADER_TESS_CTRL &&
++            (v3d_qpu_reads_vpm(&qinst->qpu) || v3d_qpu_writes_vpm(&qinst->qpu)))
++                return false;
++
+         return true;
+ }
+ 
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Define keys, program data and layouts of tessellation shaders. */
+ /* Modified 2026-12-22: Define viewport uniforms and shader state. */
+ 
+ #ifndef V3D_COMPILER_H
+@@ -312,6 +313,11 @@ enum quniform_contents {
+          */
+         QUNIFORM_DRAW_ID,
+ 
++        /**
++         * Value to add to the primitive id of a draw that was split
++         */
++        QUNIFORM_PRIMITIVE_ID_BASE,
++
+         /**
+          * Blend constants for software blend.
+          */
+@@ -371,6 +377,11 @@ struct v3d_key {
+         bool robust_image_access;
+         bool robust_image_access_2;
+         bool null_descriptor;
++
++        /* Whether QUNIFORM_PRIMITIVE_ID_BASE is added to the primitive id that
++         * the hardware provides
++         */
++        bool primitive_id_base;
+ };
+ 
+ struct v3d_fs_key {
+@@ -450,6 +461,37 @@ struct v3d_gs_key {
+         bool viewport_order;
+ };
+ 
++/* Per-patch data: the hardware reads the tessellation levels from the first
++ * six words and writes the primitive id and the size of the input patch.
++ */
++#define V3D_PATCH_WORD_LEVEL_INNER 0
++#define V3D_PATCH_WORD_LEVEL_OUTER 2
++#define V3D_PATCH_WORD_PRIMITIVE_ID 6
++#define V3D_PATCH_WORD_VERTICES_IN 7
++#define V3D_PATCH_HEADER_WORDS 8
++#define V3D_MAX_PATCH_WORDS 128
++
++struct v3d_tcs_key {
++        struct v3d_key base;
++
++        /* Outputs read by the evaluation shader */
++        struct v3d_varying_slot used_outputs[V3D_MAX_ANY_STAGE_INPUTS];
++        uint8_t num_used_outputs;
++        uint32_t patch_outputs[4];
++
++        bool is_coord;
++};
++
++struct v3d_tes_key {
++        struct v3d_key base;
++
++        struct v3d_varying_slot used_outputs[V3D_MAX_ANY_STAGE_INPUTS];
++        uint8_t num_used_outputs;
++
++        bool is_coord;
++        bool per_vertex_point_size;
++};
++
+ struct v3d_vs_key {
+         struct v3d_key base;
+ 
+@@ -805,6 +847,12 @@ struct v3d_compile {
+         uint8_t vattr_sizes[V3D_MAX_VS_INPUTS / 4];
+         uint32_t vpm_output_size;
+ 
++        /* Tessellation */
++        uint32_t num_patch_words;
++        uint32_t patch_mask[4];
++        struct qreg tess_coord[3];
++        bool vpm_writes_pending;
++
+         /* Size in bytes of registers that have been spilled. This is how much
+          * space needs to be available in the spill BO per thread per QPU.
+          */
+@@ -866,6 +914,8 @@ struct v3d_compile {
+         struct v3d_key *key;
+         struct v3d_fs_key *fs_key;
+         struct v3d_gs_key *gs_key;
++        struct v3d_tcs_key *tcs_key;
++        struct v3d_tes_key *tes_key;
+         struct v3d_vs_key *vs_key;
+ 
+         /* Live ranges of temps. */
+@@ -1009,6 +1059,45 @@ struct v3d_vs_prog_data {
+         int32_t driver_location_map[V3D_MAX_VS_INPUTS];
+ };
+ 
++struct v3d_tcs_prog_data {
++        struct v3d_prog_data base;
++
++        /* Whether the program reads gl_PrimitiveID */
++        bool uses_pid;
++
++        uint8_t num_inputs;
++        struct v3d_varying_slot input_slots[V3D_MAX_ANY_STAGE_INPUTS];
++
++        /* Sizes of the output segment and the per-patch data, in sectors. */
++        uint32_t vpm_output_size;
++        uint32_t patch_size;
++
++        uint8_t vertices_out;
++};
++
++struct v3d_tes_prog_data {
++        struct v3d_prog_data base;
++
++        /* Whether the program reads gl_PrimitiveID */
++        bool uses_pid;
++
++        uint8_t num_inputs;
++        struct v3d_varying_slot input_slots[V3D_MAX_ANY_STAGE_INPUTS];
++
++        /* Components read from each per-patch input location. */
++        uint32_t patch_inputs[4];
++
++        /* Size of the output segment for a 16-way dispatch, in sectors. */
++        uint32_t vpm_output_size;
++
++        uint8_t primitive_mode;
++        uint8_t spacing;
++        bool ccw;
++        bool point_mode;
++
++        bool writes_psiz;
++};
++
+ struct v3d_gs_prog_data {
+         struct v3d_prog_data base;
+ 
+@@ -1097,6 +1186,15 @@ struct vpm_config {
+    uint32_t Gv;
+    uint32_t Ve;
+    uint32_t gs_width;
++
++   /* Tessellation: segment sizes in sectors, and the control shader segments
++    * that a patch takes.
++    */
++   uint32_t tcs_size;
++   uint32_t tcs_segments;
++   uint32_t patch_size;
++   uint32_t tes_size;
++   uint32_t tes_width;
+ };
+ 
+ bool
+@@ -1107,6 +1205,14 @@ v3d_compute_vpm_config(struct v3d_device_info *devinfo,
+                        struct v3d_gs_prog_data *gs,
+                        struct vpm_config *vpm_cfg_bin,
+                        struct vpm_config *vpm_cfg);
++
++bool
++v3d_compute_vpm_config_tess(const struct v3d_vs_prog_data *vs,
++                            const struct v3d_tcs_prog_data *tcs,
++                            const struct v3d_tes_prog_data *tes,
++                            const struct v3d_gs_prog_data *gs,
++                            struct vpm_config *vpm_cfg);
++
+ void
+ v3d_pack_unnormalized_coordinates(struct v3d_device_info *devinfo,
+                                   uint32_t *p1_packed,
+@@ -1222,6 +1328,7 @@ bool vir_opt_constant_alu(struct v3d_compile *c);
+ bool vir_opt_alu(struct v3d_compile *c);
+ bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
+ bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
++bool v3d_nir_lower_tess_io(nir_shader *s, struct v3d_compile *c);
+ 
+ bool v3d_nir_lower_gs_viewport(struct v3d_compile *c);
+ bool v3d_nir_can_lower_viewport_order_fs(const nir_shader *s,
+@@ -1230,6 +1337,8 @@ bool v3d_nir_can_lower_viewport_order_fs(const nir_shader *s,
+                                          unsigned primitive);
+ bool v3d_viewport_order_fits_vpm(struct v3d_device_info *devinfo,
+                                  struct v3d_vs_prog_data *vs,
++                                 const struct v3d_tcs_prog_data *tcs,
++                                 const struct v3d_tes_prog_data *tes,
+                                  const struct v3d_gs_prog_data *gs);
+ bool v3d_nir_lower_viewport_order_fs(nir_shader *s, bool triangles,
+                                       bool pixel_msaa);
+@@ -1454,6 +1563,7 @@ VIR_A_ALU2(VADD)
+ VIR_A_ALU2(VSUB)
+ VIR_A_NODST_2(STVPMV)
+ VIR_A_NODST_2(STVPMD)
++VIR_A_NODST_2(STVPMP)
+ VIR_A_ALU1(NOT)
+ VIR_A_ALU1(NEG)
+ VIR_A_ALU1(FLAPUSH)
+@@ -1471,6 +1581,7 @@ VIR_A_ALU1(LDVPMD_IN)
+ VIR_A_ALU1(LDVPMD_OUT)
+ VIR_A_ALU2(LDVPMG_IN)
+ VIR_A_ALU2(LDVPMG_OUT)
++VIR_A_ALU1(LDVPMP)
+ VIR_A_ALU0(TMUWT)
+ 
+ VIR_A_ALU0(IID)
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Lay out the outputs of tessellation evaluation shaders. */
+ /* Modified 2026-12-22: Select and transform vertices by viewport. */
+ 
+ #include "compiler/v3d_compiler.h"
+@@ -100,6 +101,10 @@ v3d_varying_slot_vpm_offset(struct v3d_compile *c, unsigned location, unsigned c
+         uint32_t num_used_outputs = 0;
+         struct v3d_varying_slot *used_outputs = NULL;
+         switch (c->s->info.stage) {
++        case MESA_SHADER_TESS_EVAL:
++                num_used_outputs = c->tes_key->num_used_outputs;
++                used_outputs = c->tes_key->used_outputs;
++                break;
+         case MESA_SHADER_VERTEX:
+                 num_used_outputs = c->vs_key->num_used_outputs;
+                 used_outputs = c->vs_key->used_outputs;
+@@ -512,6 +517,15 @@ static void
+ v3d_nir_setup_vpm_layout_vs(struct v3d_compile *c,
+                             struct v3d_nir_lower_io_state *state)
+ {
++        const bool is_tes = c->s->info.stage == MESA_SHADER_TESS_EVAL;
++        const bool is_coord =
++                is_tes ? c->tes_key->is_coord : c->vs_key->is_coord;
++        const bool per_vertex_point_size =
++                is_tes ? c->tes_key->per_vertex_point_size :
++                         c->vs_key->per_vertex_point_size;
++        const uint32_t num_used_outputs =
++                is_tes ? c->tes_key->num_used_outputs :
++                         c->vs_key->num_used_outputs;
+         uint32_t vpm_offset = 0;
+ 
+         state->pos_vpm_offset = -1;
+@@ -520,9 +534,9 @@ v3d_nir_setup_vpm_layout_vs(struct v3d_compile *c,
+         state->rcp_wc_vpm_offset = -1;
+         state->psiz_vpm_offset = -1;
+ 
+-        bool needs_ff_outputs = c->vs_key->base.is_last_geometry_stage;
++        bool needs_ff_outputs = c->key->is_last_geometry_stage;
+         if (needs_ff_outputs) {
+-                if (c->vs_key->is_coord) {
++                if (is_coord) {
+                         state->pos_vpm_offset = vpm_offset;
+                         vpm_offset += 4;
+                 }
+@@ -530,18 +544,18 @@ v3d_nir_setup_vpm_layout_vs(struct v3d_compile *c,
+                 state->vp_vpm_offset = vpm_offset;
+                 vpm_offset += 2;
+ 
+-                if (!c->vs_key->is_coord) {
++                if (!is_coord) {
+                         state->zs_vpm_offset = vpm_offset++;
+                         state->rcp_wc_vpm_offset = vpm_offset++;
+                 }
+ 
+-                if (c->vs_key->per_vertex_point_size)
++                if (per_vertex_point_size)
+                         state->psiz_vpm_offset = vpm_offset++;
+         }
+ 
+         state->varyings_vpm_offset = vpm_offset;
+ 
+-        c->vpm_output_size = MAX2(1, vpm_offset + c->vs_key->num_used_outputs);
++        c->vpm_output_size = MAX2(1, vpm_offset + num_used_outputs);
+ }
+ 
+ static void
+@@ -732,6 +746,9 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+         case MESA_SHADER_GEOMETRY:
+                 num_used_outputs = c->gs_key->num_used_outputs;
+                 break;
++        case MESA_SHADER_TESS_EVAL:
++                num_used_outputs = c->tes_key->num_used_outputs;
++                break;
+         default:
+                 UNREACHABLE("Unsupported shader stage");
+         }
+@@ -816,6 +833,7 @@ bool
+ v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c)
+ {
+         if (s->info.stage != MESA_SHADER_VERTEX &&
++            s->info.stage != MESA_SHADER_TESS_EVAL &&
+             s->info.stage != MESA_SHADER_GEOMETRY &&
+             s->info.stage != MESA_SHADER_COMPUTE) {
+                 return false;
+@@ -824,7 +842,8 @@ v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c)
+         struct v3d_nir_lower_io_state state = { 0 };
+ 
+         /* Set up the layout of the VPM outputs. */
+-        if (s->info.stage == MESA_SHADER_VERTEX)
++        if (s->info.stage == MESA_SHADER_VERTEX ||
++            s->info.stage == MESA_SHADER_TESS_EVAL)
+                 v3d_nir_setup_vpm_layout_vs(c, &state);
+         else if (s->info.stage == MESA_SHADER_GEOMETRY)
+                 v3d_nir_setup_vpm_layout_gs(c, &state);
+@@ -843,7 +862,8 @@ v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c)
+ 
+                 nir_block *last = nir_impl_last_block(impl);
+                 b.cursor = nir_after_block(last);
+-                if (s->info.stage == MESA_SHADER_VERTEX) {
++                if (s->info.stage == MESA_SHADER_VERTEX ||
++                    s->info.stage == MESA_SHADER_TESS_EVAL) {
+                         v3d_nir_emit_ff_vpm_outputs(c, &b, &state);
+                 } else if (s->info.stage == MESA_SHADER_GEOMETRY) {
+                         emit_gs_vpm_output_header_prolog(c, &b, &state);
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Compile tessellation shaders and size their vertex memory. */
+ /* Modified 2026-12-22: Lower viewport selection in geometry shaders. */
+ 
+ #include "broadcom/common/v3d_device_info.h"
+@@ -938,6 +939,39 @@ v3d_vs_set_prog_data(struct v3d_compile *c,
+         prog_data->vcm_cache_size = CLAMP(vpm_output_batches - 1, 2, 4);
+ }
+ 
++static void
++v3d_tcs_set_prog_data(struct v3d_compile *c,
++                      struct v3d_tcs_prog_data *prog_data)
++{
++        prog_data->num_inputs = c->num_inputs;
++        memcpy(prog_data->input_slots, c->input_slots,
++               c->num_inputs * sizeof(*c->input_slots));
++        prog_data->uses_pid = BITSET_TEST(c->s->info.system_values_read,
++                                          SYSTEM_VALUE_PRIMITIVE_ID);
++        prog_data->vpm_output_size = DIV_ROUND_UP(c->vpm_output_size, 8);
++        prog_data->patch_size = DIV_ROUND_UP(c->num_patch_words, 8);
++        prog_data->vertices_out = c->s->info.tess.tcs_vertices_out;
++}
++
++static void
++v3d_tes_set_prog_data(struct v3d_compile *c,
++                      struct v3d_tes_prog_data *prog_data)
++{
++        prog_data->num_inputs = c->num_inputs;
++        memcpy(prog_data->input_slots, c->input_slots,
++               c->num_inputs * sizeof(*c->input_slots));
++        memcpy(prog_data->patch_inputs, c->patch_mask, sizeof(c->patch_mask));
++        prog_data->uses_pid = BITSET_TEST(c->s->info.system_values_read,
++                                          SYSTEM_VALUE_PRIMITIVE_ID);
++        prog_data->vpm_output_size = DIV_ROUND_UP(c->vpm_output_size, 8);
++        prog_data->primitive_mode = c->s->info.tess._primitive_mode;
++        prog_data->spacing = c->s->info.tess.spacing;
++        prog_data->ccw = c->s->info.tess.ccw;
++        prog_data->point_mode = c->s->info.tess.point_mode;
++        prog_data->writes_psiz =
++                c->s->info.outputs_written & VARYING_BIT_PSIZ;
++}
++
+ static bool
+ v3d_gs_set_output_size(struct v3d_gs_prog_data *prog_data, unsigned words)
+ {
+@@ -1072,6 +1106,12 @@ v3d_set_prog_data(struct v3d_compile *c,
+         case MESA_SHADER_VERTEX:
+                 v3d_vs_set_prog_data(c, (struct v3d_vs_prog_data *)prog_data);
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++                v3d_tcs_set_prog_data(c, (struct v3d_tcs_prog_data *)prog_data);
++                break;
++        case MESA_SHADER_TESS_EVAL:
++                v3d_tes_set_prog_data(c, (struct v3d_tes_prog_data *)prog_data);
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 v3d_gs_set_prog_data(c, (struct v3d_gs_prog_data *)prog_data);
+                 break;
+@@ -1145,6 +1185,47 @@ v3d_nir_lower_vs_early(struct v3d_compile *c)
+         NIR_PASS(_, c->s, nir_opt_constant_folding);
+ }
+ 
++static void
++v3d_nir_lower_tcs_early(struct v3d_compile *c)
++{
++        v3d_optimize_nir(c, c->s);
++        NIR_PASS(_, c->s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
++                 type_size_vec4,
++                 (nir_lower_io_options)0);
++        NIR_PASS(_, c->s, nir_opt_dce);
++        NIR_PASS(_, c->s, nir_opt_constant_folding);
++}
++
++static void
++v3d_nir_lower_tes_early(struct v3d_compile *c)
++{
++        NIR_PASS(_, c->s, nir_lower_io_vars_to_scalar, nir_var_shader_out);
++        uint64_t used_outputs[4] = {0};
++        for (int i = 0; i < c->tes_key->num_used_outputs; i++) {
++                int slot = v3d_slot_get_slot(c->tes_key->used_outputs[i]);
++                int comp = v3d_slot_get_component(c->tes_key->used_outputs[i]);
++                used_outputs[comp] |= 1ull << slot;
++        }
++        NIR_PASS(_, c->s, nir_remove_unused_io_vars,
++                 nir_var_shader_out, used_outputs, NULL); /* demotes to globals */
++        NIR_PASS(_, c->s, nir_lower_global_vars_to_local);
++        v3d_optimize_nir(c, c->s);
++        NIR_PASS(_, c->s, nir_remove_dead_variables, nir_var_shader_in, NULL);
++
++        /* This must go before nir_lower_io */
++        if (c->tes_key->per_vertex_point_size)
++                NIR_PASS(_, c->s, nir_lower_point_size, 1.0f, 0.0f);
++
++        NIR_PASS(_, c->s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
++                 type_size_vec4,
++                 (nir_lower_io_options)0);
++        c->s->info.disable_output_offset_src_constant_folding = true;
++
++        NIR_PASS(_, c->s, nir_move_output_stores_to_end);
++        NIR_PASS(_, c->s, nir_opt_dce);
++        NIR_PASS(_, c->s, nir_opt_constant_folding);
++}
++
+ static void
+ v3d_nir_lower_gs_early(struct v3d_compile *c)
+ {
+@@ -1395,7 +1476,8 @@ vir_get_max_temps(struct v3d_compile *c)
+ }
+ 
+ enum v3d_dependency_class {
+-        V3D_DEPENDENCY_CLASS_GS_VPM_OUTPUT_0
++        V3D_DEPENDENCY_CLASS_GS_VPM_OUTPUT_0,
++        V3D_DEPENDENCY_CLASS_TCS_OUTPUT,
+ };
+ 
+ static bool
+@@ -1405,6 +1487,21 @@ v3d_intrinsic_dependency_cb(nir_intrinsic_instr *intr,
+ {
+         struct v3d_compile *c = user_data;
+ 
++        if (c->s->info.stage == MESA_SHADER_TESS_CTRL) {
++                switch (intr->intrinsic) {
++                case nir_intrinsic_store_output:
++                case nir_intrinsic_load_output:
++                case nir_intrinsic_store_per_vertex_output:
++                case nir_intrinsic_load_per_vertex_output:
++                case nir_intrinsic_barrier:
++                        dep->klass = V3D_DEPENDENCY_CLASS_TCS_OUTPUT;
++                        dep->type = NIR_SCHEDULE_WRITE_DEPENDENCY;
++                        return true;
++                default:
++                        return false;
++                }
++        }
++
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_output:
+                 if (c->writes_viewport) {
+@@ -1977,6 +2074,12 @@ v3d_attempt_compile(struct v3d_compile *c)
+         case MESA_SHADER_VERTEX:
+                 c->vs_key = (struct v3d_vs_key *) c->key;
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++                c->tcs_key = (struct v3d_tcs_key *) c->key;
++                break;
++        case MESA_SHADER_TESS_EVAL:
++                c->tes_key = (struct v3d_tes_key *) c->key;
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 c->gs_key = (struct v3d_gs_key *) c->key;
+                 break;
+@@ -1993,6 +2096,12 @@ v3d_attempt_compile(struct v3d_compile *c)
+         case MESA_SHADER_VERTEX:
+                 v3d_nir_lower_vs_early(c);
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++                v3d_nir_lower_tcs_early(c);
++                break;
++        case MESA_SHADER_TESS_EVAL:
++                v3d_nir_lower_tes_early(c);
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 v3d_nir_lower_gs_early(c);
+                 break;
+@@ -2009,6 +2118,14 @@ v3d_attempt_compile(struct v3d_compile *c)
+         case MESA_SHADER_VERTEX:
+                 v3d_nir_lower_vs_late(c);
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++        case MESA_SHADER_TESS_EVAL:
++                NIR_PASS(_, c->s, nir_lower_io_to_scalar,
++                         nir_var_shader_in | nir_var_shader_out, NULL, NULL);
++                NIR_PASS(_, c->s, v3d_nir_lower_tess_io, c);
++                if (c->compilation_result == V3D_COMPILATION_FAILED)
++                        return;
++                break;
+         case MESA_SHADER_GEOMETRY:
+                 v3d_nir_lower_gs_late(c);
+                 if (!v3d_nir_lower_gs_viewport(c)) {
+@@ -2150,6 +2267,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 .stages_with_shared_io_memory =
+                 (((1 << MESA_ALL_SHADER_STAGES) - 1) &
+                  ~((1 << MESA_SHADER_FRAGMENT) |
++                   (1 << MESA_SHADER_TESS_CTRL) |
++                   (1 << MESA_SHADER_TESS_EVAL) |
+                    (1 << MESA_SHADER_GEOMETRY))),
+ 
+                 .fallback = c->fallback_scheduler,
+@@ -2181,6 +2300,8 @@ v3d_prog_data_size(mesa_shader_stage stage)
+ {
+         static const int prog_data_size[] = {
+                 [MESA_SHADER_VERTEX] = sizeof(struct v3d_vs_prog_data),
++                [MESA_SHADER_TESS_CTRL] = sizeof(struct v3d_tcs_prog_data),
++                [MESA_SHADER_TESS_EVAL] = sizeof(struct v3d_tes_prog_data),
+                 [MESA_SHADER_GEOMETRY] = sizeof(struct v3d_gs_prog_data),
+                 [MESA_SHADER_FRAGMENT] = sizeof(struct v3d_fs_prog_data),
+                 [MESA_SHADER_COMPUTE] = sizeof(struct v3d_compute_prog_data),
+@@ -2964,6 +3085,10 @@ vir_get_stage_name(struct v3d_compile *c)
+                 return "MESA_SHADER_VERTEX_BIN";
+         else if (c->gs_key && c->gs_key->is_coord)
+                 return "MESA_SHADER_GEOMETRY_BIN";
++        else if (c->tcs_key && c->tcs_key->is_coord)
++                return "MESA_SHADER_TESS_CTRL_BIN";
++        else if (c->tes_key && c->tes_key->is_coord)
++                return "MESA_SHADER_TESS_EVAL_BIN";
+         else
+                 return mesa_shader_stage_name(c->s->info.stage);
+ }
+@@ -3108,16 +3233,32 @@ compute_vpm_config_gs(struct v3d_device_info *devinfo,
+    return true;
+ }
+ 
++/* Every batch of the control and evaluation shaders holds one patch and every
++ * minimum of segments in play is one. The hardware can deadlock with other
++ * settings. With a geometry shader of 4 lanes or more it also deadlocks with
++ * some sizes: from 22 sectors on if the vertex shader writes 8 or more, else
++ * from 29 on. With 1 lane every size worked.
++ */
++#define V3D_TESS_GS_MAX_SECTORS 27
++#define V3D_TESS_GS_LARGE_VS_MAX_SECTORS 20
++
+ bool
+ v3d_viewport_order_fits_vpm(struct v3d_device_info *devinfo,
+                             struct v3d_vs_prog_data *vs,
++                            const struct v3d_tcs_prog_data *tcs,
++                            const struct v3d_tes_prog_data *tes,
+                             const struct v3d_gs_prog_data *gs)
+ {
+    struct v3d_gs_prog_data order = { 0 };
+    struct vpm_config cfg;
+-   return gs->viewport_order_size &&
+-          v3d_gs_set_output_size(&order, gs->viewport_order_size) &&
+-          compute_vpm_config_gs(devinfo, vs, &order, &cfg);
++   if (!gs->viewport_order_size ||
++       !v3d_gs_set_output_size(&order, gs->viewport_order_size))
++      return false;
++
++   if (tes)
++      return v3d_compute_vpm_config_tess(vs, tcs, tes, &order, &cfg);
++
++   return compute_vpm_config_gs(devinfo, vs, &order, &cfg);
+ }
+ 
+ bool
+@@ -3151,6 +3292,84 @@ v3d_compute_vpm_config(struct v3d_device_info *devinfo,
+    return true;
+ }
+ 
++static uint32_t
++vpm_size_for_width(uint32_t size, uint32_t from, uint32_t to)
++{
++   for (; from > to; from >>= 1)
++      size = DIV_ROUND_UP(size, 2);
++   return size;
++}
++
++bool
++v3d_compute_vpm_config_tess(const struct v3d_vs_prog_data *vs,
++                            const struct v3d_tcs_prog_data *tcs,
++                            const struct v3d_tes_prog_data *tes,
++                            const struct v3d_gs_prog_data *gs,
++                            struct vpm_config *vpm_cfg)
++{
++   static const struct {
++      uint8_t tes;
++      uint8_t gs;
++   } widths[] = {
++      { 16, 16 }, { 16, 8 }, { 8, 16 }, { 8, 8 }, { 16, 4 }, { 8, 4 },
++      { 4, 8 }, { 4, 4 }, { 16, 1 }, { 8, 1 }, { 4, 1 },
++   };
++
++   struct vpm_config cfg = {
++      .As = 1,
++      .Vc = 2,
++      .Gs = 1,
++      .Gd = 1,
++      .Gv = 0,
++      .Ve = 0,
++      .gs_width = 16,
++      .tcs_size = tcs->vpm_output_size,
++      .tcs_segments = DIV_ROUND_UP(tcs->vertices_out, V3D_CHANNELS),
++      .patch_size = tcs->patch_size,
++      .tes_size = tes->vpm_output_size,
++      .tes_width = 16,
++   };
++
++   if (cfg.tcs_size > 16 || cfg.patch_size > 16)
++      return false;
++
++   if (!gs) {
++      *vpm_cfg = cfg;
++      return cfg.tes_size <= 16;
++   }
++
++   cfg.Ve = 1;
++   cfg.Gv = 1;
++
++   const uint32_t base = vs->vpm_output_size + cfg.tcs_size + cfg.patch_size;
++   const uint32_t limit = vs->vpm_output_size >= 8 ?
++      V3D_TESS_GS_LARGE_VS_MAX_SECTORS : V3D_TESS_GS_MAX_SECTORS;
++   for (uint32_t i = 0; i < ARRAY_SIZE(widths); i++) {
++      if (widths[i].gs > gs->simd_width)
++         continue;
++
++      cfg.tes_width = widths[i].tes;
++      cfg.gs_width = widths[i].gs;
++      cfg.tes_size = vpm_size_for_width(tes->vpm_output_size, 16, cfg.tes_width);
++      cfg.Gd = vpm_size_for_width(gs->vpm_output_size, gs->simd_width,
++                                  cfg.gs_width);
++      if (cfg.tes_size > 16 || cfg.Gd > 16)
++         continue;
++
++      /* Wide evaluation shaders with large outputs are slower here. */
++      if (cfg.tes_width == 16 && cfg.gs_width == 1 && cfg.tes_size > 5)
++         continue;
++
++      if (cfg.gs_width == 1 ||
++          base + cfg.tes_size + cfg.Gd <= limit) {
++         *vpm_cfg = cfg;
++         return true;
++      }
++   }
++
++   return false;
++}
++
+ static inline uint32_t
+ compute_prog_score(struct v3d_prog_data *p, uint32_t qpu_size)
+ {
+--- a/src/broadcom/qpu/qpu_pack.c
++++ b/src/broadcom/qpu/qpu_pack.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Encode reads of vertex outputs on V3D 7.1. */
+ 
+ #include <string.h>
+ #include "util/macros.h"
+@@ -652,7 +653,9 @@ static const struct opcode_desc v3d71_add_ops[] = {
+         { 187, 187, .raddr_mask = OP_MASK(51), V3D_QPU_A_SETNNMODE_SS, 71 },
+ 
+         { 188, 188, .raddr_mask = OP_MASK(0), V3D_QPU_A_LDVPMV_IN, 71 },
++        { 188, 188, .raddr_mask = OP_MASK(0), V3D_QPU_A_LDVPMV_OUT, 71 },
+         { 188, 188, .raddr_mask = OP_MASK(1), V3D_QPU_A_LDVPMD_IN, 71 },
++        { 188, 188, .raddr_mask = OP_MASK(1), V3D_QPU_A_LDVPMD_OUT, 71 },
+         { 188, 188, .raddr_mask = OP_MASK(2), V3D_QPU_A_LDVPMP, 71 },
+ 
+         { 188, 188, .raddr_mask = OP_MASK(32), V3D_QPU_A_RECIP, 71 },
+@@ -667,6 +670,7 @@ static const struct opcode_desc v3d71_add_ops[] = {
+         { 188, 188, .raddr_mask = OP_MASK(41), V3D_QPU_A_ALLFEQ, 71 },
+ 
+         { 189, 189, .raddr_mask = ANYOPMASK, V3D_QPU_A_LDVPMG_IN, 71 },
++        { 189, 189, .raddr_mask = ANYOPMASK, V3D_QPU_A_LDVPMG_OUT, 71 },
+ 
+         /* The stvpms are distinguished by the waddr field. */
+         { 190, 190, .raddr_mask = ANYOPMASK, V3D_QPU_A_STVPMV, 71},
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Draw patches and split long draws of patches. */
+ /* Modified 2026-12-22: Repeat draws by viewport and handle overlap. */
+ /* Modified 2026-12-15: Propagate recording errors through graphics and compute commands. */
+ 
+@@ -2187,6 +2188,10 @@ bind_graphics_pipeline(struct v3dv_cmd_buffer *cmd_buffer,
+    if (cmd_buffer->state.gfx.pipeline == pipeline)
+       return;
+ 
++   if (cmd_buffer->state.gfx.pipeline &&
++       cmd_buffer->state.gfx.pipeline->line_smooth != pipeline->line_smooth)
++      BITSET_SET(cmd_buffer->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH);
++
+    cmd_buffer->state.gfx.pipeline = pipeline;
+    cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_PIPELINE;
+ }
+@@ -2532,7 +2537,8 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+                 V3DV_CMD_DIRTY_PUSH_CONSTANTS |
+                 V3DV_CMD_DIRTY_DESCRIPTOR_SETS |
+                 V3DV_CMD_DIRTY_VIEW_INDEX |
+-                V3DV_CMD_DIRTY_DRAW_ID)) ||
++                V3DV_CMD_DIRTY_DRAW_ID |
++                V3DV_CMD_DIRTY_PRIMITIVE_ID_BASE)) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+       (pipeline->blend.use_software &&
+        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS));
+@@ -2546,6 +2552,9 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+    const bool has_new_descriptors = dirty & V3DV_CMD_DIRTY_DESCRIPTOR_SETS;
+    const bool has_new_view_index = dirty & V3DV_CMD_DIRTY_VIEW_INDEX;
+    const bool has_new_draw_id = dirty & V3DV_CMD_DIRTY_DRAW_ID;
++   const bool has_new_primitive_id_base =
++      pipeline->ts_uses_primitive_id &&
++      (dirty & V3DV_CMD_DIRTY_PRIMITIVE_ID_BASE);
+    const bool has_new_blend_constants = (pipeline->blend.use_software &&
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS));
+ 
+@@ -2562,6 +2571,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+                                 has_new_view_index ||
+                                 has_new_push_constants_fs ||
+                                 has_new_descriptors_fs ||
++                                has_new_primitive_id_base ||
+                                 has_new_blend_constants;
+ 
+    if (needs_fs_update) {
+@@ -2586,6 +2596,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+ 
+       const bool needs_gs_update = has_new_viewport ||
+                                    has_new_view_index ||
++                                   has_new_primitive_id_base ||
+                                    has_new_pipeline ||
+                                    has_new_push_constants_gs ||
+                                    has_new_descriptors_gs;
+@@ -2608,6 +2619,34 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+       }
+    }
+ 
++   if (pipeline->has_ts) {
++      const VkShaderStageFlags ts_stages =
++         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
++      if (has_new_pipeline || has_new_view_index ||
++          has_new_primitive_id_base ||
++          (has_new_viewport && !pipeline->has_gs) ||
++          (has_new_push_constants &&
++           (cmd_buffer->state.dirty_push_constants_stages & ts_stages)) ||
++          (has_new_descriptors &&
++           (cmd_buffer->state.dirty_descriptor_stages & ts_stages))) {
++         struct v3dv_shader_variant **variants =
++            pipeline->shared_data->variants;
++         cmd_buffer->state.uniforms.tcs =
++            v3dv_write_uniforms(cmd_buffer, pipeline,
++                                variants[BROADCOM_SHADER_TESS_CTRL]);
++         cmd_buffer->state.uniforms.tcs_bin =
++            v3dv_write_uniforms(cmd_buffer, pipeline,
++                                variants[BROADCOM_SHADER_TESS_CTRL_BIN]);
++         cmd_buffer->state.uniforms.tes =
++            v3dv_write_uniforms(cmd_buffer, pipeline,
++                                variants[BROADCOM_SHADER_TESS_EVAL]);
++         cmd_buffer->state.uniforms.tes_bin =
++            v3dv_write_uniforms(cmd_buffer, pipeline,
++                                variants[BROADCOM_SHADER_TESS_EVAL_BIN]);
++      }
++   }
++
+    /* VK_SHADER_STAGE_VERTEX_BIT */
+    const bool has_new_descriptors_vs =
+       has_new_descriptors &&
+@@ -2617,7 +2656,8 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+       has_new_push_constants &&
+       (cmd_buffer->state.dirty_push_constants_stages & VK_SHADER_STAGE_VERTEX_BIT);
+ 
+-   const bool needs_vs_update = (has_new_viewport && !pipeline->has_gs) ||
++   const bool needs_vs_update = (has_new_viewport && !pipeline->has_gs &&
++                                 !pipeline->has_ts) ||
+                                 has_new_view_index ||
+                                 has_new_draw_id ||
+                                 has_new_pipeline ||
+@@ -2640,6 +2680,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+ 
+    cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_VIEW_INDEX;
+    cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_DRAW_ID;
++   cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_PRIMITIVE_ID_BASE;
+ 
+    return true;
+ }
+@@ -2931,11 +2972,16 @@ cmd_buffer_binning_sync_required(struct v3dv_cmd_buffer *cmd_buffer,
+                                  struct v3dv_pipeline *pipeline,
+                                  bool indexed, bool indirect)
+ {
+-   const struct v3dv_descriptor_maps *vs_bin_maps =
+-      pipeline->shared_data->maps[BROADCOM_SHADER_VERTEX_BIN];
+-
+-   const struct v3dv_descriptor_maps *gs_bin_maps =
+-      pipeline->shared_data->maps[BROADCOM_SHADER_GEOMETRY_BIN];
++   uint32_t ubo_count = 0, ssbo_count = 0, texture_count = 0, sampler_count = 0;
++   for (uint32_t i = 0; i < BROADCOM_SHADER_STAGES; i++) {
++      const struct v3dv_descriptor_maps *maps = pipeline->shared_data->maps[i];
++      if (!maps || !broadcom_shader_stage_is_binning(i))
++         continue;
++      ubo_count += maps->ubo_map.num_desc;
++      ssbo_count += maps->ssbo_map.num_desc;
++      texture_count += maps->texture_map.num_desc;
++      sampler_count += maps->sampler_map.num_desc;
++   }
+ 
+   VkAccessFlags buffer_access =
+       cmd_buffer->state.barrier.bcl_buffer_access;
+@@ -2970,25 +3016,15 @@ cmd_buffer_binning_sync_required(struct v3dv_cmd_buffer *cmd_buffer,
+                            VK_ACCESS_2_MEMORY_READ_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT)) {
+ 
+-         if (vs_bin_maps->ubo_map.num_desc > 0 ||
+-             vs_bin_maps->ssbo_map.num_desc > 0) {
+-            return true;
+-         }
+-
+-         if (gs_bin_maps && (gs_bin_maps->ubo_map.num_desc > 0 ||
+-                             gs_bin_maps->ssbo_map.num_desc > 0)) {
++         if (ubo_count > 0 || ssbo_count > 0)
+             return true;
+-         }
+       }
+ 
+       /* SSBO write */
+       if (buffer_access & (VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_MEMORY_WRITE_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) {
+-         if (vs_bin_maps->ssbo_map.num_desc > 0)
+-            return true;
+-
+-         if (gs_bin_maps && gs_bin_maps->ssbo_map.num_desc > 0)
++         if (ssbo_count > 0)
+             return true;
+       }
+ 
+@@ -2996,10 +3032,7 @@ cmd_buffer_binning_sync_required(struct v3dv_cmd_buffer *cmd_buffer,
+       if (buffer_access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                            VK_ACCESS_2_SHADER_READ_BIT |
+                            VK_ACCESS_2_MEMORY_READ_BIT)) {
+-         if (vs_bin_maps->texture_map.num_desc > 0)
+-            return true;
+-
+-         if (gs_bin_maps && gs_bin_maps->texture_map.num_desc > 0)
++         if (texture_count > 0)
+             return true;
+       }
+    }
+@@ -3015,15 +3048,8 @@ cmd_buffer_binning_sync_required(struct v3dv_cmd_buffer *cmd_buffer,
+                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                           VK_ACCESS_2_MEMORY_READ_BIT |
+                           VK_ACCESS_2_MEMORY_WRITE_BIT)) {
+-         if (vs_bin_maps->texture_map.num_desc > 0 ||
+-             vs_bin_maps->sampler_map.num_desc > 0) {
+-            return true;
+-         }
+-
+-         if (gs_bin_maps && (gs_bin_maps->texture_map.num_desc > 0 ||
+-                             gs_bin_maps->sampler_map.num_desc > 0)) {
++         if (texture_count > 0 || sampler_count > 0)
+             return true;
+-         }
+       }
+    }
+ 
+@@ -3058,7 +3084,7 @@ job_update_double_buffer_score(struct v3dv_job *job,
+    /* FIXME: assume anything with GS workloads is too expensive */
+    struct v3dv_shader_variant *gs_bin =
+       pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN];
+-   if (gs_bin) {
++   if (gs_bin || pipeline->has_ts) {
+       job->can_use_double_buffer = false;
+       return;
+    }
+@@ -3201,8 +3227,12 @@ v3dv_cmd_buffer_emit_pre_draw(struct v3dv_cmd_buffer *cmd_buffer,
+     * calls to ensure this flush always happens and there is never a chance of
+     * overflowing the binner.
+     */
+-   if ((dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+-       !job->emitted_default_point_size) ||
++   const bool draws_points =
++      unlikely(pipeline->has_ts || pipeline->has_gs) ?
++      v3dv_pipeline_output_prim(pipeline, dyn->ia.primitive_topology) ==
++         MESA_PRIM_POINTS :
++      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++   if ((draws_points && !job->emitted_default_point_size) ||
+        device->devinfo.ver == 42) {
+       v3d_X((&device->devinfo), cmd_buffer_emit_default_point_size)(cmd_buffer);
+    }
+@@ -3465,6 +3495,169 @@ draw_passes_next(struct draw_passes *passes, struct v3dv_cmd_buffer *cmd_buffer)
+    return true;
+ }
+ 
++/* The kernel resets a job if it spends about a second on one draw packet, so
++ * large draws of patches are split.
++ */
++#define V3DV_MAX_DRAW_PIECES 16384
++
++struct patch_split {
++   uint32_t vertices;
++   uint32_t instances;
++};
++
++static struct patch_split
++get_patch_split(const struct v3dv_cmd_buffer *cmd_buffer,
++                uint32_t vertex_count, uint32_t instance_count, bool indexed)
++{
++   const struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   const uint32_t control_points = dyn->ts.patch_control_points;
++   const uint32_t patches = vertex_count / control_points;
++   struct patch_split split = { vertex_count, instance_count };
++
++   const uint64_t total = (uint64_t)patches * instance_count;
++   if (total <= pipeline->max_patches_per_draw)
++      return split;
++
++   const uint32_t max_patches =
++      MIN2(MAX2(pipeline->max_patches_per_draw,
++                DIV_ROUND_UP(total, V3DV_MAX_DRAW_PIECES)),
++           UINT32_MAX / control_points);
++
++   if (instance_count > 1) {
++      /* A larger divisor counts from the first instance of the draw. */
++      for (uint32_t i = 0; i < pipeline->va_count; i++) {
++         if (pipeline->vb[pipeline->va[i].binding].instance_divisor > 1)
++            return split;
++      }
++      split.instances = MAX2(max_patches / MAX2(patches, 1), 1);
++   }
++
++   /* With primitive restart the indices decide where a patch starts. */
++   if (patches > max_patches &&
++       !(indexed && dyn->ia.primitive_restart_enable))
++      split.vertices = max_patches * control_points;
++
++   return split;
++}
++
++static void
++cmd_buffer_set_primitive_id_base(struct v3dv_cmd_buffer *cmd_buffer,
++                                 uint32_t base)
++{
++   if (base != cmd_buffer->state.primitive_id_base) {
++      cmd_buffer->state.primitive_id_base = base;
++      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_PRIMITIVE_ID_BASE;
++   }
++}
++
++/* The hardware reads up to about 12 batches of vertices ahead of the patches
++ * that it draws. A shader state packet waits for most of them, so that the
++ * kernel sees the job advance.
++ */
++#define V3DV_MAX_VERTICES_AHEAD (12 * 16)
++
++static inline void
++wait_for_patches(struct v3dv_cmd_buffer *cmd_buffer, uint32_t control_points,
++                 uint64_t patches)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const uint32_t max_patches =
++      cmd_buffer->state.gfx.pipeline->max_patches_per_draw;
++
++   if (job->shader_state.patches &&
++       job->shader_state.patches + patches > max_patches &&
++       max_patches * control_points < V3DV_MAX_VERTICES_AHEAD) {
++      v3d_X((&cmd_buffer->device->devinfo),
++            cmd_buffer_emit_gl_shader_state_packet)(cmd_buffer);
++   }
++   job->shader_state.patches =
++      MIN2(job->shader_state.patches + patches, UINT32_MAX);
++}
++
++static ATTRIBUTE_NOINLINE void
++cmd_buffer_emit_split_draw(struct v3dv_cmd_buffer *cmd_buffer, bool indexed,
++                           uint32_t count, uint32_t instance_count,
++                           uint32_t first, int32_t vertex_offset,
++                           uint32_t first_instance)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++   const uint32_t control_points =
++      cmd_buffer->vk.dynamic_graphics_state.ts.patch_control_points;
++   const struct patch_split split =
++      get_patch_split(cmd_buffer, count, instance_count, indexed);
++
++   for (uint64_t i = 0; i < instance_count; i += split.instances) {
++      for (uint64_t v = 0; v < count; v += split.vertices) {
++         if (cmd_buffer->state.gfx.pipeline->ts_uses_primitive_id) {
++            cmd_buffer_set_primitive_id_base(cmd_buffer, v / control_points);
++            if (update_gfx_uniform_state(cmd_buffer)) {
++               v3dv_return_if_oom(cmd_buffer, NULL);
++               v3d_X((&device->devinfo),
++                     cmd_buffer_emit_gl_shader_state)(cmd_buffer);
++            }
++         }
++
++         /* See v3dv_cmd_buffer_emit_pre_draw. */
++         if ((i || v) && device->devinfo.ver == 42) {
++            v3d_X((&device->devinfo),
++                  cmd_buffer_emit_default_point_size)(cmd_buffer);
++         }
++
++         const uint32_t vertices = MIN2(split.vertices, count - v);
++         const uint32_t instances = MIN2(split.instances, instance_count - i);
++         wait_for_patches(cmd_buffer, control_points,
++                          (uint64_t)(vertices / control_points) * instances);
++         if (indexed) {
++            v3d_X((&device->devinfo), cmd_buffer_emit_draw_indexed)
++               (cmd_buffer, vertices, instances, first + v, vertex_offset,
++                first_instance + i);
++         } else {
++            struct v3dv_draw_info info = {
++               .vertex_count = vertices,
++               .instance_count = instances,
++               .first_vertex = first + v,
++               .first_instance = first_instance + i,
++            };
++            v3d_X((&device->devinfo), cmd_buffer_emit_draw)(cmd_buffer, &info);
++         }
++         v3dv_return_if_oom(cmd_buffer, NULL);
++      }
++   }
++
++   cmd_buffer_set_primitive_id_base(cmd_buffer, 0);
++}
++
++static ALWAYS_INLINE void
++cmd_buffer_emit_draw(struct v3dv_cmd_buffer *cmd_buffer,
++                     struct v3dv_draw_info *info)
++{
++   if (unlikely(cmd_buffer->state.gfx.pipeline->has_ts)) {
++      cmd_buffer_emit_split_draw(cmd_buffer, false, info->vertex_count,
++                                 info->instance_count, info->first_vertex, 0,
++                                 info->first_instance);
++      return;
++   }
++   v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw)(cmd_buffer, info);
++}
++
++static ALWAYS_INLINE void
++cmd_buffer_emit_draw_indexed(struct v3dv_cmd_buffer *cmd_buffer,
++                             uint32_t index_count, uint32_t instance_count,
++                             uint32_t first_index, int32_t vertex_offset,
++                             uint32_t first_instance)
++{
++   if (unlikely(cmd_buffer->state.gfx.pipeline->has_ts)) {
++      cmd_buffer_emit_split_draw(cmd_buffer, true, index_count, instance_count,
++                                 first_index, vertex_offset, first_instance);
++      return;
++   }
++   v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
++      (cmd_buffer, index_count, instance_count, first_index, vertex_offset,
++       first_instance);
++}
++
+ static void
+ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+                 struct v3dv_draw_info *info)
+@@ -3476,7 +3669,7 @@ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    draw_passes_init(&passes, cmd_buffer);
+    while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw)(cmd_buffer, info);
++      cmd_buffer_emit_draw(cmd_buffer, info);
+    }
+ }
+ 
+@@ -3548,9 +3741,8 @@ v3dv_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+    draw_passes_init(&passes, cmd_buffer);
+    while (draw_passes_next(&passes, cmd_buffer)) {
+       v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-         (cmd_buffer, indexCount, instanceCount,
+-          firstIndex, vertexOffset, firstInstance);
++      cmd_buffer_emit_draw_indexed(cmd_buffer, indexCount, instanceCount,
++                                   firstIndex, vertexOffset, firstInstance);
+    }
+ }
+ 
+@@ -3580,9 +3772,9 @@ v3dv_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+       draw_passes_init(&passes, cmd_buffer);
+       while (draw_passes_next(&passes, cmd_buffer)) {
+          v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
++         cmd_buffer_emit_draw_indexed(cmd_buffer, draw->indexCount,
++                                      instanceCount, draw->firstIndex,
++                                      vertexOffset, firstInstance);
+       }
+    }
+ }
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Track uniforms of tessellation shaders, the primitive id base and the shader state. */
+ /* Modified 2026-12-22: Track viewport passes and the common viewport. */
+ /* Modified 2026-12-15: Track the first host or device allocation error. */
+ #ifndef V3DV_CMD_BUFFER_H
+@@ -267,6 +268,15 @@ struct v3dv_job {
+    /* If this is a CL job, whether we should sync before binning */
+    bool needs_bcl_sync;
+ 
++   /* The last shader state record, and the patches drawn with it since its
++    * packet was emitted
++    */
++   struct {
++      struct v3dv_cl_reloc address;
++      uint32_t attribute_count;
++      uint32_t patches;
++   } shader_state;
++
+    /* If we have emitted a (default) point size packet in this job */
+    bool emitted_default_point_size;
+ 
+@@ -488,6 +498,10 @@ struct v3dv_cmd_buffer_state {
+    struct {
+       struct v3dv_cl_reloc vs_bin;
+       struct v3dv_cl_reloc vs;
++      struct v3dv_cl_reloc tcs_bin;
++      struct v3dv_cl_reloc tcs;
++      struct v3dv_cl_reloc tes_bin;
++      struct v3dv_cl_reloc tes;
+       struct v3dv_cl_reloc gs_bin;
+       struct v3dv_cl_reloc gs;
+       struct v3dv_cl_reloc fs;
+@@ -517,6 +531,9 @@ struct v3dv_cmd_buffer_state {
+    /* Current draw ID for multidraw */
+    uint32_t draw_id;
+ 
++   /* First patch of the current piece of a draw that was split */
++   uint32_t primitive_id_base;
++
+    /* Used to flag OOM conditions during command buffer recording */
+    VkResult oom;
+ 
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Offer tessellation shaders and the V3DV_TESSELLATION option. */
+ /* Modified 2026-12-22: Enable multiViewport. */
+ /* Modified 2026-12-19: Report imported IOSurfaces in memory events. */
+ /* Modified 2026-12-18: Validate IOSurface imports, track CPU maps, size explicit layouts to their data and refuse buffers on IOSurface memory. */
+@@ -349,11 +350,18 @@ v3dv_webgpu_override_enabled(void)
+    return cached != 0;
+ }
+ 
++static bool
++v3dv_tessellation_enabled(void)
++{
++   return debug_get_bool_option("V3DV_TESSELLATION", true);
++}
++
+ static void
+ get_features(const struct v3dv_physical_device *physical_device,
+              struct vk_features *features)
+ {
+    const bool webgpu = v3dv_webgpu_override_enabled();
++   const bool tessellation = v3dv_tessellation_enabled();
+ 
+    *features = (struct vk_features) {
+       /* Vulkan 1.0 */
+@@ -362,7 +370,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .imageCubeArray = true,
+       .independentBlend = true,
+       .geometryShader = true,
+-      .tessellationShader = false,
++      .tessellationShader = tessellation,
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+       .logicOp = true,
+@@ -544,10 +552,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+        * compile shader variants after the pipeline creation.
+        */
+       .extendedDynamicState2LogicOp = false,
+-      /* We don't support extendedDynamicState2PatchControlPoints as we don't
+-       * support Tessellation Shaders
+-       */
+-      .extendedDynamicState2PatchControlPoints = false,
++      .extendedDynamicState2PatchControlPoints = tessellation,
+ 
+       /* VK_KHR_pipeline_executable_properties */
+       .pipelineExecutableInfo = true,
+@@ -595,8 +600,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       /* VK_EXT_primitive_topology_list_restart */
+       .primitiveTopologyListRestart = true,
+-      /* FIXME: we don't support tessellation shaders yet */
+-      .primitiveTopologyPatchListRestart = false,
++      .primitiveTopologyPatchListRestart = tessellation,
+ 
+       /* VK_EXT_pipeline_robustness */
+       .pipelineRobustness = true,
+@@ -1045,6 +1049,7 @@ get_device_properties(const struct v3dv_physical_device *device,
+     *       Dawn to skip the usage of this varying for Broadcom.
+     */
+    const uint32_t max_varying_components = webgpu ? 16 * 4 + 8 : 16 * 4;
++   const bool tessellation = v3dv_tessellation_enabled();
+ 
+    const uint32_t max_per_stage_resources = 128;
+ 
+@@ -1168,14 +1173,22 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .maxVertexOutputComponents                = max_varying_components,
+ 
+       /* Tessellation limits */
+-      .maxTessellationGenerationLevel           = 0,
+-      .maxTessellationPatchSize                 = 0,
+-      .maxTessellationControlPerVertexInputComponents = 0,
+-      .maxTessellationControlPerVertexOutputComponents = 0,
+-      .maxTessellationControlPerPatchOutputComponents = 0,
+-      .maxTessellationControlTotalOutputComponents = 0,
+-      .maxTessellationEvaluationInputComponents = 0,
+-      .maxTessellationEvaluationOutputComponents = 0,
++      .maxTessellationGenerationLevel =
++         tessellation ? 64 : 0,
++      .maxTessellationPatchSize =
++         tessellation ? 32 : 0,
++      .maxTessellationControlPerVertexInputComponents =
++         tessellation ? max_varying_components : 0,
++      .maxTessellationControlPerVertexOutputComponents =
++         tessellation ? max_varying_components : 0,
++      .maxTessellationControlPerPatchOutputComponents =
++         tessellation ? V3D_MAX_PATCH_WORDS - V3D_PATCH_HEADER_WORDS : 0,
++      .maxTessellationControlTotalOutputComponents =
++         tessellation ? 64 * 32 + V3D_MAX_PATCH_WORDS - V3D_PATCH_HEADER_WORDS : 0,
++      .maxTessellationEvaluationInputComponents =
++         tessellation ? max_varying_components : 0,
++      .maxTessellationEvaluationOutputComponents =
++         tessellation ? max_varying_components : 0,
+ 
+       /* Geometry limits */
+       .maxGeometryShaderInvocations             = 32,
+--- a/src/broadcom/vulkan/v3dv_limits.h
++++ b/src/broadcom/vulkan/v3dv_limits.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Count the resources of tessellation shaders. */
+ /* Modified 2026-12-22: Allow 16 viewports and 16 scissors. */
+ /* Modified 2026-12-13: Use the negotiated allocation limit on PIE. */
+ #ifndef V3DV_LIMITS_H
+@@ -61,7 +62,7 @@
+ 
+ #define MAX_MULTIVIEW_VIEW_COUNT 16
+ 
+-#define V3DV_SUPPORTED_SHADER_STAGES 4
++#define V3DV_SUPPORTED_SHADER_STAGES 6
+ 
+ #define V3DV_MAX_PLANE_COUNT 3
+ 
+@@ -80,19 +81,6 @@
+ #define V3DV_MAX_PERFMONS DIV_ROUND_UP(V3D_MAX_PERFCNT, \
+                                        DRM_V3D_MAX_PERF_COUNTERS)
+ 
+-#define MAX_STAGES 3
+-
+-#define MAX_TOTAL_TEXTURE_SAMPLERS (V3D_MAX_TEXTURE_SAMPLERS * MAX_STAGES)
+-
+-/* This tracks state BOs for both textures and samplers, so we
+- * multiply by 2.
+- */
+-#define MAX_TOTAL_STATES (2 * V3D_MAX_TEXTURE_SAMPLERS * MAX_STAGES)
+-
+-#define MAX_TOTAL_UNIFORM_BUFFERS ((MAX_UNIFORM_BUFFERS + \
+-                                    MAX_INLINE_UNIFORM_BUFFERS) * MAX_STAGES)
+-#define MAX_TOTAL_STORAGE_BUFFERS (MAX_STORAGE_BUFFERS * MAX_STAGES)
+-
+ /* These are tunable parameters in the HW design, but all the V3D
+  * implementations agree.
+  */
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Build pipelines with tessellation shaders. */
+ /* Modified 2026-12-22: Build a pipeline for overlapping viewports. */
+ 
+ #include "vk_util.h"
+@@ -365,6 +366,23 @@ lower_tlb_input_attachments(nir_shader *nir, struct v3dv_subpass *subpass)
+                               nir_metadata_control_flow, subpass);
+ }
+ 
++/* nir_lower_io needs constant indices for the arrays of clip distances. The
++ * compiler lowers other indirect accesses of the tessellation stages.
++ */
++static void
++lower_indirect_compact_io(nir_shader *nir)
++{
++   struct set *vars = _mesa_pointer_set_create(NULL);
++   nir_foreach_variable_with_modes(var, nir,
++                                   nir_var_shader_in | nir_var_shader_out) {
++      if (var->data.compact)
++         _mesa_set_add(vars, var);
++   }
++   if (vars->entries)
++      NIR_PASS(_, nir, nir_lower_indirect_var_derefs_to_if_else_trees, vars);
++   _mesa_set_destroy(vars, NULL);
++}
++
+ static void
+ preprocess_nir(nir_shader *nir)
+ {
+@@ -433,8 +451,14 @@ preprocess_nir(nir_shader *nir)
+    /* Lower a bunch of stuff */
+    NIR_PASS(_, nir, nir_lower_var_copies);
+ 
+-   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+-            nir_var_shader_in, UINT32_MAX);
++   if (nir->info.stage == MESA_SHADER_TESS_CTRL ||
++       nir->info.stage == MESA_SHADER_TESS_EVAL) {
++      NIR_PASS(_, nir, nir_lower_tess_level_array_vars_to_vec);
++      lower_indirect_compact_io(nir);
++   } else {
++      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
++               nir_var_shader_in, UINT32_MAX);
++   }
+ 
+    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+             nir_var_function_temp, 2);
+@@ -1053,6 +1077,16 @@ lower_gs_io(struct nir_shader *nir)
+    nir_assign_io_var_locations(nir, nir_var_shader_out);
+ }
+ 
++static void
++lower_tess_io(struct nir_shader *nir)
++{
++   if (nir->info.stage == MESA_SHADER_TESS_EVAL)
++      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
++
++   nir_assign_io_var_locations(nir, nir_var_shader_in);
++   nir_assign_io_var_locations(nir, nir_var_shader_out);
++}
++
+ static void
+ lower_vs_io(struct nir_shader *nir)
+ {
+@@ -1099,14 +1133,21 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+    switch (p_stage->stage) {
+    case BROADCOM_SHADER_VERTEX:
+    case BROADCOM_SHADER_VERTEX_BIN:
++      key->is_last_geometry_stage =
++         p_stage->pipeline->stages[BROADCOM_SHADER_GEOMETRY] == NULL &&
++         p_stage->pipeline->stages[BROADCOM_SHADER_TESS_EVAL] == NULL;
++      break;
++   case BROADCOM_SHADER_TESS_EVAL:
++   case BROADCOM_SHADER_TESS_EVAL_BIN:
+       key->is_last_geometry_stage =
+          p_stage->pipeline->stages[BROADCOM_SHADER_GEOMETRY] == NULL;
+       break;
+    case BROADCOM_SHADER_GEOMETRY:
+    case BROADCOM_SHADER_GEOMETRY_BIN:
+-      /* FIXME: while we don't implement tessellation shaders */
+       key->is_last_geometry_stage = true;
+       break;
++   case BROADCOM_SHADER_TESS_CTRL:
++   case BROADCOM_SHADER_TESS_CTRL_BIN:
+    case BROADCOM_SHADER_FRAGMENT:
+    case BROADCOM_SHADER_COMPUTE:
+       key->is_last_geometry_stage = false;
+@@ -1115,6 +1156,8 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+       UNREACHABLE("unsupported shader stage");
+    }
+ 
++   key->primitive_id_base = p_stage->pipeline->has_ts;
++
+    const VkPipelineRobustnessBufferBehaviorEXT robust_buffer_enabled =
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+ 
+@@ -1137,9 +1180,15 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+ }
+ 
+ uint32_t
+-v3dv_pipeline_primitive(VkPrimitiveTopology vk_prim)
++v3dv_pipeline_primitive(const struct vk_input_assembly_state *ia,
++                        const struct vk_tessellation_state *ts)
+ {
+-   return v3d_hw_prim_type(vk_topology_to_mesa(vk_prim));
++   if (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
++      assert(ts->patch_control_points >= 1 && ts->patch_control_points <= 32);
++      return V3D_PRIM_PATCHES_1 + ts->patch_control_points - 1;
++   }
++
++   return v3d_hw_prim_type(vk_topology_to_mesa(ia->primitive_topology));
+ }
+ 
+ static const enum pipe_logicop vk_to_pipe_logicop[] = {
+@@ -1161,38 +1210,48 @@ static const enum pipe_logicop vk_to_pipe_logicop[] = {
+    [VK_LOGIC_OP_SET] = PIPE_LOGICOP_SET,
+ };
+ 
+-static bool
+-enable_line_smooth(struct v3dv_pipeline *pipeline,
+-                   const struct vk_rasterization_state *rs)
++static enum mesa_prim
++tess_output_prim(enum tess_primitive_mode mode, bool point_mode)
+ {
+-   if (!pipeline->rasterization_enabled)
+-      return false;
+-
+-   assert(rs);
++   if (point_mode)
++      return MESA_PRIM_POINTS;
++   return mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES :
++                                            MESA_PRIM_TRIANGLES;
++}
+ 
+-   enum mesa_prim output_topology;
++enum mesa_prim
++v3dv_pipeline_output_prim(const struct v3dv_pipeline *pipeline,
++                          VkPrimitiveTopology topology)
++{
+    if (pipeline->has_gs) {
+-      struct v3dv_pipeline_stage *p_stage_gs = pipeline->stages[BROADCOM_SHADER_GEOMETRY];
+-      assert(p_stage_gs);
+-      output_topology = p_stage_gs->nir->info.gs.output_primitive;
+-   } else {
+-      /* Although topology is dynamic now, the topology class can't change
+-       * because we don't support dynamicPrimitiveTopologyUnrestricted, so we
+-       * can use the static topology from the pipeline for this.
+-       */
+-      output_topology = pipeline->topology;
++      const struct v3d_gs_prog_data *gs =
++         pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs;
++      return gs->out_prim_type;
+    }
+ 
+-   switch(output_topology) {
+-   case MESA_PRIM_LINES:
+-   case MESA_PRIM_LINE_LOOP:
+-   case MESA_PRIM_LINE_STRIP:
+-   case MESA_PRIM_LINES_ADJACENCY:
+-   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+-      return rs->line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+-   default:
+-      return false;
++   if (!pipeline->has_ts)
++      return vk_topology_to_mesa(topology);
++
++   const struct v3d_tes_prog_data *tes =
++      pipeline->shared_data->variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes;
++   return tess_output_prim(tes->primitive_mode, tes->point_mode);
++}
++
++static enum mesa_prim
++pipeline_stage_output_prim(const struct v3dv_pipeline *pipeline)
++{
++   if (pipeline->has_gs) {
++      const struct v3dv_pipeline_stage *gs = pipeline->stages[BROADCOM_SHADER_GEOMETRY];
++      return gs->nir->info.gs.output_primitive;
+    }
++
++   const struct v3dv_pipeline_stage *p_stage_tes =
++      pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
++   if (!p_stage_tes)
++      return pipeline->topology;
++
++   return tess_output_prim(p_stage_tes->nir->info.tess._primitive_mode,
++                           p_stage_tes->nir->info.tess.point_mode);
+ }
+ 
+ static void
+@@ -1289,13 +1348,11 @@ pipeline_populate_v3d_fs_key(struct v3d_fs_key *key,
+     */
+    key->ucp_enables = ucp_enables;
+ 
+-   const struct vk_input_assembly_state *ia = state->ia;
+-   assert(ia);
+-   uint8_t topology = vk_topology_to_mesa(ia->primitive_topology);
++   const enum mesa_prim topology =
++      u_reduced_prim(pipeline_stage_output_prim(p_stage->pipeline));
+ 
+-   key->is_points = (topology == MESA_PRIM_POINTS);
+-   key->is_lines = (topology >= MESA_PRIM_LINES &&
+-                    topology <= MESA_PRIM_LINE_STRIP);
++   key->is_points = topology == MESA_PRIM_POINTS;
++   key->is_lines = topology == MESA_PRIM_LINES;
+ 
+    if (key->is_points) {
+       /* This mask represents state for GL_ARB_point_sprite which is not
+@@ -1330,8 +1387,7 @@ pipeline_populate_v3d_fs_key(struct v3d_fs_key *key,
+       key->sample_alpha_to_one = ms_info->alpha_to_one_enable;
+    }
+ 
+-   const struct vk_rasterization_state *rs = state->rs;
+-   key->line_smoothing = enable_line_smooth(p_stage->pipeline, rs);
++   key->line_smoothing = key->is_lines && p_stage->pipeline->line_smooth;
+ 
+    /* This is intended for V3D versions before 4.1, otherwise we just use the
+     * tile buffer load/store swap R/B bit.
+@@ -1407,6 +1463,60 @@ pipeline_populate_v3d_gs_key(struct v3d_gs_key *key,
+    }
+ }
+ 
++static void
++pipeline_populate_v3d_tes_key(struct v3d_tes_key *key,
++                              const struct v3dv_pipeline_stage *p_stage)
++{
++   assert(p_stage->stage == BROADCOM_SHADER_TESS_EVAL ||
++          p_stage->stage == BROADCOM_SHADER_TESS_EVAL_BIN);
++
++   memset(key, 0, sizeof(*key));
++   pipeline_populate_v3d_key(&key->base, p_stage);
++
++   key->is_coord = broadcom_shader_stage_is_binning(p_stage->stage);
++   key->per_vertex_point_size = key->base.is_last_geometry_stage &&
++      (p_stage->nir->info.outputs_written & VARYING_BIT_PSIZ);
++
++   struct v3dv_shader_variant **variants =
++      p_stage->pipeline->shared_data->variants;
++   if (!key->base.is_last_geometry_stage) {
++      const struct v3d_gs_prog_data *gs =
++         variants[key->is_coord ? BROADCOM_SHADER_GEOMETRY_BIN :
++                                  BROADCOM_SHADER_GEOMETRY]->prog_data.gs;
++      STATIC_ASSERT(sizeof(key->used_outputs) == sizeof(gs->input_slots));
++      key->num_used_outputs = gs->num_inputs;
++      memcpy(key->used_outputs, gs->input_slots, sizeof(key->used_outputs));
++   } else if (!key->is_coord) {
++      const struct v3d_fs_prog_data *fs =
++         variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs;
++      STATIC_ASSERT(sizeof(key->used_outputs) == sizeof(fs->input_slots));
++      key->num_used_outputs = fs->num_inputs;
++      memcpy(key->used_outputs, fs->input_slots, sizeof(key->used_outputs));
++   }
++}
++
++static void
++pipeline_populate_v3d_tcs_key(struct v3d_tcs_key *key,
++                              const struct v3dv_pipeline_stage *p_stage)
++{
++   assert(p_stage->stage == BROADCOM_SHADER_TESS_CTRL ||
++          p_stage->stage == BROADCOM_SHADER_TESS_CTRL_BIN);
++
++   memset(key, 0, sizeof(*key));
++   pipeline_populate_v3d_key(&key->base, p_stage);
++
++   key->is_coord = broadcom_shader_stage_is_binning(p_stage->stage);
++
++   const struct v3d_tes_prog_data *tes =
++      p_stage->pipeline->shared_data->variants[
++         key->is_coord ? BROADCOM_SHADER_TESS_EVAL_BIN :
++                         BROADCOM_SHADER_TESS_EVAL]->prog_data.tes;
++   STATIC_ASSERT(sizeof(key->used_outputs) == sizeof(tes->input_slots));
++   key->num_used_outputs = tes->num_inputs;
++   memcpy(key->used_outputs, tes->input_slots, sizeof(key->used_outputs));
++   memcpy(key->patch_outputs, tes->patch_inputs, sizeof(key->patch_outputs));
++}
++
+ static void
+ pipeline_populate_v3d_vs_key(struct v3d_vs_key *key,
+                              const VkGraphicsPipelineCreateInfo *pCreateInfo,
+@@ -1423,12 +1533,20 @@ pipeline_populate_v3d_vs_key(struct v3d_vs_key *key,
+ 
+    struct v3dv_pipeline *pipeline = p_stage->pipeline;
+ 
+-   key->per_vertex_point_size =
+-      p_stage->nir->info.outputs_written & VARYING_BIT_PSIZ;
++   key->per_vertex_point_size = key->base.is_last_geometry_stage &&
++      (p_stage->nir->info.outputs_written & VARYING_BIT_PSIZ);
+ 
+    key->is_coord = broadcom_shader_stage_is_binning(p_stage->stage);
+ 
+-   if (key->is_coord) { /* Binning VS*/
++   if (pipeline->has_ts) {
++      const struct v3d_tcs_prog_data *tcs =
++         pipeline->shared_data->variants[
++            key->is_coord ? BROADCOM_SHADER_TESS_CTRL_BIN :
++                            BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs;
++      STATIC_ASSERT(sizeof(key->used_outputs) == sizeof(tcs->input_slots));
++      key->num_used_outputs = tcs->num_inputs;
++      memcpy(key->used_outputs, tcs->input_slots, sizeof(key->used_outputs));
++   } else if (key->is_coord) { /* Binning VS*/
+       if (key->base.is_last_geometry_stage) {
+          /* Output varyings in the last binning shader are only used for
+           * transform feedback. Set to 0 as VK_EXT_transform_feedback is not
+@@ -1517,13 +1635,8 @@ pipeline_stage_create_binning(const struct v3dv_pipeline_stage *src,
+    if (p_stage == NULL)
+       return NULL;
+ 
+-   assert(src->stage == BROADCOM_SHADER_VERTEX ||
+-          src->stage == BROADCOM_SHADER_GEOMETRY);
+-
+    enum broadcom_shader_stage bin_stage =
+-      src->stage == BROADCOM_SHADER_VERTEX ?
+-         BROADCOM_SHADER_VERTEX_BIN :
+-         BROADCOM_SHADER_GEOMETRY_BIN;
++      broadcom_binning_shader_stage_for_render_stage(src->stage);
+ 
+    p_stage->pipeline = src->pipeline;
+    p_stage->stage = bin_stage;
+@@ -1878,6 +1991,22 @@ link_shaders(nir_shader *producer, nir_shader *consumer)
+    }
+ }
+ 
++/* The execution modes can come from either stage. */
++static void
++merge_tess_info(nir_shader *tcs, nir_shader *tes)
++{
++   struct shader_info *c = &tcs->info, *e = &tes->info;
++
++   e->tess._primitive_mode |= c->tess._primitive_mode;
++   e->tess.spacing |= c->tess.spacing;
++   e->tess.ccw |= c->tess.ccw;
++   e->tess.point_mode |= c->tess.point_mode;
++   if (!c->tess.tcs_vertices_out)
++      c->tess.tcs_vertices_out = e->tess.tcs_vertices_out;
++
++   NIR_PASS(_, tes, nir_lower_patch_vertices, c->tess.tcs_vertices_out, NULL);
++}
++
+ static void
+ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+                    struct v3dv_pipeline_stage *p_stage,
+@@ -1934,7 +2063,6 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+ static uint32_t
+ get_ucp_enable_mask(struct v3dv_pipeline_stage *p_stage)
+ {
+-   assert(p_stage->stage == BROADCOM_SHADER_VERTEX);
+    const nir_shader *shader = p_stage->nir;
+    assert(shader);
+ 
+@@ -2038,6 +2166,54 @@ pipeline_compile_vertex_shader(struct v3dv_pipeline *pipeline,
+    return vk_result;
+ }
+ 
++static VkResult
++pipeline_compile_tess_shaders(struct v3dv_pipeline *pipeline,
++                              const VkAllocationCallbacks *pAllocator)
++{
++   static const enum broadcom_shader_stage order[] = {
++      BROADCOM_SHADER_TESS_EVAL,
++      BROADCOM_SHADER_TESS_EVAL_BIN,
++      BROADCOM_SHADER_TESS_CTRL,
++      BROADCOM_SHADER_TESS_CTRL_BIN,
++   };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(order); i++) {
++      struct v3dv_pipeline_stage *p_stage = pipeline->stages[order[i]];
++      assert(p_stage);
++
++      if (!p_stage->nir) {
++         assert(broadcom_shader_stage_is_binning(order[i]));
++         p_stage->nir =
++            nir_shader_clone(NULL, pipeline->stages[order[i - 1]]->nir);
++      }
++   }
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(order); i++) {
++      struct v3dv_pipeline_stage *p_stage = pipeline->stages[order[i]];
++      union {
++         struct v3d_tcs_key tcs;
++         struct v3d_tes_key tes;
++      } key;
++      const bool is_tcs =
++         broadcom_shader_stage_to_gl(order[i]) == MESA_SHADER_TESS_CTRL;
++      if (is_tcs)
++         pipeline_populate_v3d_tcs_key(&key.tcs, p_stage);
++      else
++         pipeline_populate_v3d_tes_key(&key.tes, p_stage);
++
++      VkResult vk_result;
++      pipeline->shared_data->variants[order[i]] =
++         pipeline_compile_shader_variant(p_stage,
++                                         is_tcs ? &key.tcs.base : &key.tes.base,
++                                         is_tcs ? sizeof(key.tcs) : sizeof(key.tes),
++                                         pAllocator, &vk_result);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ pipeline_compile_geometry_shader(struct v3dv_pipeline *pipeline,
+                                  const VkAllocationCallbacks *pAllocator,
+@@ -2094,6 +2270,9 @@ pipeline_compile_fragment_shader(struct v3dv_pipeline *pipeline,
+    struct v3dv_pipeline_stage *p_stage_gs =
+       pipeline->stages[BROADCOM_SHADER_GEOMETRY];
+ 
++   if (pipeline->has_ts)
++      p_stage_vs = pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
++
+    struct v3d_fs_key key;
+    pipeline_populate_v3d_fs_key(&key, state, &pipeline->rendering_info,
+                                 p_stage_fs, p_stage_gs != NULL,
+@@ -2318,6 +2497,10 @@ v3dv_pipeline_shared_data_new_empty(const unsigned char blake3_key[BLAKE3_KEY_LE
+             continue;
+       }
+ 
++      if ((stage == BROADCOM_SHADER_TESS_CTRL ||
++           stage == BROADCOM_SHADER_TESS_EVAL) && !pipeline->stages[stage])
++         continue;
++
+       struct v3dv_descriptor_maps *new_maps =
+          vk_zalloc2(&pipeline->device->vk.alloc, NULL,
+                     sizeof(struct v3dv_descriptor_maps), 8,
+@@ -2332,6 +2515,12 @@ v3dv_pipeline_shared_data_new_empty(const unsigned char blake3_key[BLAKE3_KEY_LE
+    new_entry->maps[BROADCOM_SHADER_VERTEX_BIN] =
+       new_entry->maps[BROADCOM_SHADER_VERTEX];
+ 
++   new_entry->maps[BROADCOM_SHADER_TESS_CTRL_BIN] =
++      new_entry->maps[BROADCOM_SHADER_TESS_CTRL];
++
++   new_entry->maps[BROADCOM_SHADER_TESS_EVAL_BIN] =
++      new_entry->maps[BROADCOM_SHADER_TESS_EVAL];
++
+    new_entry->maps[BROADCOM_SHADER_GEOMETRY_BIN] =
+       new_entry->maps[BROADCOM_SHADER_GEOMETRY];
+ 
+@@ -2648,6 +2837,8 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       pipeline->stages[broadcom_stage] = p_stage;
+       if (broadcom_stage == BROADCOM_SHADER_GEOMETRY)
+          pipeline->has_gs = true;
++      if (broadcom_stage == BROADCOM_SHADER_TESS_EVAL)
++         pipeline->has_ts = true;
+ 
+       if (broadcom_shader_stage_is_render_with_binning(broadcom_stage)) {
+          enum broadcom_shader_stage broadcom_stage_bin =
+@@ -2774,6 +2965,8 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    struct v3dv_pipeline_stage *p_stage_vs = pipeline->stages[BROADCOM_SHADER_VERTEX];
+    struct v3dv_pipeline_stage *p_stage_fs = pipeline->stages[BROADCOM_SHADER_FRAGMENT];
+    struct v3dv_pipeline_stage *p_stage_gs = pipeline->stages[BROADCOM_SHADER_GEOMETRY];
++   struct v3dv_pipeline_stage *p_stage_tcs = pipeline->stages[BROADCOM_SHADER_TESS_CTRL];
++   struct v3dv_pipeline_stage *p_stage_tes = pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
+ 
+    p_stage_vs->feedback.flags |=
+       VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+@@ -2788,6 +2981,20 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
+    }
++   if (pipeline->has_ts) {
++      p_stage_tcs->feedback.flags |=
++         VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++      p_stage_tes->feedback.flags |=
++         VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++
++      vk_result = pipeline_stage_init_nir(p_stage_tcs, pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++      vk_result = pipeline_stage_init_nir(p_stage_tes, pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++      merge_tess_info(p_stage_tcs->nir, p_stage_tes->nir);
++   }
+    if (p_stage_gs && !p_stage_gs->nir) {
+       vk_result = pipeline_stage_init_nir(p_stage_gs, pipeline, cache);
+       if (vk_result != VK_SUCCESS)
+@@ -2800,12 +3007,17 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    }
+ 
+    /* Linking + pipeline lowerings */
++   nir_shader *consumer = p_stage_fs->nir;
+    if (p_stage_gs) {
+-      link_shaders(p_stage_gs->nir, p_stage_fs->nir);
+-      link_shaders(p_stage_vs->nir, p_stage_gs->nir);
+-   } else {
+-      link_shaders(p_stage_vs->nir, p_stage_fs->nir);
++      link_shaders(p_stage_gs->nir, consumer);
++      consumer = p_stage_gs->nir;
+    }
++   if (pipeline->has_ts) {
++      link_shaders(p_stage_tes->nir, consumer);
++      link_shaders(p_stage_tcs->nir, p_stage_tes->nir);
++      consumer = p_stage_tcs->nir;
++   }
++   link_shaders(p_stage_vs->nir, consumer);
+ 
+    V3DV_FROM_HANDLE(v3dv_render_pass, pass, pCreateInfo->renderPass);
+    if (pass) {
+@@ -2820,6 +3032,13 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       lower_gs_io(p_stage_gs->nir);
+    }
+ 
++   if (pipeline->has_ts) {
++      pipeline_lower_nir(pipeline, p_stage_tes, pipeline->layout);
++      lower_tess_io(p_stage_tes->nir);
++      pipeline_lower_nir(pipeline, p_stage_tcs, pipeline->layout);
++      lower_tess_io(p_stage_tcs->nir);
++   }
++
+    pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
+    lower_vs_io(p_stage_vs->nir);
+ 
+@@ -2850,6 +3069,12 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       }
+    }
+ 
++   if (pipeline->has_ts) {
++      vk_result = pipeline_compile_tess_shaders(pipeline, pAllocator);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   }
++
+    assert(!pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX] &&
+           !pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX_BIN]);
+ 
+@@ -2888,6 +3113,41 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    return compute_vpm_config(pipeline);
+ }
+ 
++/* The kernel resets a job if its control list does not advance for half a
++ * second. The tessellation levels are not known here, so this takes the
++ * largest ones. The budget is about an eighth of a second of binning for the
++ * slowest shaders that were measured on V3D 7.1. V3D 4.2 is half as fast.
++ */
++#define V3DV_MAX_PATCHES_PER_DRAW 256
++#define V3DV_MAX_PATCH_PRIMITIVES (2 * 64 * 64)
++#define V3DV_MAX_INSTRUCTIONS_PER_DRAW 3400000
++
++static uint32_t
++get_instruction_count(const struct v3dv_shader_variant *variant)
++{
++   const struct v3d_prog_data *prog = variant->prog_data.base;
++   return variant->qpu_insts_size / sizeof(uint64_t) +
++          32 * (prog->tmu_count + prog->tmu_spills + prog->tmu_fills);
++}
++
++static uint32_t
++get_max_patches_per_draw(const struct v3d_device_info *devinfo,
++                         const struct v3dv_shader_variant *tes,
++                         const struct v3dv_shader_variant *gs,
++                         const struct vpm_config *cfg)
++{
++   uint64_t count = (uint64_t)get_instruction_count(tes) *
++                    (V3DV_MAX_PATCH_PRIMITIVES / cfg->tes_width);
++   if (gs) {
++      count += (uint64_t)get_instruction_count(gs) *
++               DIV_ROUND_UP(V3DV_MAX_PATCH_PRIMITIVES *
++                            gs->prog_data.gs->num_invocations, cfg->gs_width);
++   }
++   const uint32_t budget = devinfo->ver == 42 ?
++      V3DV_MAX_INSTRUCTIONS_PER_DRAW / 2 : V3DV_MAX_INSTRUCTIONS_PER_DRAW;
++   return CLAMP(budget / count, 1, V3DV_MAX_PATCHES_PER_DRAW);
++}
++
+ static VkResult
+ compute_vpm_config(struct v3dv_pipeline *pipeline)
+ {
+@@ -2911,6 +3171,34 @@ compute_vpm_config(struct v3dv_pipeline *pipeline)
+       pipeline->viewports_share_layers = !gs->layer_is_viewport;
+    }
+ 
++   if (pipeline->has_ts) {
++      struct v3dv_shader_variant **variants = pipeline->shared_data->variants;
++      pipeline->ts_uses_primitive_id =
++         variants[BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs->uses_pid ||
++         variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes->uses_pid ||
++         variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs->uses_pid ||
++         (gs && gs->uses_pid);
++      if (!v3d_compute_vpm_config_tess(
++             vs_bin,
++             variants[BROADCOM_SHADER_TESS_CTRL_BIN]->prog_data.tcs,
++             variants[BROADCOM_SHADER_TESS_EVAL_BIN]->prog_data.tes,
++             gs_bin, &pipeline->vpm_cfg_bin) ||
++          !v3d_compute_vpm_config_tess(
++             vs,
++             variants[BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs,
++             variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes,
++             gs, &pipeline->vpm_cfg)) {
++         pipeline->shader_compile_failed = true;
++         return VK_ERROR_UNKNOWN;
++      }
++      pipeline->max_patches_per_draw =
++         get_max_patches_per_draw(&pipeline->device->devinfo,
++                                  variants[BROADCOM_SHADER_TESS_EVAL_BIN],
++                                  variants[BROADCOM_SHADER_GEOMETRY_BIN],
++                                  &pipeline->vpm_cfg_bin);
++      return VK_SUCCESS;
++   }
++
+    if (!v3d_compute_vpm_config(&pipeline->device->devinfo,
+                                vs_bin, vs, gs_bin, gs,
+                                &pipeline->vpm_cfg_bin,
+@@ -3191,6 +3479,8 @@ pipeline_init(struct v3dv_pipeline *pipeline,
+    const struct vk_input_assembly_state *ia = pipeline_state.ia;
+    assert(ia);
+    pipeline->topology = vk_topology_to_mesa(ia->primitive_topology);
++   pipeline->ts_upper_left = pipeline_state.ts &&
++      pipeline_state.ts->domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+ 
+    /* If rasterization is disabled, we just disable it through the CFG_BITS
+     * packet, so for building the pipeline we always assume it is enabled
+@@ -3209,7 +3499,12 @@ pipeline_init(struct v3dv_pipeline *pipeline,
+ 
+    pipeline_set_sample_mask(pipeline, pipeline_state.ms);
+    pipeline_set_sample_rate_shading(pipeline, pipeline_state.ms);
+-   pipeline->line_smooth = enable_line_smooth(pipeline, pipeline_state.rs);
++
++   /* The cache key needs the requested mode before we know the output
++    * primitive. The shaders in the key determine that primitive.
++    */
++   pipeline->line_smooth = raster_enabled &&
++      pipeline_state.rs->line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+ 
+    result = pipeline_compile_graphics(pipeline, cache, &pipeline_state,
+                                       pCreateInfo, pAllocator);
+@@ -3221,6 +3516,12 @@ pipeline_init(struct v3dv_pipeline *pipeline,
+       return result;
+    }
+ 
++   if (pipeline->line_smooth) {
++      const enum mesa_prim prim =
++         v3dv_pipeline_output_prim(pipeline, ia->primitive_topology);
++      pipeline->line_smooth = u_reduced_prim(prim) == MESA_PRIM_LINES;
++   }
++
+    const VkPipelineVertexInputStateCreateInfo *vi_info =
+       pCreateInfo->pVertexInputState;
+ 
+@@ -3279,10 +3580,15 @@ pipeline_create_viewport_order(struct v3dv_pipeline *pipeline,
+       return VK_SUCCESS;
+ 
+    struct v3dv_shader_variant **variants = pipeline->shared_data->variants;
++   const struct v3d_tcs_prog_data *tcs = pipeline->has_ts ?
++      variants[BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs : NULL;
++   const struct v3d_tes_prog_data *tes = pipeline->has_ts ?
++      variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes : NULL;
+    if (!variants[BROADCOM_SHADER_FRAGMENT]->prog_data.fs->can_viewport_order ||
+        !variants[BROADCOM_SHADER_GEOMETRY_BIN]->prog_data.gs->viewport_order_size ||
+        !v3d_viewport_order_fits_vpm(&device->devinfo,
+                                     variants[BROADCOM_SHADER_VERTEX]->prog_data.vs,
++                                    tcs, tes,
+                                     variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs))
+       return VK_SUCCESS;
+ 
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Store the tessellation stages of pipelines. */
+ /* Modified 2026-12-22: Store pipeline state for overlapping viewports. */
+ #ifndef V3DV_PIPELINE_H
+ #define V3DV_PIPELINE_H
+@@ -90,6 +91,10 @@ struct v3dv_pipeline_cache_stats {
+ enum broadcom_shader_stage {
+    BROADCOM_SHADER_VERTEX,
+    BROADCOM_SHADER_VERTEX_BIN,
++   BROADCOM_SHADER_TESS_CTRL,
++   BROADCOM_SHADER_TESS_CTRL_BIN,
++   BROADCOM_SHADER_TESS_EVAL,
++   BROADCOM_SHADER_TESS_EVAL_BIN,
+    BROADCOM_SHADER_GEOMETRY,
+    BROADCOM_SHADER_GEOMETRY_BIN,
+    BROADCOM_SHADER_FRAGMENT,
+@@ -105,6 +110,10 @@ mesa_shader_stage_to_broadcom(mesa_shader_stage stage)
+    switch (stage) {
+    case MESA_SHADER_VERTEX:
+       return BROADCOM_SHADER_VERTEX;
++   case MESA_SHADER_TESS_CTRL:
++      return BROADCOM_SHADER_TESS_CTRL;
++   case MESA_SHADER_TESS_EVAL:
++      return BROADCOM_SHADER_TESS_EVAL;
+    case MESA_SHADER_GEOMETRY:
+       return BROADCOM_SHADER_GEOMETRY;
+    case MESA_SHADER_FRAGMENT:
+@@ -123,6 +132,12 @@ broadcom_shader_stage_to_gl(enum broadcom_shader_stage stage)
+    case BROADCOM_SHADER_VERTEX:
+    case BROADCOM_SHADER_VERTEX_BIN:
+       return MESA_SHADER_VERTEX;
++   case BROADCOM_SHADER_TESS_CTRL:
++   case BROADCOM_SHADER_TESS_CTRL_BIN:
++      return MESA_SHADER_TESS_CTRL;
++   case BROADCOM_SHADER_TESS_EVAL:
++   case BROADCOM_SHADER_TESS_EVAL_BIN:
++      return MESA_SHADER_TESS_EVAL;
+    case BROADCOM_SHADER_GEOMETRY:
+    case BROADCOM_SHADER_GEOMETRY_BIN:
+       return MESA_SHADER_GEOMETRY;
+@@ -140,6 +155,8 @@ broadcom_shader_stage_is_binning(enum broadcom_shader_stage stage)
+ {
+    switch (stage) {
+    case BROADCOM_SHADER_VERTEX_BIN:
++   case BROADCOM_SHADER_TESS_CTRL_BIN:
++   case BROADCOM_SHADER_TESS_EVAL_BIN:
+    case BROADCOM_SHADER_GEOMETRY_BIN:
+       return true;
+    default:
+@@ -152,6 +169,8 @@ broadcom_shader_stage_is_render_with_binning(enum broadcom_shader_stage stage)
+ {
+    switch (stage) {
+    case BROADCOM_SHADER_VERTEX:
++   case BROADCOM_SHADER_TESS_CTRL:
++   case BROADCOM_SHADER_TESS_EVAL:
+    case BROADCOM_SHADER_GEOMETRY:
+       return true;
+    default:
+@@ -165,6 +184,10 @@ broadcom_binning_shader_stage_for_render_stage(enum broadcom_shader_stage stage)
+    switch (stage) {
+    case BROADCOM_SHADER_VERTEX:
+       return BROADCOM_SHADER_VERTEX_BIN;
++   case BROADCOM_SHADER_TESS_CTRL:
++      return BROADCOM_SHADER_TESS_CTRL_BIN;
++   case BROADCOM_SHADER_TESS_EVAL:
++      return BROADCOM_SHADER_TESS_EVAL_BIN;
+    case BROADCOM_SHADER_GEOMETRY:
+       return BROADCOM_SHADER_GEOMETRY_BIN;
+    default:
+@@ -178,6 +201,10 @@ broadcom_shader_stage_name(enum broadcom_shader_stage stage)
+    switch(stage) {
+    case BROADCOM_SHADER_VERTEX_BIN:
+       return "MESA_SHADER_VERTEX_BIN";
++   case BROADCOM_SHADER_TESS_CTRL_BIN:
++      return "MESA_SHADER_TESS_CTRL_BIN";
++   case BROADCOM_SHADER_TESS_EVAL_BIN:
++      return "MESA_SHADER_TESS_EVAL_BIN";
+    case BROADCOM_SHADER_GEOMETRY_BIN:
+       return "MESA_SHADER_GEOMETRY_BIN";
+    default:
+@@ -214,6 +241,8 @@ struct v3dv_shader_variant {
+    union {
+       struct v3d_prog_data *base;
+       struct v3d_vs_prog_data *vs;
++      struct v3d_tcs_prog_data *tcs;
++      struct v3d_tes_prog_data *tes;
+       struct v3d_gs_prog_data *gs;
+       struct v3d_fs_prog_data *fs;
+       struct v3d_compute_prog_data *cs;
+@@ -290,6 +319,7 @@ enum v3dv_cmd_dirty_bits {
+    V3DV_CMD_DIRTY_OCCLUSION_QUERY           = 1 << 8,
+    V3DV_CMD_DIRTY_VIEW_INDEX                = 1 << 9,
+    V3DV_CMD_DIRTY_DRAW_ID                   = 1 << 10,
++   V3DV_CMD_DIRTY_PRIMITIVE_ID_BASE         = 1 << 11,
+    V3DV_CMD_DIRTY_ALL                       = (1 << 10) - 1,
+ };
+ 
+@@ -353,8 +383,18 @@ struct v3dv_pipeline {
+    struct vk_multiview_state multiview_info;
+ 
+    /* Flags for whether optional pipeline stages are present, for convenience */
++   bool has_ts;
+    bool has_gs;
+ 
++   /* Whether the tessellation domain has its origin in the upper left */
++   bool ts_upper_left;
++
++   /* Whether a stage of a pipeline with tessellation reads the primitive id */
++   bool ts_uses_primitive_id;
++
++   /* The most patches that one draw packet may hold */
++   uint32_t max_patches_per_draw;
++
+    bool gs_writes_viewport;
+    bool viewports_share_layers;
+    bool viewport_order;
+@@ -620,7 +660,12 @@ v3dv_compute_ez_state(struct vk_dynamic_graphics_state *dyn,
+                       enum v3dv_ez_state *ez_state,
+                       bool *incompatible_ez_test);
+ 
+-uint32_t v3dv_pipeline_primitive(VkPrimitiveTopology vk_prim);
++uint32_t v3dv_pipeline_primitive(const struct vk_input_assembly_state *ia,
++                                 const struct vk_tessellation_state *ts);
++
++enum mesa_prim
++v3dv_pipeline_output_prim(const struct v3dv_pipeline *pipeline,
++                          VkPrimitiveTopology topology);
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline, base, VkPipeline,
+                                VK_OBJECT_TYPE_PIPELINE)
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Cache the tessellation stages of pipelines. */
+ 
+ #include "v3dv_device.h"
+ #include "v3dv_entrypoints.h"
+@@ -918,10 +919,11 @@ v3dv_pipeline_shared_data_write_to_blob(const struct v3dv_pipeline_shared_data *
+    }
+ 
+    /* Compute pipelines only have one descriptor map,
+-    * graphics pipelines may have 2 (VS+FS) or 3 (VS+GS+FS), since the binning
+-    * stages take the descriptor map from the render stage.
++    * graphics pipelines have those of the VS and the FS, and may have those of
++    * the TCS and the TES, and of the GS, since the binning stages take the
++    * descriptor map from the render stage.
+     */
+-   assert((descriptor_maps_count >= 2 && descriptor_maps_count <= 3) ||
++   assert((descriptor_maps_count >= 2 && descriptor_maps_count <= 5) ||
+           (descriptor_maps_count == 1 && cache_entry->variants[BROADCOM_SHADER_COMPUTE]));
+    blob_write_uint8(blob, descriptor_maps_count);
+ 
+@@ -943,10 +945,10 @@ v3dv_pipeline_shared_data_write_to_blob(const struct v3dv_pipeline_shared_data *
+       variant_count++;
+    }
+ 
+-   /* Graphics pipelines with VS+FS have 3 variants, VS+GS+FS will have 5 and
+-    * compute pipelines only have 1.
++   /* Graphics pipelines with VS+FS have 3 variants. TCS+TES add 4, a GS adds 2,
++    * and compute pipelines only have 1.
+     */
+-   assert((variant_count == 5  || variant_count == 3) ||
++   assert((variant_count >= 3 && variant_count <= 9 && variant_count % 2) ||
+           (variant_count == 1 && cache_entry->variants[BROADCOM_SHADER_COMPUTE]));
+    blob_write_uint8(blob, variant_count);
+ 
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -24,6 +24,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Write the primitive id base. */
+ /* Modified 2026-12-22: Write uniforms for the active viewport. */
+ /* Modified 2026-12-15: Stop writing uniforms when buffer allocation or mapping fails. */
+ 
+@@ -31,22 +32,18 @@
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ 
+-/* Our Vulkan resource indices represent indices in descriptor maps which
+- * include all shader stages, so we need to size the arrays below
+- * accordingly. For now we only support a maximum of 3 stages: VS, GS, FS.
+- */
+ struct texture_bo_list {
+-   struct v3dv_bo *tex[MAX_TOTAL_TEXTURE_SAMPLERS];
++   struct v3dv_bo *tex[DESCRIPTOR_MAP_SIZE];
+ };
+ 
+ struct state_bo_list {
+    uint32_t count;
+-   struct v3dv_bo *states[MAX_TOTAL_STATES];
++   struct v3dv_bo *states[2 * DESCRIPTOR_MAP_SIZE];
+ };
+ 
+ struct buffer_bo_list {
+-   struct v3dv_bo *ubo[MAX_TOTAL_UNIFORM_BUFFERS];
+-   struct v3dv_bo *ssbo[MAX_TOTAL_STORAGE_BUFFERS];
++   struct v3dv_bo *ubo[DESCRIPTOR_MAP_SIZE];
++   struct v3dv_bo *ssbo[DESCRIPTOR_MAP_SIZE];
+ };
+ 
+ static bool
+@@ -164,7 +161,7 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+    if (!texture_bo)
+       texture_bo = cmd_buffer->device->null_bo;
+ 
+-   assert(texture_idx < V3D_MAX_TEXTURE_SAMPLERS);
++   assert(texture_idx < DESCRIPTOR_MAP_SIZE);
+    tex_bos->tex[texture_idx] = texture_bo;
+ 
+    struct v3dv_cl_reloc state_reloc =
+@@ -182,7 +179,7 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+     * multiple times to the job later.
+     */
+    if (!state_bo_in_list(state_bos, state_reloc.bo)) {
+-      assert(state_bos->count < 2 * V3D_MAX_TEXTURE_SAMPLERS);
++      assert(state_bos->count < 2 * DESCRIPTOR_MAP_SIZE);
+       state_bos->states[state_bos->count++] = state_reloc.bo;
+    }
+ }
+@@ -231,7 +228,7 @@ write_tmu_p1(struct v3dv_cmd_buffer *cmd_buffer,
+     * multiple times to the job later.
+     */
+    if (!state_bo_in_list(state_bos, sampler_state_reloc.bo)) {
+-      assert(state_bos->count < 2 * V3D_MAX_TEXTURE_SAMPLERS);
++      assert(state_bos->count < 2 * DESCRIPTOR_MAP_SIZE);
+       state_bos->states[state_bos->count++] = sampler_state_reloc.bo;
+    }
+ }
+@@ -344,13 +341,11 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+          cl_aligned_u32(uniforms, addr);
+ 
+-         if (content == QUNIFORM_UBO_ADDR) {
+-            assert(index < MAX_TOTAL_UNIFORM_BUFFERS);
++         assert(index < DESCRIPTOR_MAP_SIZE);
++         if (content == QUNIFORM_UBO_ADDR)
+             buffer_bos->ubo[index] = bo;
+-         } else {
+-            assert(index < MAX_TOTAL_STORAGE_BUFFERS);
++         else
+             buffer_bos->ssbo[index] = bo;
+-         }
+       }
+    }
+ }
+@@ -696,6 +691,10 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.draw_id);
+          break;
+ 
++      case QUNIFORM_PRIMITIVE_ID_BASE:
++         cl_aligned_u32(&uniforms, job->cmd_buffer->state.primitive_id_base);
++         break;
++
+       case QUNIFORM_LINE_WIDTH:
+          cl_aligned_u32(&uniforms,
+                         job->cmd_buffer->vk.dynamic_graphics_state.rs.line.width);
+@@ -726,7 +725,7 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    cl_end(&job->indirect, uniforms);
+ 
+-   for (int i = 0; i < MAX_TOTAL_TEXTURE_SAMPLERS; i++) {
++   for (int i = 0; i < DESCRIPTOR_MAP_SIZE; i++) {
+       if (tex_bos.tex[i])
+          v3dv_job_add_bo(job, tex_bos.tex[i]);
+    }
+@@ -734,12 +733,12 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+    for (int i = 0; i < state_bos.count; i++)
+       v3dv_job_add_bo(job, state_bos.states[i]);
+ 
+-   for (int i = 0; i < MAX_TOTAL_UNIFORM_BUFFERS; i++) {
++   for (int i = 0; i < DESCRIPTOR_MAP_SIZE; i++) {
+       if (buffer_bos.ubo[i])
+          v3dv_job_add_bo(job, buffer_bos.ubo[i]);
+    }
+ 
+-   for (int i = 0; i < MAX_TOTAL_STORAGE_BUFFERS; i++) {
++   for (int i = 0; i < DESCRIPTOR_MAP_SIZE; i++) {
+       if (buffer_bos.ssbo[i])
+          v3dv_job_add_bo(job, buffer_bos.ssbo[i]);
+    }
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Emit the state records of tessellation shaders. */
+ /* Modified 2026-12-22: Emit the active viewport transform. */
+ /* Modified 2026-12-15: Check space for color masks and suspend packets. Release failed clones. */
+ 
+@@ -2075,7 +2076,8 @@ v3dX(cmd_buffer_emit_configuration_bits)(struct v3dv_cmd_buffer *cmd_buffer)
+          assert(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_CULL_MODE));
+          assert(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_FRONT_FACE));
+          const enum mesa_prim reduced_prim =
+-            u_reduced_prim(vk_topology_to_mesa(dyn->ia.primitive_topology));
++            u_reduced_prim(v3dv_pipeline_output_prim(pipeline,
++                                                     dyn->ia.primitive_topology));
+          /* When drawing points and lines, they will be discarded if forward
+           * facing primitive is not enabled.
+           */
+@@ -2371,6 +2373,66 @@ emit_gs_shader_state_record(struct v3dv_job *job,
+    }
+ }
+ 
++static void
++emit_ts_shader_state_record(struct v3dv_job *job,
++                            struct v3dv_pipeline *pipeline,
++                            const struct v3dv_cmd_buffer_state *state)
++{
++   struct v3dv_bo *assembly_bo = pipeline->shared_data->assembly_bo;
++   struct v3dv_shader_variant **variants = pipeline->shared_data->variants;
++   const struct v3dv_shader_variant *tcs_bin =
++      variants[BROADCOM_SHADER_TESS_CTRL_BIN];
++   const struct v3dv_shader_variant *tcs = variants[BROADCOM_SHADER_TESS_CTRL];
++   const struct v3dv_shader_variant *tes_bin =
++      variants[BROADCOM_SHADER_TESS_EVAL_BIN];
++   const struct v3dv_shader_variant *tes = variants[BROADCOM_SHADER_TESS_EVAL];
++
++   cl_emit(&job->indirect, TESSELLATION_SHADER_STATE_RECORD, shader) {
++      shader.tessellation_bin_mode_control_shader_code_address =
++         v3dv_cl_address(assembly_bo, tcs_bin->assembly_offset);
++      shader.tessellation_bin_mode_control_shader_4_way_threadable =
++         tcs_bin->prog_data.base->threads == 4;
++      shader.tessellation_bin_mode_control_shader_start_in_final_thread_section =
++         tcs_bin->prog_data.base->single_seg;
++      shader.tessellation_bin_mode_control_shader_uniforms_address =
++         state->uniforms.tcs_bin;
++
++      shader.tessellation_render_mode_control_shader_code_address =
++         v3dv_cl_address(assembly_bo, tcs->assembly_offset);
++      shader.tessellation_render_mode_control_shader_4_way_threadable =
++         tcs->prog_data.base->threads == 4;
++      shader.tessellation_render_mode_control_shader_start_in_final_thread_section =
++         tcs->prog_data.base->single_seg;
++      shader.tessellation_render_mode_control_shader_uniforms_address =
++         state->uniforms.tcs;
++
++      shader.tessellation_bin_mode_evaluation_shader_code_address =
++         v3dv_cl_address(assembly_bo, tes_bin->assembly_offset);
++      shader.tessellation_bin_mode_evaluation_shader_4_way_threadable =
++         tes_bin->prog_data.base->threads == 4;
++      shader.tessellation_bin_mode_evaluation_shader_start_in_final_thread_section =
++         tes_bin->prog_data.base->single_seg;
++      shader.tessellation_bin_mode_evaluation_shader_uniforms_address =
++         state->uniforms.tes_bin;
++
++      shader.tessellation_render_mode_evaluation_shader_code_address =
++         v3dv_cl_address(assembly_bo, tes->assembly_offset);
++      shader.tessellation_render_mode_evaluation_shader_4_way_threadable =
++         tes->prog_data.base->threads == 4;
++      shader.tessellation_render_mode_evaluation_shader_start_in_final_thread_section =
++         tes->prog_data.base->single_seg;
++      shader.tessellation_render_mode_evaluation_shader_uniforms_address =
++         state->uniforms.tes;
++
++#if V3D_VERSION <= 42
++      shader.tessellation_bin_mode_control_shader_propagate_nans = true;
++      shader.tessellation_render_mode_control_shader_propagate_nans = true;
++      shader.tessellation_bin_mode_evaluation_shader_propagate_nans = true;
++      shader.tessellation_render_mode_evaluation_shader_propagate_nans = true;
++#endif
++   }
++}
++
+ static uint8_t
+ v3d_gs_output_primitive(enum mesa_prim prim_type)
+ {
+@@ -2404,6 +2466,55 @@ emit_tes_gs_common_params(struct v3dv_job *job,
+    }
+ }
+ 
++static void
++emit_ts_common_params(struct v3dv_job *job,
++                      const struct v3dv_pipeline *pipeline)
++{
++   struct v3dv_shader_variant **variants = pipeline->shared_data->variants;
++   const struct v3d_tcs_prog_data *tcs =
++      variants[BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs;
++   const struct v3d_tes_prog_data *tes =
++      variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes;
++   const struct v3d_gs_prog_data *gs = pipeline->has_gs ?
++      variants[BROADCOM_SHADER_GEOMETRY]->prog_data.gs : NULL;
++
++   cl_emit(&job->indirect, TESSELLATION_GEOMETRY_COMMON_PARAMS, shader) {
++      switch (tes->primitive_mode) {
++      case TESS_PRIMITIVE_ISOLINES:
++         shader.tessellation_type = TESSELLATION_TYPE_ISOLINES;
++         break;
++      case TESS_PRIMITIVE_QUADS:
++         shader.tessellation_type = TESSELLATION_TYPE_QUADS;
++         break;
++      default:
++         shader.tessellation_type = TESSELLATION_TYPE_TRIANGLE;
++         break;
++      }
++
++      switch (tes->spacing) {
++      case TESS_SPACING_FRACTIONAL_ODD:
++         shader.tessellation_edge_spacing =
++            TESSELLATION_EDGE_SPACING_FRACTIONAL_ODD;
++         break;
++      case TESS_SPACING_FRACTIONAL_EVEN:
++         shader.tessellation_edge_spacing =
++            TESSELLATION_EDGE_SPACING_FRACTIONAL_EVEN;
++         break;
++      default:
++         shader.tessellation_edge_spacing = TESSELLATION_EDGE_SPACING_EVEN;
++         break;
++      }
++
++      shader.tessellation_point_mode = tes->point_mode;
++      shader.tessellation_clockwise = tes->ccw == pipeline->ts_upper_left;
++      shader.tessellation_invocations = tcs->vertices_out & 0x1f;
++
++      shader.geometry_shader_output_format = gs ?
++         v3d_gs_output_primitive(gs->out_prim_type) : GEOMETRY_SHADER_POINTS;
++      shader.geometry_shader_instances = gs ? gs->num_invocations & 0x1f : 1;
++   }
++}
++
+ static enum V3DX(Pack_Mode)
+ simd_width_to_gs_pack_mode(uint32_t width)
+ {
+@@ -2451,6 +2562,69 @@ emit_tes_gs_shader_params(struct v3dv_job *job,
+    }
+ }
+ 
++static void
++emit_ts_shader_params(struct v3dv_job *job, const struct vpm_config *cfg)
++{
++   cl_emit(&job->indirect, TESSELLATION_GEOMETRY_SHADER_PARAMS, shader) {
++      shader.tcs_batch_flush_mode = V3D_TCS_FLUSH_MODE_FULLY_PACKED;
++      shader.per_patch_data_column_depth = cfg->patch_size & 0xf;
++      shader.tcs_output_segment_size_in_sectors = cfg->tcs_size;
++      shader.tcs_output_segment_pack_mode = V3D_PACK_MODE_16_WAY;
++      shader.tes_output_segment_size_in_sectors = cfg->tes_size;
++      shader.tes_output_segment_pack_mode =
++         simd_width_to_gs_pack_mode(cfg->tes_width);
++      shader.gs_output_segment_size_in_sectors = cfg->Gd;
++      shader.gs_output_segment_pack_mode =
++         simd_width_to_gs_pack_mode(cfg->gs_width);
++      shader.tbg_max_patches_per_tcs_batch = 1;
++      shader.tbg_max_extra_vertex_segs_for_patches_after_first = 0;
++      shader.tbg_min_tcs_output_segments_required_in_play = 1;
++      shader.tbg_min_per_patch_data_segments_required_in_play = 1;
++      shader.tpg_max_patches_per_tes_batch = 1;
++      shader.tpg_max_vertex_segments_per_tes_batch = 0;
++      shader.tpg_max_tcs_output_segments_per_tes_batch = cfg->tcs_segments;
++      shader.tpg_min_tes_output_segments_required_in_play = 1;
++      shader.gbg_max_tes_output_vertex_segments_per_gs_batch = cfg->Gv;
++      shader.gbg_min_gs_output_segments_required_in_play = 1;
++   }
++}
++
++/* Points the hardware to the last shader state record of the job. */
++void
++v3dX(cmd_buffer_emit_gl_shader_state_packet)(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++
++   v3dv_cl_ensure_space_with_branch(&job->bcl,
++                                    cl_packet_length(GL_SHADER_STATE));
++   v3dv_return_if_oom(cmd_buffer, NULL);
++
++   if (pipeline->has_ts && pipeline->has_gs) {
++      cl_emit(&job->bcl, GL_SHADER_STATE_INCLUDING_TS_GS, state) {
++         state.address = job->shader_state.address;
++         state.number_of_attribute_arrays = job->shader_state.attribute_count;
++      }
++   } else if (pipeline->has_ts) {
++      cl_emit(&job->bcl, GL_SHADER_STATE_INCLUDING_TS, state) {
++         state.address = job->shader_state.address;
++         state.number_of_attribute_arrays = job->shader_state.attribute_count;
++      }
++   } else if (pipeline->has_gs) {
++      cl_emit(&job->bcl, GL_SHADER_STATE_INCLUDING_GS, state) {
++         state.address = job->shader_state.address;
++         state.number_of_attribute_arrays = job->shader_state.attribute_count;
++      }
++   } else {
++      cl_emit(&job->bcl, GL_SHADER_STATE, state) {
++         state.address = job->shader_state.address;
++         state.number_of_attribute_arrays = job->shader_state.attribute_count;
++      }
++   }
++
++   job->shader_state.patches = 0;
++}
++
+ void
+ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+ {
+@@ -2496,6 +2670,18 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+       job->tmu_dirty_rcl |= prog_data_gs->base.tmu_dirty_rcl;
+    }
+ 
++   bool geometry_uses_pid = pipeline->has_gs && prog_data_gs->uses_pid;
++   if (pipeline->has_ts) {
++      for (uint32_t i = BROADCOM_SHADER_TESS_CTRL;
++           i <= BROADCOM_SHADER_TESS_EVAL_BIN; i++) {
++         job->tmu_dirty_rcl |=
++            pipeline->shared_data->variants[i]->prog_data.base->tmu_dirty_rcl;
++      }
++      geometry_uses_pid |=
++         pipeline->shared_data->variants[BROADCOM_SHADER_TESS_CTRL]->prog_data.tcs->uses_pid ||
++         pipeline->shared_data->variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes->uses_pid;
++   }
++
+    /* See GFXH-930 workaround below */
+    uint32_t num_elements_to_emit = MAX2(pipeline->va_count, 1);
+ 
+@@ -2510,7 +2696,14 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+ 
+    if (pipeline->has_gs) {
+       shader_state_record_length +=
+-         cl_packet_length(GEOMETRY_SHADER_STATE_RECORD) +
++         cl_packet_length(GEOMETRY_SHADER_STATE_RECORD);
++   }
++   if (pipeline->has_ts) {
++      shader_state_record_length +=
++         cl_packet_length(TESSELLATION_SHADER_STATE_RECORD);
++   }
++   if (pipeline->has_gs || pipeline->has_ts) {
++      shader_state_record_length +=
+          cl_packet_length(TESSELLATION_GEOMETRY_COMMON_PARAMS) +
+          2 * cl_packet_length(TESSELLATION_GEOMETRY_SHADER_PARAMS);
+    }
+@@ -2532,7 +2725,14 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+                                   cmd_buffer->state.uniforms.gs_bin,
+                                   gs_variant,
+                                   cmd_buffer->state.uniforms.gs);
++   }
+ 
++   if (pipeline->has_ts) {
++      emit_ts_shader_state_record(job, pipeline, state);
++      emit_ts_common_params(job, pipeline);
++      emit_ts_shader_params(job, &pipeline->vpm_cfg_bin);
++      emit_ts_shader_params(job, &pipeline->vpm_cfg);
++   } else if (pipeline->has_gs) {
+       emit_tes_gs_common_params(job,
+                                 prog_data_gs->out_prim_type,
+                                 prog_data_gs->num_invocations);
+@@ -2573,7 +2773,7 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+          shader.vertex_shader_uniforms_address = cmd_buffer->state.uniforms.vs;
+          shader.fragment_shader_uniforms_address = cmd_buffer->state.uniforms.fs;
+          shader.any_shader_reads_hardware_written_primitive_id =
+-            (pipeline->has_gs && prog_data_gs->uses_pid) || prog_data_fs->uses_pid;
++            geometry_uses_pid || prog_data_fs->uses_pid;
+          shader.insert_primitive_id_as_first_varying_to_fragment_shader =
+             !pipeline->has_gs && prog_data_fs->uses_pid;
+       }
+@@ -2609,7 +2809,7 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+    #endif
+ 
+          shader.any_shader_reads_hardware_written_primitive_id =
+-            (pipeline->has_gs && prog_data_gs->uses_pid) || prog_data_fs->uses_pid;
++            geometry_uses_pid || prog_data_fs->uses_pid;
+          shader.insert_primitive_id_as_first_varying_to_fragment_shader =
+             !pipeline->has_gs && prog_data_fs->uses_pid;
+       }
+@@ -2712,22 +2912,11 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+       cl_emit_prepacked(&job->bcl, &pipeline->vcm_cache_size);
+    }
+ 
+-   v3dv_cl_ensure_space_with_branch(&job->bcl,
+-                                    cl_packet_length(GL_SHADER_STATE));
++   job->shader_state.address = v3dv_cl_address(job->indirect.bo, shader_rec_offset);
++   job->shader_state.attribute_count = num_elements_to_emit;
++   v3dX(cmd_buffer_emit_gl_shader_state_packet)(cmd_buffer);
+    v3dv_return_if_oom(cmd_buffer, NULL);
+ 
+-   if (pipeline->has_gs) {
+-      cl_emit(&job->bcl, GL_SHADER_STATE_INCLUDING_GS, state) {
+-         state.address = v3dv_cl_address(job->indirect.bo, shader_rec_offset);
+-         state.number_of_attribute_arrays = num_elements_to_emit;
+-      }
+-   } else {
+-      cl_emit(&job->bcl, GL_SHADER_STATE, state) {
+-         state.address = v3dv_cl_address(job->indirect.bo, shader_rec_offset);
+-         state.number_of_attribute_arrays = num_elements_to_emit;
+-      }
+-   }
+-
+    /* Clearing push constants and descriptor sets for all stages is not quite
+     * correct (some shader stages may not be used at all or they may not be
+     * consuming push constants), however this is not relevant because if we
+@@ -2748,7 +2937,7 @@ v3dX(cmd_buffer_emit_draw)(struct v3dv_cmd_buffer *cmd_buffer,
+    assert(job);
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
++   uint32_t hw_prim_type = v3dv_pipeline_primitive(&dyn->ia, &dyn->ts);
+ 
+    if (info->first_instance > 0) {
+       v3dv_cl_ensure_space_with_branch(
+@@ -2825,7 +3014,7 @@ v3dX(cmd_buffer_emit_draw_indexed)(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
++   uint32_t hw_prim_type = v3dv_pipeline_primitive(&dyn->ia, &dyn->ts);
+    uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
+    uint32_t index_offset = firstIndex * cmd_buffer->state.index_buffer.index_size;
+ 
+@@ -2880,7 +3069,7 @@ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
++   uint32_t hw_prim_type = v3dv_pipeline_primitive(&dyn->ia, &dyn->ts);
+ 
+    v3dv_cl_ensure_space_with_branch(
+       &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
+@@ -2907,7 +3096,7 @@ v3dX(cmd_buffer_emit_indexed_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
++   uint32_t hw_prim_type = v3dv_pipeline_primitive(&dyn->ia, &dyn->ts);
+    uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
+ 
+    v3dv_cl_ensure_space_with_branch(
+--- a/src/broadcom/vulkan/v3dvx_pipeline.c
++++ b/src/broadcom/vulkan/v3dvx_pipeline.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Size the vertex memory of pipelines with tessellation shaders. */
+ 
+ #include "v3dv_device.h"
+ #include "v3dv_version_dispatch.h"
+@@ -373,7 +374,10 @@ pack_shader_state_record(struct v3dv_pipeline *pipeline)
+       pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX_BIN]->prog_data.vs;
+ 
+    bool point_size_in_shaded_vertex_data;
+-   if (!pipeline->has_gs) {
++   if (pipeline->has_ts && !pipeline->has_gs) {
++      point_size_in_shaded_vertex_data =
++         pipeline->shared_data->variants[BROADCOM_SHADER_TESS_EVAL]->prog_data.tes->writes_psiz;
++   } else if (!pipeline->has_gs) {
+       struct v3d_vs_prog_data *prog_data_vs =
+          pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX]->prog_data.vs;
+          point_size_in_shaded_vertex_data = prog_data_vs->writes_psiz;
+--- a/src/broadcom/vulkan/v3dvx_private.h
++++ b/src/broadcom/vulkan/v3dvx_private.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Declare the shader state packet of patch draws. */
+ 
+ /* This file generates the per-v3d-version function prototypes.  It must only
+  * be included from v3dv_version_dispatch.h.
+@@ -99,6 +100,9 @@ v3dX(cmd_buffer_emit_occlusion_query)(struct v3dv_cmd_buffer *cmd_buffer);
+ void
+ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer);
+ 
++void
++v3dX(cmd_buffer_emit_gl_shader_state_packet)(struct v3dv_cmd_buffer *cmd_buffer);
++
+ 
+ void
+ v3dX(cmd_buffer_emit_draw)(struct v3dv_cmd_buffer *cmd_buffer,

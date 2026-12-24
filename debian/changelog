@@ -1,3 +1,23 @@
+mesa (26.3.2+ds1-5) blueberry-pie-os; urgency=medium
+
+  * Enable tessellationShader in V3DV. Set V3DV_TESSELLATION=0 to turn it
+    off. The description of patch 0014 lists the limits.
+  * Keep the GPU inside the source buffer of vkCmdUpdateBuffer in V3DV.
+  * Use the last shader before rasterisation for point size and smooth
+    lines in V3DV.
+  * Copy between buffers and images in V3DV when the buffer rows are too
+    long for the hardware copy commands.
+  * Refuse linear images with an explicit pitch of 1 MiB or more in V3DV.
+  * Keep copies of long buffer rows to compressed images in V3DV inside
+    their temporary memory.
+  * Read the later layers of linear images in V3DV.
+  * Keep copies of colour and depth from linear images to buffers in V3DV
+    inside the buffer. They could write behind it and lose the device.
+  * Report copies between buffers and images in V3DV that run out of
+    memory.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 12:00:00 +0000
+
 mesa (26.3.2+ds1-4) blueberry-pie-os; urgency=medium
 
   * Enable multiViewport in V3DV with up to 16 viewports.

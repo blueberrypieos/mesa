@@ -3912,7 +3912,8 @@ Copyright: 2022 Collabora Ltd
  2026 Arm Ltd
 License: MIT-Next-Paragraph
 
-Files: debian/src/broadcom/v3d_nir_viewport_order.c
+Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
+ debian/src/broadcom/v3d_nir_viewport_order.c
  debian/src/pie/iosurface.xml
  debian/src/pie/meson.build
  debian/src/pie/pie_drm.c
@@ -4071,6 +4072,26 @@ Copyright: 2019 Raspberry Pi Ltd
  2018 Red Hat
  2018 Valve Corporation
  2021 Valve Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
+
+Files: debian/patches/0014-v3dv-tessellation.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2020 Raspberry Pi Ltd
+ 2021 Raspberry Pi Ltd
+ 2026 Raspberry Pi Ltd
+ 2014-2017 Broadcom
+ 2015 Broadcom
+ 2016 Broadcom
+ 2016-2017 Broadcom
+ 2017 Broadcom
+ 2010 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT-Next-Paragraph
+
+Files: debian/patches/0015-v3dv-tfu-copies.patch
+Copyright: 2019 Raspberry Pi Ltd
+ 2026 Raspberry Pi Ltd
  2026 The Blueberry Pie OS Authors
 License: MIT-Next-Paragraph
 

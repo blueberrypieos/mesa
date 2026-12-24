@@ -1,0 +1,626 @@
+Description: Keep V3DV buffer updates and long rows within hardware limits
+ Pad the source of vkCmdUpdateBuffer by the TFU read-ahead.
+ Check buffer row lengths and explicit linear image pitches. The TFU
+ takes strides of up to 32767 texels and the tile buffer takes strides of
+ up to 1048575 bytes. Copy longer buffer rows to images with a shader, and
+ from images one at a time.
+ Refuse linear images with a longer pitch than the tile buffer takes.
+ Size the temporary image of a compressed copy by the copied blocks.
+ Longer buffer rows wrote past its memory.
+ Read the later layers of linear images from their own place.
+ Draw copies to linear images and buffers in a framebuffer that ends with
+ the copied region. The tiles of a larger one were loaded and stored
+ behind the end of the buffer.
+ Return an error from vkEndCommandBuffer when a copy between a buffer and
+ an image cannot allocate memory.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Refuse linear images with rows that the tile buffer cannot address. */
+ /* Modified 2026-12-18: Validate and record explicit image layouts. */
+ 
+ #include "v3dv_device.h"
+@@ -245,6 +246,8 @@ v3d_setup_plane_slices(struct v3dv_device *device, struct v3dv_image *image,
+             return false;
+          if (image->tiled && (plane_layouts[plane].rowPitch % (4 * uif_block_w)))
+             return false;
++         if (!image->tiled && plane_layouts[plane].rowPitch > V3DV_TLB_MAX_STRIDE)
++            return false;
+          slice->stride = plane_layouts[plane].rowPitch;
+       }
+ 
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-23: Define the limits for raster strides. */
+ /* Modified 2026-12-18: Record explicit image layouts. */
+ #ifndef V3DV_IMAGE_H
+ #define V3DV_IMAGE_H
+@@ -68,6 +69,9 @@ static uint8_t v3dv_plane_from_aspect(VkImageAspectFlags aspect)
+    }
+ }
+ 
++#define V3DV_TLB_MAX_STRIDE ((1u << 20) - 1)
++#define V3DV_TFU_MAX_STRIDE INT16_MAX
++
+ struct v3d_resource_slice {
+    uint32_t offset;
+    uint32_t stride;
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -20,6 +20,8 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Check raster strides, copy linear images inside their buffers and report failed copies. */
++/* Modified 2026-12-22: Pad the update buffer source and check the row length of TFU copies. */
+ /* Modified 2026-12-18: Bind the linear copy source at its image offset. */
+ /* Modified 2026-12-18: Keep TFU reads inside the source buffer object. */
+ /* Modified 2026-12-15: Report failed update buffer allocations and mappings. */
+@@ -52,6 +54,15 @@ meta_blit_key_compare(const void *key1, const void *key2)
+    return memcmp(key1, key2, V3DV_META_BLIT_CACHE_KEY_SIZE) == 0;
+ }
+ 
++static void
++flag_copy_error(struct v3dv_cmd_buffer *cmd_buffer, VkResult result)
++{
++   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
++      v3dv_flag_device_oom(cmd_buffer);
++   else
++      v3dv_flag_oom(cmd_buffer, NULL);
++}
++
+ static bool
+ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+                          VkImageAspectFlags aspect,
+@@ -455,6 +466,10 @@ copy_image_to_buffer_tlb(struct v3dv_cmd_buffer *cmd_buffer,
+    uint8_t plane = v3dv_plane_from_aspect(region->imageSubresource.aspectMask);
+    assert(plane < image->plane_count);
+ 
++   if (vk_image_buffer_copy_layout(&image->vk, region).row_stride_B >
++       V3DV_TLB_MAX_STRIDE)
++      return false;
++
+    if (!v3dv_meta_can_use_tlb(image, plane, region->imageSubresource.mipLevel,
+                               &region->imageOffset, &region->imageExtent,
+                               &fb_format)) {
+@@ -975,6 +990,7 @@ copy_image_to_buffer_blit(struct v3dv_cmd_buffer *cmd_buffer,
+                                            info.plane, mip_level,
+                                            base_layer + layer_offset,
+                                            &alias)) {
++            v3dv_flag_oom(cmd_buffer, NULL);
+             return handled;
+          }
+ 
+@@ -992,8 +1008,10 @@ copy_image_to_buffer_blit(struct v3dv_cmd_buffer *cmd_buffer,
+       result =
+          create_image_from_buffer(cmd_buffer, buffer, region, &info,
+                                   i, &buffer_image);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         flag_copy_error(cmd_buffer, result);
+          return handled;
++      }
+ 
+       /* Blit-copy the requested image extent.
+        *
+@@ -1114,8 +1132,10 @@ copy_image_to_buffer_texel_buffer(struct v3dv_cmd_buffer *cmd_buffer,
+       result =
+          create_image_from_buffer(cmd_buffer, dst_buffer, region, &info,
+                                   layer, &dst_buffer_image);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         flag_copy_error(cmd_buffer, result);
+          return handled;
++      }
+ 
+       image_region =
+          image_copy_region_for_image_to_buffer(region, &info, layer);
+@@ -1136,6 +1156,62 @@ copy_buffer_image_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+                       const VkBufferImageCopy2 *region,
+                       bool to_buffer);
+ 
++/**
++ * Copies each row on its own if the stride of the buffer rows does not fit in
++ * the tile buffer packets. A single row needs no stride.
++ */
++static bool
++copy_image_to_buffer_rows(struct v3dv_cmd_buffer *cmd_buffer,
++                          struct v3dv_buffer *buffer,
++                          struct v3dv_image *image,
++                          const VkBufferImageCopy2 *region)
++{
++   const struct vk_image_buffer_layout layout =
++      vk_image_buffer_copy_layout(&image->vk, region);
++   if (layout.row_stride_B <= V3DV_TLB_MAX_STRIDE)
++      return false;
++
++   const uint32_t num_layers = image->vk.image_type == VK_IMAGE_TYPE_3D ?
++      region->imageExtent.depth :
++      vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
++   const uint32_t block_width = vk_format_get_blockwidth(image->vk.format);
++   const uint32_t block_height = vk_format_get_blockheight(image->vk.format);
++
++   VkBufferImageCopy2 row = *region;
++   row.bufferRowLength =
++      DIV_ROUND_UP(region->imageExtent.width, block_width) * block_width;
++   row.bufferImageHeight = block_height;
++   row.imageSubresource.layerCount = 1;
++   row.imageExtent.depth = 1;
++
++   for (uint32_t i = 0; i < num_layers; i++) {
++      if (image->vk.image_type == VK_IMAGE_TYPE_3D)
++         row.imageOffset.z = region->imageOffset.z + i;
++      else
++         row.imageSubresource.baseArrayLayer = region->imageSubresource.baseArrayLayer + i;
++
++      for (uint32_t y = 0; y < region->imageExtent.height; y += block_height) {
++         row.bufferOffset = region->bufferOffset + i * layout.image_stride_B +
++                            (VkDeviceSize)(y / block_height) * layout.row_stride_B;
++         row.imageOffset.y = region->imageOffset.y + y;
++         row.imageExtent.height = MIN2(block_height, region->imageExtent.height - y);
++
++         const VkCopyImageToBufferInfo2 info = {
++            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
++            .srcImage = v3dv_image_to_handle(image),
++            .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .dstBuffer = v3dv_buffer_to_handle(buffer),
++            .regionCount = 1,
++            .pRegions = &row,
++         };
++         v3dv_CmdCopyImageToBuffer2(v3dv_cmd_buffer_to_handle(cmd_buffer), &info);
++      }
++   }
++
++   cmd_buffer->state.is_transfer = true;
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+                               const VkCopyImageToBufferInfo2 *info)
+@@ -1159,6 +1235,9 @@ v3dv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+       if (copy_image_to_buffer_tlb(cmd_buffer, buffer, image, region))
+          continue;
+ 
++      if (copy_image_to_buffer_rows(cmd_buffer, buffer, image, region))
++         continue;
++
+       if (copy_image_to_buffer_blit(cmd_buffer, buffer, image, region))
+          continue;
+ 
+@@ -1183,6 +1262,14 @@ tfu_format_plane_for_cpp(struct v3dv_device *device, uint32_t cpp)
+    return &format->planes[0];
+ }
+ 
++static bool
++tfu_stride_fits(const struct v3dv_image *image, uint8_t plane, uint32_t level)
++{
++   const struct v3d_resource_slice *slice = &image->planes[plane].slices[level];
++   return slice->tiling != V3D_TILING_RASTER ||
++          slice->stride / image->planes[plane].cpp <= V3DV_TFU_MAX_STRIDE;
++}
++
+ /* Return the value to pass as src/dst_padded_height_or_stride to
+  * meta_emit_tfu_job for the given image slice: raster slices use the
+  * row stride; tiled slices use the padded height.
+@@ -1312,6 +1399,10 @@ copy_image_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+       region->extent.depth;
+    const uint32_t src_mip_level = region->srcSubresource.mipLevel;
+ 
++   if (!tfu_stride_fits(src, src_plane, src_mip_level) ||
++       !tfu_stride_fits(dst, dst_plane, dst_mip_level))
++      return false;
++
+    const uint32_t base_src_layer = src->vk.image_type != VK_IMAGE_TYPE_3D ?
+       region->srcSubresource.baseArrayLayer : region->srcOffset.z;
+    const uint32_t base_dst_layer = dst->vk.image_type != VK_IMAGE_TYPE_3D ?
+@@ -1713,10 +1804,8 @@ copy_image_linear_texel_buffer(struct v3dv_cmd_buffer *cmd_buffer,
+       return false;
+ 
+    /* Implementations are allowed to restrict linear images like this */
+-   assert(region->srcOffset.z == 0);
+    assert(region->dstOffset.z == 0);
+    assert(region->srcSubresource.mipLevel == 0);
+-   assert(region->srcSubresource.baseArrayLayer == 0);
+    assert(region->srcSubresource.layerCount == 1);
+    assert(region->dstSubresource.mipLevel == 0);
+    assert(region->dstSubresource.baseArrayLayer == 0);
+@@ -1760,7 +1849,11 @@ copy_image_linear_texel_buffer(struct v3dv_cmd_buffer *cmd_buffer,
+    };
+ 
+    const uint32_t buf_stride = src->planes[src_plane].slices[0].stride;
++   const uint32_t src_layer =
++      region->srcSubresource.baseArrayLayer + region->srcOffset.z;
+    const VkDeviceSize buf_offset =
++      v3dv_layer_offset(src, 0, src_layer, src_plane) -
++      v3dv_layer_offset(src, 0, 0, src_plane) +
+       region->srcOffset.y * buf_stride + region->srcOffset.x * bpp;
+ 
+    struct v3dv_buffer src_buffer;
+@@ -1867,8 +1960,8 @@ v3dv_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_buffer, dst_buffer, dstBuffer);
+ 
+    struct v3dv_bo *src_bo =
+-      v3dv_bo_alloc(cmd_buffer->device, dataSize, "vkCmdUpdateBuffer", true,
+-                    VK_OBJECT_TYPE_COMMAND_BUFFER,
++      v3dv_bo_alloc(cmd_buffer->device, dataSize + V3D_TFU_READAHEAD_SIZE,
++                    "vkCmdUpdateBuffer", true, VK_OBJECT_TYPE_COMMAND_BUFFER,
+                     vk_object_to_u64_handle(&cmd_buffer->vk.base));
+    if (!src_bo) {
+       mesa_loge("Failed to allocate BO for vkCmdUpdateBuffer.\n");
+@@ -2028,6 +2121,13 @@ copy_buffer_image_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+    width = DIV_ROUND_UP(width, block_w);
+    height = DIV_ROUND_UP(height, block_h);
+    const uint32_t tfu_height = is_compressed ? height : slice->height;
++   const uint32_t tfu_width = is_compressed ? width : slice->width;
++
++   /* The TFU takes strides of up to 32767 texels. A single row needs none. */
++   const uint32_t raster_stride = tfu_height == 1 ? tfu_width : width;
++   if (raster_stride > V3DV_TFU_MAX_STRIDE ||
++       !tfu_stride_fits(image, plane, mip_level))
++      return false;
+ 
+    /* Format must be supported for texturing via the TFU. Since we are just
+     * copying raw data and not converting between pixel formats, we can ignore
+@@ -2076,13 +2176,11 @@ copy_buffer_image_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+          buffer->mem_offset + region->bufferOffset +
+          height * buffer_stride * i;
+ 
+-      const uint32_t tfu_width = is_compressed ? width : slice->width;
+-
+       if (to_buffer) {
+          v3d_X((&cmd_buffer->device->devinfo), meta_emit_tfu_job)(
+                 cmd_buffer,
+                 buffer_bo->handle, buffer_offset,
+-                V3D_TILING_RASTER, width, 1,
++                V3D_TILING_RASTER, raster_stride, 1,
+                 image_bo->handle, image_offset,
+                 slice->tiling, tfu_slice_stride_arg(slice), cpp,
+                 tfu_width, tfu_height, format_plane);
+@@ -2092,7 +2190,7 @@ copy_buffer_image_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+                 image_bo->handle, image_offset,
+                 slice->tiling, tfu_slice_stride_arg(slice), cpp,
+                 buffer_bo->handle, buffer_offset,
+-                V3D_TILING_RASTER, width, 1,
++                V3D_TILING_RASTER, raster_stride, 1,
+                 tfu_width, tfu_height, format_plane);
+       }
+    }
+@@ -2114,6 +2212,10 @@ copy_buffer_to_image_tlb(struct v3dv_cmd_buffer *cmd_buffer,
+    uint8_t plane = v3dv_plane_from_aspect(region->imageSubresource.aspectMask);
+    assert(plane < image->plane_count);
+ 
++   if (vk_image_buffer_copy_layout(&image->vk, region).row_stride_B >
++       V3DV_TLB_MAX_STRIDE)
++      return false;
++
+    if (!v3dv_meta_can_use_tlb(image, plane, region->imageSubresource.mipLevel,
+                               &region->imageOffset, &region->imageExtent,
+                               &fb_format)) {
+@@ -2198,6 +2300,14 @@ copy_buffer_to_image_tlb(struct v3dv_cmd_buffer *cmd_buffer,
+    return true;
+ }
+ 
++static bool
++copy_buffer_to_image_shader(struct v3dv_cmd_buffer *cmd_buffer,
++                            struct v3dv_image *image,
++                            struct v3dv_buffer *buffer,
++                            uint32_t region_count,
++                            const VkBufferImageCopy2 *regions,
++                            bool use_texel_buffer);
++
+ static bool
+ create_tiled_image_from_buffer(struct v3dv_cmd_buffer *cmd_buffer,
+                                struct v3dv_image *image,
+@@ -2209,7 +2319,8 @@ create_tiled_image_from_buffer(struct v3dv_cmd_buffer *cmd_buffer,
+       return true;
+    if (copy_buffer_to_image_tlb(cmd_buffer, image, buffer, region))
+       return true;
+-   return false;
++   return copy_buffer_to_image_shader(cmd_buffer, image, buffer, 1, region,
++                                      true /* use_texel_buffer */);
+ }
+ 
+ static VkResult
+@@ -2781,8 +2892,10 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+                                             dst_format, cmask, cswizzle,
+                                             image->vk.image_type, num_layers > 1,
+                                             &pipeline);
+-   if (!ok)
++   if (!ok) {
++      v3dv_flag_oom(cmd_buffer, NULL);
+       return handled;
++   }
+    assert(pipeline && pipeline->pipeline && pipeline->pass);
+ 
+    /* Setup descriptor set for the source texel buffer. We don't have to
+@@ -2792,8 +2905,10 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+     */
+    VkDescriptorSet set;
+    result = allocate_texel_buffer_copy_descriptor_set(cmd_buffer, &set);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      flag_copy_error(cmd_buffer, result);
+       return handled;
++   }
+ 
+    /* We can't pass region->bufferOffset here for the offset field because
+     * the texture base pointer in the texture shader state must be a 64-byte
+@@ -2813,8 +2928,10 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+    result = v3dv_CreateBufferView(_device, &buffer_view_info,
+                                   &cmd_buffer->device->vk.alloc,
+                                   &texel_buffer_view);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      flag_copy_error(cmd_buffer, result);
+       return handled;
++   }
+ 
+    v3dv_cmd_buffer_add_private_obj(
+       cmd_buffer, (uintptr_t)texel_buffer_view,
+@@ -2855,6 +2972,20 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+    uint32_t fb_width = u_minify(image->planes[plane].width, resource->mipLevel);
+    uint32_t fb_height = u_minify(image->planes[plane].height, resource->mipLevel);
+ 
++   /* A linear image can alias a buffer that ends with the last copied row.
++    * Tiles are loaded and stored up to the size of the framebuffer.
++    */
++   if (!image->tiled) {
++      fb_width = 0;
++      fb_height = 0;
++      for (uint32_t r = 0; r < region_count; r++) {
++         fb_width = MAX2(fb_width, regions[r].imageOffset.x +
++                                   regions[r].imageExtent.width);
++         fb_height = MAX2(fb_height, regions[r].imageOffset.y +
++                                     regions[r].imageExtent.height);
++      }
++   }
++
+    VkImageViewCreateInfo image_view_info = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+       .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+@@ -2899,6 +3030,8 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+        cmd_buffer, (uintptr_t)fb,
+        (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyFramebuffer);
+ 
++   v3dv_framebuffer_from_handle(fb)->has_edge_padding = image->tiled;
++
+    /* For each layer */
+    for (uint32_t l = 0; l < num_layers; l++) {
+        /* Start render pass for this layer.
+@@ -3019,6 +3152,8 @@ texel_buffer_shader_copy(struct v3dv_cmd_buffer *cmd_buffer,
+    } /* For each layer */
+ 
+ fail:
++   if (result != VK_SUCCESS)
++      flag_copy_error(cmd_buffer, result);
+    v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
+    return handled;
+ }
+@@ -3050,52 +3185,6 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+    VkDevice _device = v3dv_device_to_handle(device);
+    bool handled = true;
+ 
+-   /* Allocate memory for the tiled image. Since we copy layer by layer
+-    * we allocate memory to hold a full layer, which is the worse case.
+-    * For that we create a dummy image with that spec, get memory requirements
+-    * for it and use that information to create the memory allocation.
+-    * We will then reuse this memory store for all the regions we want to
+-    * copy.
+-    */
+-   VkImage dummy_image;
+-   VkImageCreateInfo dummy_info = {
+-      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+-      .imageType = VK_IMAGE_TYPE_2D,
+-      .format = src_format,
+-      .extent = { image->vk.extent.width, image->vk.extent.height, 1 },
+-      .mipLevels = 1,
+-      .arrayLayers = 1,
+-      .samples = VK_SAMPLE_COUNT_1_BIT,
+-      .tiling = VK_IMAGE_TILING_OPTIMAL,
+-      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+-               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+-      .queueFamilyIndexCount = 0,
+-      .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+-   };
+-   VkResult result =
+-      v3dv_CreateImage(_device, &dummy_info, &device->vk.alloc, &dummy_image);
+-   if (result != VK_SUCCESS)
+-      return handled;
+-
+-   VkMemoryRequirements reqs;
+-   vk_common_GetImageMemoryRequirements(_device, dummy_image, &reqs);
+-   v3dv_DestroyImage(_device, dummy_image, &device->vk.alloc);
+-
+-   VkDeviceMemory mem;
+-   VkMemoryAllocateInfo alloc_info = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+-      .allocationSize = reqs.size,
+-      .memoryTypeIndex = 0,
+-   };
+-   result = v3dv_AllocateMemory(_device, &alloc_info, &device->vk.alloc, &mem);
+-   if (result != VK_SUCCESS)
+-      return handled;
+-
+-   v3dv_cmd_buffer_add_private_obj(
+-      cmd_buffer, (uintptr_t)mem,
+-      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_FreeMemory);
+-
+    /* Obtain the layer count.
+     *
+     * If we are batching (region_count > 1) all our regions have the same
+@@ -3110,11 +3199,6 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+    assert(num_layers > 0);
+ 
+-   /* Sanity check: we can only batch multiple regions together if they have
+-    * the same framebuffer (so the same layer).
+-    */
+-   assert(num_layers == 1 || region_count == 1);
+-
+    uint8_t plane = v3dv_plane_from_aspect(aspect);
+    assert(plane < image->plane_count);
+ 
+@@ -3123,8 +3207,8 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+    const uint32_t block_height =
+       vk_format_get_blockheight(image->planes[plane].vk_format);
+ 
+-   /* Copy regions by uploading each region to a temporary tiled image using
+-    * the memory we have just allocated as storage.
++   /* Copy regions by uploading each region to a temporary tiled image. All
++    * layers of a region use the same memory.
+     */
+    for (uint32_t r = 0; r < region_count; r++) {
+       const VkBufferImageCopy2 *region = &regions[r];
+@@ -3142,16 +3226,25 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+           buf_height = region->bufferImageHeight;
+ 
+       /* If the image is compressed, the bpp refers to blocks, not pixels */
+-      buf_width = buf_width / block_width;
+-      buf_height = buf_height / block_height;
++      buf_width = DIV_ROUND_UP(buf_width, block_width);
++      buf_height = DIV_ROUND_UP(buf_height, block_height);
++
++      /* The tiled image holds the copied blocks only. The rows and layers of
++       * the buffer can be longer than those of the image.
++       */
++      const uint32_t copy_width =
++         DIV_ROUND_UP(region->imageExtent.width, block_width);
++      const uint32_t copy_height =
++         DIV_ROUND_UP(region->imageExtent.height, block_height);
+ 
++      VkDeviceMemory mem = VK_NULL_HANDLE;
+       for (uint32_t i = 0; i < num_layers; i++) {
+          /* Create the tiled image */
+          VkImageCreateInfo image_info = {
+             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+             .imageType = VK_IMAGE_TYPE_2D,
+             .format = src_format,
+-            .extent = { buf_width, buf_height, 1 },
++            .extent = { copy_width, copy_height, 1 },
+             .mipLevels = 1,
+             .arrayLayers = 1,
+             .samples = VK_SAMPLE_COUNT_1_BIT,
+@@ -3167,16 +3260,41 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+          VkResult result =
+             v3dv_CreateImage(_device, &image_info, &device->vk.alloc,
+                              &buffer_image);
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
++            flag_copy_error(cmd_buffer, result);
+             return handled;
++         }
+ 
+          v3dv_cmd_buffer_add_private_obj(
+             cmd_buffer, (uintptr_t)buffer_image,
+             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImage);
+ 
++         if (i == 0) {
++            VkMemoryRequirements reqs;
++            vk_common_GetImageMemoryRequirements(_device, buffer_image, &reqs);
++
++            VkMemoryAllocateInfo alloc_info = {
++               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++               .allocationSize = reqs.size,
++               .memoryTypeIndex = 0,
++            };
++            result = v3dv_AllocateMemory(_device, &alloc_info,
++                                         &device->vk.alloc, &mem);
++            if (result != VK_SUCCESS) {
++               flag_copy_error(cmd_buffer, result);
++               return handled;
++            }
++
++            v3dv_cmd_buffer_add_private_obj(
++               cmd_buffer, (uintptr_t)mem,
++               (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_FreeMemory);
++         }
++
+          result = vk_common_BindImageMemory(_device, buffer_image, mem, 0);
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
++            flag_copy_error(cmd_buffer, result);
+             return handled;
++         }
+ 
+          /* When copying a multi-plane image the aspect indicates the plane to
+           * copy. For these, we only copy one plane at a time, which is always
+@@ -3187,12 +3305,13 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+          /* Upload buffer contents for the selected layer */
+          const VkDeviceSize buf_offset_bytes =
+-            region->bufferOffset + i * buf_height * buf_width * buffer_bpp;
++            region->bufferOffset +
++            (VkDeviceSize)i * buf_height * buf_width * buffer_bpp;
+          const VkBufferImageCopy2 buffer_image_copy = {
+             .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+             .bufferOffset = buf_offset_bytes,
+-            .bufferRowLength = region->bufferRowLength / block_width,
+-            .bufferImageHeight = region->bufferImageHeight / block_height,
++            .bufferRowLength = buf_width,
++            .bufferImageHeight = buf_height,
+             .imageSubresource = {
+                .aspectMask = copy_aspect,
+                .mipLevel = 0,
+@@ -3200,7 +3319,7 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+                .layerCount = 1,
+             },
+             .imageOffset = { 0, 0, 0 },
+-            .imageExtent = { buf_width, buf_height, 1 }
++            .imageExtent = { copy_width, copy_height, 1 }
+          };
+          handled =
+             create_tiled_image_from_buffer(cmd_buffer,
+@@ -3233,7 +3352,7 @@ copy_buffer_to_image_blit(struct v3dv_cmd_buffer *cmd_buffer,
+             },
+             .srcOffsets = {
+                { 0, 0, 0 },
+-               { region->imageExtent.width, region->imageExtent.height, 1 },
++               { copy_width, copy_height, 1 },
+             },
+             .dstSubresource = {
+                .aspectMask = aspect,
+@@ -3615,6 +3734,10 @@ blit_tfu(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    const uint32_t layer_count = max_dst_layer - min_dst_layer;
+    const uint32_t src_mip_level = region->srcSubresource.mipLevel;
++   if (!tfu_stride_fits(src, 0, src_mip_level) ||
++       !tfu_stride_fits(dst, 0, dst_mip_level))
++      return false;
++
+    for (uint32_t layer = min_src_layer; layer < max_src_layer; layer++) {
+       if (!tfu_source_fits(src, 0, src_mip_level, layer))
+          return false;
+@@ -4707,8 +4830,10 @@ blit_shader(struct v3dv_cmd_buffer *cmd_buffer,
+                                dst_format, src_format, cmask, src->vk.image_type,
+                                dst->vk.samples, src->vk.samples,
+                                &pipeline);
+-   if (!ok)
++   if (!ok) {
++      v3dv_flag_oom(cmd_buffer, NULL);
+       return handled;
++   }
+    assert(pipeline && pipeline->pipeline &&
+           pipeline->pass && pipeline->pass_no_load);
+ 
+@@ -4943,6 +5068,8 @@ blit_shader(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ 
+ fail:
++   if (result != VK_SUCCESS)
++      flag_copy_error(cmd_buffer, result);
+    v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
+ 
+    return handled;

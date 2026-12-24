@@ -11,3 +11,5 @@
 0011-v3dv-copy-source-bounds.patch
 0012-panvk-link-and-logic-op.patch
 0013-v3dv-viewports.patch
+0014-v3dv-tessellation.patch
+0015-v3dv-tfu-copies.patch
