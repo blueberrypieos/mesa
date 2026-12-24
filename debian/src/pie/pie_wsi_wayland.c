@@ -6,6 +6,7 @@
 #include <vulkan/vulkan_pie.h>
 #include "pie_drm.h"
 #include "pie_protocol.h"
+#include "pie_vk_sync.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -73,9 +74,8 @@ struct pie_image {
 
 struct pie_present {
    VkFence fence;
-   uint64_t id;
+   uint64_t id, point;
    uint32_t index;
-   VkRect2D damage;
 };
 
 struct pie_chain {
@@ -91,7 +91,7 @@ struct pie_chain {
    struct wl_surface *surface_wrapper;
    struct pie_iosurface_surface_v1 *sync_wrapper;
    struct wl_callback *frame;
-   struct pie_image *images;
+   struct pie_image *images, *shown;
    VkSubresourceLayout plane;
    VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
    VkImageDrmFormatModifierListCreateInfoEXT modifiers;
@@ -808,6 +808,69 @@ present_damage(const VkPresentRegionKHR *region)
    return (VkRect2D) { .offset = { x, y }, .extent = { right - x, bottom - y } };
 }
 
+static bool
+frame_dropped(struct pie_chain *chain)
+{
+   const struct pie_image *image = chain->shown;
+   return vk_sync_wait(chain->base.base.device, image_sync(image->release), image->release_point,
+                       VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
+}
+
+static VkResult
+wait_for_frame(struct pie_chain *chain)
+{
+   struct pie_surface *surface = chain->surface;
+   uint64_t start = os_time_get_nano();
+   while (chain->frame) {
+      pthread_mutex_lock(&surface->lock);
+      VkResult result = chain_status(chain);
+      if (chain->count)
+         start = os_time_get_nano();
+      pthread_mutex_unlock(&surface->lock);
+      if (result != VK_SUCCESS)
+         return result;
+
+      uint64_t elapsed = os_time_get_nano() - start;
+      if (elapsed >= 1000000000 || frame_dropped(chain)) {
+         wl_callback_destroy(chain->frame);
+         chain->frame = NULL;
+         break;
+      }
+      struct timespec delay = { 0, MIN2(10000000, 1000000000 - elapsed) };
+      int ret = wl_display_dispatch_queue_timeout(surface->base.display, chain->queue, &delay);
+      if (ret < 0 && errno != EAGAIN && errno != EINTR)
+         return VK_ERROR_SURFACE_LOST_KHR;
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+commit_image(struct pie_chain *chain, struct pie_image *image, uint64_t point,
+             const VkRect2D *damage)
+{
+   chain->frame = wl_surface_frame(chain->surface_wrapper);
+   if (!chain->frame)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   wl_callback_add_listener(chain->frame, &frame_listener, chain);
+   pie_iosurface_surface_v1_set_acquire_point(chain->sync_wrapper, image->wl_acquire,
+                                             point >> 32, point);
+   pie_iosurface_surface_v1_set_release_point(chain->sync_wrapper, image->wl_release,
+                                             point >> 32, point);
+   wl_surface_attach(chain->surface_wrapper, image->buffer, 0, 0);
+   if (wl_surface_get_version(chain->surface_wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
+      wl_surface_damage_buffer(chain->surface_wrapper, damage->offset.x, damage->offset.y,
+                               damage->extent.width, damage->extent.height);
+   } else {
+      wl_surface_damage(chain->surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
+   }
+   wl_surface_commit(chain->surface_wrapper);
+   image->release_point = point;
+   chain->shown = image;
+   if (wl_display_flush(chain->surface->base.display) < 0 && errno != EAGAIN)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   return VK_SUCCESS;
+}
+
 static VkResult
 chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
               const VkPresentRegionKHR *damage)
@@ -826,82 +889,39 @@ chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
        (!image->held || image->queued || image->release_point == UINT64_MAX ||
         chain->count == base->image_count || base->fences[index] == VK_NULL_HANDLE))
       result = VK_ERROR_OUT_OF_DATE_KHR;
-   image->held = false;
    if (result == VK_SUCCESS) {
-      uint32_t tail = (chain->head + chain->count) % base->image_count;
-      chain->presents[tail] = (struct pie_present) {
-         .index = index,
-         .id = present_id,
-         .fence = base->fences[index],
-         .damage = present_damage(damage),
-      };
-      image->queued = true;
-      if (++chain->count == 1)
+      pthread_mutex_unlock(&surface->lock);
+      result = wait_for_frame(chain);
+      pthread_mutex_lock(&surface->lock);
+      if (result == VK_SUCCESS)
+         result = chain_status(chain);
+      if (result == VK_SUCCESS) {
+         const uint64_t point = image->release_point + 1;
+         const VkRect2D area = present_damage(damage);
+         uint32_t tail = (chain->head + chain->count) % base->image_count;
+         chain->presents[tail] = (struct pie_present) {
+            .fence = base->fences[index],
+            .id = present_id,
+            .point = point,
+            .index = index,
+         };
+         result = commit_image(chain, image, point, &area);
+         image->queued = true;
+         if (++chain->count == 1)
+            pthread_cond_signal(&chain->work);
+      }
+      if (result != VK_SUCCESS && chain->status == VK_SUCCESS) {
+         chain->status = result;
+         if (result == VK_ERROR_SURFACE_LOST_KHR)
+            surface->lost = true;
          pthread_cond_signal(&chain->work);
-      if (chain_differs(chain, os_time_get_nano()))
-         result = VK_SUBOPTIMAL_KHR;
+      }
    }
+   image->held = false;
+   if (result == VK_SUCCESS && chain_differs(chain, os_time_get_nano()))
+      result = VK_SUBOPTIMAL_KHR;
    pthread_mutex_unlock(&surface->lock);
    return result;
-}
-
-static VkResult
-wait_for_frame(struct pie_chain *chain)
-{
-   struct pie_surface *surface = chain->surface;
-   uint64_t start = os_time_get_nano();
-   while (chain->frame) {
-      pthread_mutex_lock(&surface->lock);
-      VkResult result = chain_status(chain);
-      pthread_mutex_unlock(&surface->lock);
-      if (result != VK_SUCCESS)
-         return result;
-
-      uint64_t elapsed = os_time_get_nano() - start;
-      if (elapsed >= 1000000000) {
-         wl_callback_destroy(chain->frame);
-         chain->frame = NULL;
-         break;
-      }
-      struct timespec delay = { 0, MIN2(10000000, 1000000000 - elapsed) };
-      int ret = wl_display_dispatch_queue_timeout(surface->base.display, chain->queue, &delay);
-      if (ret < 0 && errno != EAGAIN && errno != EINTR)
-         return VK_ERROR_SURFACE_LOST_KHR;
-   }
-   return VK_SUCCESS;
-}
-
-static VkResult
-commit_present(struct pie_chain *chain, const struct pie_present *present)
-{
-   struct pie_image *image = &chain->images[present->index];
-   const uint64_t point = image->release_point + 1;
-   chain->frame = wl_surface_frame(chain->surface_wrapper);
-   if (!chain->frame)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (vk_sync_signal(chain->base.base.device, image_sync(image->acquire), point) != VK_SUCCESS) {
-      wl_callback_destroy(chain->frame);
-      chain->frame = NULL;
-      return VK_ERROR_DEVICE_LOST;
-   }
-   wl_callback_add_listener(chain->frame, &frame_listener, chain);
-   pie_iosurface_surface_v1_set_acquire_point(chain->sync_wrapper, image->wl_acquire,
-                                             point >> 32, point);
-   pie_iosurface_surface_v1_set_release_point(chain->sync_wrapper, image->wl_release,
-                                             point >> 32, point);
-   wl_surface_attach(chain->surface_wrapper, image->buffer, 0, 0);
-   if (wl_surface_get_version(chain->surface_wrapper) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
-      const VkRect2D *damage = &present->damage;
-      wl_surface_damage_buffer(chain->surface_wrapper, damage->offset.x, damage->offset.y,
-                               damage->extent.width, damage->extent.height);
-   } else {
-      wl_surface_damage(chain->surface_wrapper, 0, 0, INT32_MAX, INT32_MAX);
-   }
-   wl_surface_commit(chain->surface_wrapper);
-   image->release_point = point;
-   if (wl_display_flush(chain->surface->base.display) < 0 && errno != EAGAIN)
-      return VK_ERROR_SURFACE_LOST_KHR;
-   return VK_SUCCESS;
 }
 
 static void
@@ -919,43 +939,47 @@ present_thread(void *data)
    struct pie_chain *chain = data;
    struct pie_surface *surface = chain->surface;
    struct wsi_swapchain *base = &chain->base;
+   uint64_t failed = 0, deadline = 0;
    pthread_mutex_lock(&surface->lock);
-   while (chain_status(chain) == VK_SUCCESS) {
+   while (chain->count || chain_status(chain) == VK_SUCCESS) {
       if (!chain->count) {
          pthread_cond_wait(&chain->work, &surface->lock);
          continue;
       }
 
       const struct pie_present *present = &chain->presents[chain->head];
+      struct vk_sync *acquire = image_sync(chain->images[present->index].acquire);
       pthread_mutex_unlock(&surface->lock);
       VkResult result = base->wsi->WaitForFences(base->device, 1, &present->fence,
                                                  VK_TRUE, 10000000);
-      if (result == VK_SUCCESS)
-         result = wait_for_frame(chain);
       pthread_mutex_lock(&surface->lock);
-      if (chain_status(chain) != VK_SUCCESS)
-         break;
-      if (result == VK_TIMEOUT)
-         continue;
-      if (result == VK_SUCCESS)
-         result = commit_present(chain, present);
-      if (result != VK_SUCCESS) {
-         chain->status = result;
-         if (result == VK_ERROR_SURFACE_LOST_KHR)
-            surface->lost = true;
-         break;
+      if (result == VK_TIMEOUT) {
+         if (chain_status(chain) == VK_SUCCESS)
+            continue;
+         const uint64_t now = os_time_get_nano();
+         if (!deadline)
+            deadline = now + 1000000000;
+         if (chain->status == VK_ERROR_DEVICE_LOST || pie_drm_device_error() ||
+             vk_device_is_lost_no_report(base->base.device))
+            result = VK_ERROR_DEVICE_LOST;
+         else if (now < deadline)
+            continue;
       }
+      if (result == VK_SUCCESS)
+         result = vk_sync_signal(base->base.device, acquire, present->point);
+      else
+         pie_vk_sync_fail(acquire, present->point);
+      if (result != VK_SUCCESS && !failed)
+         failed = present->id;
+      if (result != VK_SUCCESS && result != VK_TIMEOUT && chain->status == VK_SUCCESS)
+         chain->status = VK_ERROR_DEVICE_LOST;
       pop_present(chain);
    }
-
    VkResult status = chain->status;
-   uint64_t id = chain->count ? chain->presents[chain->head].id : 0;
-   while (chain->count)
-      pop_present(chain);
    pthread_mutex_unlock(&surface->lock);
    if (status == VK_ERROR_DEVICE_LOST)
       vk_device_set_lost(base->base.device, "PIE presentation failed for ID %llu",
-                         (unsigned long long)id);
+                         (unsigned long long)failed);
    return NULL;
 }
 
