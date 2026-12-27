@@ -9,12 +9,11 @@
  */
 
 #include "compiler/libcl/libcl.h"
-#include "genxml/gen_macros.h"
-#include "lib/pan_encoder.h"
 #include "poly/cl/tessellator.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
 #include "draw_helper.h"
+#include "pre_rast_job.h"
 #include "tessellation.h"
 
 #if PAN_ARCH < 9
@@ -82,16 +81,21 @@ tess_write_draw(
    global struct poly_tess_params *p,
    global struct libpan_draw_helper_index_min_max_result *index_range,
    uint32_t indices, uint32_t first_index, uint32_t first_vertex,
-   uint32_t vertices)
+   uint32_t vertices, uint32_t nr_draws, uint32_t first_draw,
+   uint32_t end_draw)
 {
-   global struct poly_indirect_draw *draw =
+   global struct poly_indirect_draw *draws =
       (global struct poly_indirect_draw *)p->out_draws;
 
-   draw->index_count = indices;
-   draw->instance_count = indices ? 1 : 0;
-   draw->first_index = first_index;
-   draw->zeros[0] = 0;
-   draw->zeros[1] = 0;
+   for (uint32_t i = 0; i < nr_draws; i++) {
+      const bool drawn = indices && i >= first_draw && i < end_draw;
+
+      draws[i].index_count = drawn ? indices : 0;
+      draws[i].instance_count = drawn ? 1 : 0;
+      draws[i].first_index = first_index;
+      draws[i].zeros[0] = 0;
+      draws[i].zeros[1] = 0;
+   }
 
    index_range->min = indices ? first_vertex : 1;
    index_range->max = indices ? first_vertex + vertices - 1 : 0;
@@ -111,6 +115,8 @@ panlib_prefix_sum_tess(
    global struct poly_heap *heap = p->heap;
    uint32_t nr_patches = p->nr_patches;
    ulong indices = 0, vertices = 0;
+
+   heap->bottom = 0;
 
    for (uint32_t i = 0; i < nr_patches; i++) {
       indices += counts[i];
@@ -136,34 +142,7 @@ panlib_prefix_sum_tess(
       p->patch_coord_buffer = 0;
    }
 
-   tess_write_draw(p, index_range, indices, first_index, 0, vertices);
-}
-
-static void
-tess_pack_job(global uint8_t *job, uint32_t num_x, uint32_t num_y,
-              uint32_t size_x)
-{
-   if (!job)
-      return;
-
-   global struct mali_job_header_packed *header =
-      (global struct mali_job_header_packed *)job;
-
-   pan_unpack(header, JOB_HEADER, unpacked)
-      ;
-
-   pan_pack(header, JOB_HEADER, cfg) {
-      memcpy(&cfg, &unpacked, sizeof(cfg));
-      cfg.type = num_x && num_y ? MALI_JOB_TYPE_COMPUTE : MALI_JOB_TYPE_NULL;
-   }
-
-   if (num_x && num_y) {
-      pan_pack_work_groups_compute(
-         (global struct mali_invocation_packed *)(job + pan_section_offset(
-                                                           COMPUTE_JOB,
-                                                           INVOCATION)),
-         num_x, num_y, 1, size_x, 1, 1, false, false);
-   }
+   tess_write_draw(p, index_range, indices, first_index, 0, vertices, 1, 0, 1);
 }
 
 /* Heap memory of a pass */
@@ -182,7 +161,7 @@ tess_pass_fits(global struct panlib_tess_loop *loop, ulong indices,
                ulong vertices)
 {
    return vertices <= loop->max_vertices &&
-          tess_pass_size(loop, indices, vertices) <= loop->max_heap_B;
+          tess_pass_size(loop, indices, vertices) <= loop->part.max_heap_B;
 }
 
 /*
@@ -223,10 +202,10 @@ panlib_tess_setup(constant uint32_t *cmd, global struct poly_tess_params *p,
       }
    }
 
-   loop->more = loop->next_instance < draw_instances;
+   loop->part.more = loop->next_instance < draw_instances;
 
    /* The command buffer can be submitted again */
-   if (!loop->more) {
+   if (!loop->part.more) {
       loop->next_patch = 0;
       loop->next_instance = 0;
    }
@@ -279,11 +258,14 @@ panlib_tess_setup(constant uint32_t *cmd, global struct poly_tess_params *p,
    if (targets->base_instance)
       *targets->base_instance = index_size_B ? cmd[4] : cmd[3];
 
-   tess_pack_job(targets->vs_job, DIV_ROUND_UP(vertices, TESS_WG_SIZE),
-                 instances, TESS_WG_SIZE);
-   tess_pack_job(targets->tcs_job, patches, instances, p->output_patch_size);
-   tess_pack_job(targets->count_job,
-                 DIV_ROUND_UP(unrolled_patches, TESS_WG_SIZE), 1, TESS_WG_SIZE);
+   panlib_pack_compute_job(targets->vs_job,
+                           DIV_ROUND_UP(vertices, TESS_WG_SIZE), instances,
+                           TESS_WG_SIZE);
+   panlib_pack_compute_job(targets->tcs_job, patches, instances,
+                           p->output_patch_size);
+   panlib_pack_compute_job(targets->count_job,
+                           DIV_ROUND_UP(unrolled_patches, TESS_WG_SIZE), 1,
+                           TESS_WG_SIZE);
 }
 
 /*
@@ -323,19 +305,21 @@ panlib_tess_plan(global struct poly_tess_params *p,
       max_indices = max(max_indices, pass_indices);
    }
 
-   loop->passes = indices ? passes : 0;
-   loop->pass_B = min(heap_B, (ulong)UINT32_MAX);
-   loop->pass_indices = max_indices;
-   loop->patch_B = min(patch_B, (ulong)UINT32_MAX);
-   loop->nr_patches = nr_patches;
+   loop->part.passes =
+      indices ? passes * DIV_ROUND_UP(loop->layers, loop->pass_layers) : 0;
+   loop->part.pass_B = min(heap_B, (ulong)UINT32_MAX);
+   loop->part.pass_min_B = min(patch_B, (ulong)UINT32_MAX);
+   loop->part.pass_indices = max_indices;
    loop->pass_first = 0;
    loop->pass_end = 0;
+   loop->pass_layer = 0;
 }
 
 /*
  * Set up the next pass over patches that panlib_tess_plan() has counted:
  * allocate the index buffer and the domain points, and write the indexed draw,
- * its index range and the size of the tessellator job.
+ * its index range and the size of the tessellator job. If a geometry shader
+ * follows, the evaluation shader is a compute job with memory of the pass.
  */
 KERNEL(1)
 panlib_tess_pass(
@@ -343,7 +327,12 @@ panlib_tess_pass(
    global struct libpan_draw_helper_index_min_max_result *index_range,
    constant struct panlib_tess_targets *targets)
 {
-   uint32_t first = loop->pass_end, end = first;
+   const uint32_t first_layer = loop->pass_layer;
+   const uint32_t end_layer =
+      min(first_layer + loop->pass_layers, loop->layers);
+
+   /* The next layers of the same patches, or the next patches */
+   uint32_t first = first_layer ? loop->pass_first : loop->pass_end, end = first;
    uint32_t first_index = first ? p->counts[first - 1] : 0;
    uint32_t first_vertex = first ? p->vertex_counts[first - 1] : 0;
    uint32_t indices = 0, vertices = 0;
@@ -353,7 +342,8 @@ panlib_tess_pass(
       uint32_t next_vertices = p->vertex_counts[end] - first_vertex;
 
       if (!tess_pass_fits(loop, next_indices, next_vertices) ||
-          tess_pass_size(loop, next_indices, next_vertices) >= loop->heap.size)
+          tess_pass_size(loop, next_indices, next_vertices) >=
+             loop->part.heap.size)
          break;
 
       indices = next_indices;
@@ -363,7 +353,11 @@ panlib_tess_pass(
 
    loop->pass_first = first;
    loop->pass_end = end;
-   loop->heap.bottom = 0;
+   loop->pass_layer = end_layer < loop->layers ? end_layer : 0;
+   loop->part.pass_more =
+      end == first ? PANLIB_PASS_STUCK
+                   : end < p->nr_patches || end_layer < loop->layers;
+   loop->part.heap.bottom = 0;
 
    uint64_t index_addr = 0;
 
@@ -372,9 +366,9 @@ panlib_tess_pass(
 
    if (indices) {
       global uchar *index_mem = poly_heap_alloc(
-         &loop->heap, indices * sizeof(uint32_t), TESS_HEAP_ALIGN);
+         &loop->part.heap, indices * sizeof(uint32_t), TESS_HEAP_ALIGN);
       global uchar *point_mem = poly_heap_alloc(
-         &loop->heap, vertices * sizeof(struct poly_tess_point),
+         &loop->part.heap, vertices * sizeof(struct poly_tess_point),
          TESS_HEAP_ALIGN);
 
       index_addr = (uintptr_t)index_mem;
@@ -385,14 +379,35 @@ panlib_tess_pass(
          (global struct poly_tess_point *)point_mem - first_vertex;
    }
 
-   /* The draw has no index buffer address, because the memory of a pass can move.
-    * GPU addresses have 32 bits here.
+   if (targets->tes_params) {
+      global struct panlib_sw_vs_params *vp = targets->tes_params;
+
+      if (indices) {
+         const uint32_t stride_B = util_bitcount64(vp->poly.outputs) * 16;
+
+         vp->poly.output_buffer = (uintptr_t)poly_heap_alloc(
+            &loop->part.heap, (vertices * stride_B) + PANLIB_TESS_TES_EXTRA_B,
+            TESS_HEAP_ALIGN);
+      }
+
+      poly_vertex_params_set_draw(&vp->poly, vertices, 1);
+      vp->first_vertex = first_vertex;
+      panlib_pack_compute_job(
+         targets->tes_job,
+         indices ? DIV_ROUND_UP(vertices, TESS_WG_SIZE) : 0, 1, TESS_WG_SIZE);
+   }
+
+   /* The draw has no index buffer address, because the memory of a pass can
+    * move. GPU addresses have 32 bits here.
     */
    tess_write_draw(p, index_range, indices, index_addr / sizeof(uint32_t),
-                   first_vertex, vertices);
-   tess_pack_job(targets->emit_job,
-                 indices ? DIV_ROUND_UP(end - first, TESS_WG_SIZE) : 0, 1,
-                 TESS_WG_SIZE);
+                   first_vertex, vertices,
+                   loop->pass_layers < loop->layers ? loop->layers : 1,
+                   loop->pass_layers < loop->layers ? first_layer : 0,
+                   loop->pass_layers < loop->layers ? end_layer : 1);
+   panlib_pack_compute_job(
+      targets->emit_job, indices ? DIV_ROUND_UP(end - first, TESS_WG_SIZE) : 0,
+      1, TESS_WG_SIZE);
 }
 
 #endif

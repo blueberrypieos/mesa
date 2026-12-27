@@ -23,3 +23,6 @@
 0023-panvk-viewports.patch
 0024-panvk-vertex-position.patch
 0025-panvk-empty-index-range.patch
+0026-poly-geometry-inputs.patch
+0027-panvk-cube-attachments.patch
+0028-panvk-geometry.patch

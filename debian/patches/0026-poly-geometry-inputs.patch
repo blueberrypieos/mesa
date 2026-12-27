@@ -1,0 +1,148 @@
+Description: Let drivers lower geometry shaders with parts of libpoly
+ Export the loop over the invocations and the numbering of the input
+ vertices. Accept 64-bit outputs of the shader before a geometry shader.
+ Set the alignment of the stored vertices.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/poly/nir/poly_nir.h
++++ b/src/poly/nir/poly_nir.h
+@@ -2,6 +2,7 @@
+  * Copyright 2023 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-24: Export the invocation loop and input topology of geometry shaders. */
+ /* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #pragma once
+@@ -53,6 +54,17 @@ bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
+                        struct nir_shader **gs_copy, struct nir_shader **pre_gs,
+                        struct poly_gs_info *info);
+ 
++/* Turn the invocations of a geometry shader into a loop */
++bool poly_nir_lower_gs_invocations(struct nir_shader *gs);
++
++/* Vertex of the draw for a vertex of the primitive that a geometry shader
++ * reads. nr is the number of primitives. The primitive ID, the topology and the
++ * provoking vertex are system values.
++ */
++nir_def *poly_nir_vertex_id_for_topology_class(struct nir_builder *b,
++                                               nir_def *vert, nir_def *nr,
++                                               enum mesa_prim cls);
++
+ bool poly_nir_lower_tcs(struct nir_shader *tcs,
+                         bool can_ignore_shader_out_barriers);
+ 
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -4,6 +4,7 @@
+  * Copyright 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-24: Export the invocation loop and input topology, accept 64-bit vertex outputs and set the alignment of vertices. */
+ 
+ #include "poly/nir/poly_nir.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -294,12 +295,12 @@ load_instance_id(nir_builder *b)
+  * is invoked for each index, and the geometry shader applies the topology. This
+  * helper applies the topology.
+  */
+-static nir_def *
+-vertex_id_for_topology_class(nir_builder *b, nir_def *vert, enum mesa_prim cls)
++nir_def *
++poly_nir_vertex_id_for_topology_class(nir_builder *b, nir_def *vert,
++                                      nir_def *nr, enum mesa_prim cls)
+ {
+    nir_def *prim = nir_load_primitive_id(b);
+    nir_def *flatshade_first = nir_ieq_imm(b, nir_load_provoking_last(b), 0);
+-   nir_def *nr = load_geometry_param(b, grid[0]);
+    nir_def *topology = nir_load_input_topology_poly(b);
+ 
+    switch (cls) {
+@@ -352,7 +353,9 @@ poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
+ 
+    addr = nir_iadd_imm(b, addr, 4 * nir_intrinsic_component(intr));
+    return nir_load_global_constant(b, intr->def.num_components,
+-                                   intr->def.bit_size, addr, .align_mul = 4);
++                                   intr->def.bit_size, addr, .align_mul = 16,
++                                   .align_offset =
++                                      4 * nir_intrinsic_component(intr));
+ }
+ 
+ static bool
+@@ -365,8 +368,9 @@ lower_gs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *_)
+ 
+    /* Calculate the vertex ID we're pulling, based on the topology class */
+    nir_def *vert_in_prim = intr->src[0].ssa;
+-   nir_def *vertex = vertex_id_for_topology_class(
+-      b, vert_in_prim, b->shader->info.gs.input_primitive);
++   nir_def *vertex = poly_nir_vertex_id_for_topology_class(
++      b, vert_in_prim, load_geometry_param(b, grid[0]),
++      b->shader->info.gs.input_primitive);
+ 
+    nir_def *verts = load_vertex_param(b, grid[0]);
+    nir_def *unrolled =
+@@ -1069,6 +1073,25 @@ lower_gs_instancing(nir_shader *gs)
+                               nir_metadata_control_flow, index);
+ }
+ 
++/* If geometry shader instancing is used, lower it away before linking
++ * anything. Otherwise, smash the invocation ID to zero.
++ */
++bool
++poly_nir_lower_gs_invocations(nir_shader *gs)
++{
++   if (gs->info.gs.invocations != 1) {
++      lower_gs_instancing(gs);
++      return true;
++   }
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++
++   return nir_shader_intrinsics_pass(gs, rewrite_invocation_id,
++                                     nir_metadata_control_flow,
++                                     nir_imm_int(&b, 0));
++}
++
+ static unsigned
+ calculate_max_indices(enum mesa_prim prim, unsigned verts)
+ {
+@@ -1243,19 +1266,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    nir_shader_intrinsics_pass(gs, collect_components, nir_metadata_all,
+                               component_counts);
+ 
+-   /* If geometry shader instancing is used, lower it away before linking
+-    * anything. Otherwise, smash the invocation ID to zero.
+-    */
+-   if (gs->info.gs.invocations != 1) {
+-      lower_gs_instancing(gs);
+-   } else {
+-      nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+-      nir_builder b = nir_builder_at(nir_before_impl(impl));
+-
+-      nir_shader_intrinsics_pass(gs, rewrite_invocation_id,
+-                                 nir_metadata_control_flow, nir_imm_int(&b, 0));
+-   }
+-
++   NIR_PASS(_, gs, poly_nir_lower_gs_invocations);
+    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,
+             nir_metadata_control_flow, NULL);
+ 
+@@ -1487,11 +1498,13 @@ lower_vs_before_gs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+       b, vp, nir_imm_int64(b, b->shader->info.outputs_written), linear_id,
+       location);
+ 
+-   assert(nir_src_bit_size(intr->src[0]) <= 32);
++   assert(nir_src_bit_size(intr->src[0]) <= 64);
+    addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
+ 
+    nir_store_global(b, intr->src[0].ssa, addr,
+-                    .write_mask = nir_intrinsic_write_mask(intr));
++                    .write_mask = nir_intrinsic_write_mask(intr),
++                    .align_mul = 16,
++                    .align_offset = 4 * nir_intrinsic_component(intr));
+    return true;
+ }
+ 

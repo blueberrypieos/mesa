@@ -387,3 +387,55 @@ panvk_per_arch(nir_lower_tes)(nir_shader *nir, struct panvk_tess_info *info)
    NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
+
+/* Invocation x runs a vertex of the current pass. The tessellator numbers the
+ * vertices over all passes.
+ */
+static bool
+lower_sw_tes_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *id;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_vertex_id:
+      id = nir_iadd(
+         b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0),
+         load_vertex_param(b,
+                           offsetof(struct panvk_sw_vs_params, first_vertex)));
+      break;
+   case nir_intrinsic_load_instance_id:
+      id = nir_imm_int(b, 0);
+      break;
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, id);
+   return true;
+}
+
+void
+panvk_per_arch(nir_lower_sw_tes)(nir_shader *nir, struct panvk_tess_info *info)
+{
+   get_modes(nir, info);
+
+   NIR_PASS(_, nir, nir_lower_io_to_scalar,
+            nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+   if (!info->mode)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_dynamic_tess_coord,
+               nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, poly_nir_lower_tes_dense, true);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   info->per_vertex_outputs = nir->info.outputs_written;
+
+   NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_tes_id,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+   NIR_PASS(_, nir, nir_opt_cse);
+
+   skip_extra_vertices(nir);
+   make_compute_shader(nir, PANVK_SW_VS_LOCAL_SIZE);
+}

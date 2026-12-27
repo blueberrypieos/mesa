@@ -1,3 +1,18 @@
+mesa (26.3.2+ds2-2) blueberry-pie-os; urgency=medium
+
+  * Enable geometry shaders in PanVK on Mali Bifrost v7. Set
+    pan_enable_geometry=false to turn them off.
+  * Enable VK_EXT_transform_feedback and VK_EXT_primitives_generated_query
+    in PanVK together with geometry shaders.
+  * Let vertex and tessellation evaluation shaders select the layer in PanVK
+    together with geometry shaders.
+  * Draw topologies with adjacency in PanVK without a geometry shader.
+  * Load every face of a cube attachment in PanVK.
+  * Use one block of scratch memory for all batches of a command buffer on
+    Mali Bifrost.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 05:01:01 +0000
+
 mesa (26.3.2+ds2-1) blueberry-pie-os; urgency=medium
 
   * Enable tessellation shaders in PanVK on Mali Bifrost v7. Set

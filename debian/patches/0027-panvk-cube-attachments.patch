@@ -1,0 +1,28 @@
+Description: Load cube attachments as 2D arrays in PanVK
+ Every layer of the attachment is loaded from its own face.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-23: Load cube attachments as 2D arrays. */
+ 
+ #include "panvk_cmd_frame_shaders.h"
+ 
+@@ -365,6 +366,11 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+       struct pan_image_view pview = *iview;
++
++      /* The load shaders read a layer of a 2D array */
++      if (pview.dim == MALI_TEXTURE_DIMENSION_CUBE)
++         pview.dim = MALI_TEXTURE_DIMENSION_2D;
++
+       if (loc == FRAG_RESULT_DEPTH)
+          pview.format = util_format_get_depth_only(pview.format);
+       else if (loc == FRAG_RESULT_STENCIL)

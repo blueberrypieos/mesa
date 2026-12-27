@@ -3957,6 +3957,17 @@ License: MIT-Next-Paragraph
 
 Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
  debian/src/broadcom/v3d_nir_viewport_order.c
+ debian/src/panfrost/jm_feedback.cl
+ debian/src/panfrost/jm_feedback.h
+ debian/src/panfrost/jm_geometry.cl
+ debian/src/panfrost/jm_geometry.h
+ debian/src/panfrost/panvk_cmd_feedback.h
+ debian/src/panfrost/panvk_cmd_pre_rast.h
+ debian/src/panfrost/panvk_vX_cmd_feedback.c
+ debian/src/panfrost/panvk_vX_cmd_gs.c
+ debian/src/panfrost/panvk_vX_nir_lower_gs.c
+ debian/src/panfrost/pre_rast.h
+ debian/src/panfrost/pre_rast_job.h
  debian/src/panfrost/tessellation.h
  debian/src/pie/iosurface.xml
  debian/src/pie/meson.build
@@ -3981,7 +3992,8 @@ Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
 Copyright: 2026 The Blueberry Pie OS Authors
 License: MIT
 
-Files: debian/src/panfrost/panvk_vX_cmd_tess.c
+Files: debian/src/panfrost/panvk_vX_cmd_pre_rast.c
+ debian/src/panfrost/panvk_vX_cmd_tess.c
 Copyright: 2026 The Blueberry Pie OS Authors
  2024 Collabora Ltd.
  2026 LunarG, Inc.
@@ -4250,6 +4262,34 @@ License: MIT
 
 Files: debian/patches/0025-panvk-empty-index-range.patch
 Copyright: 2025 Collabora Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0026-poly-geometry-inputs.patch
+Copyright: 2023 Alyssa Rosenzweig
+ 2023 Valve Corporation
+ 2015 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0027-panvk-cube-attachments.patch
+Copyright: 2021 Collabora Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0028-panvk-geometry.patch
+Copyright: 2024 Collabora
+ 2024 Collabora Ltd.
+ 2025 Arm Ltd.
+ 2021 Collabora Ltd.
+ 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2026 NXP
+ 2024 Collabora Ltd. and Red Hat Inc.
+ 2017 Intel Corporation
+ 2024 Arm Ltd.
+ 2019-2026 Google LLC
  2026 The Blueberry Pie OS Authors
 License: MIT
 
