@@ -1,0 +1,360 @@
+Description: Support VK_EXT_shader_object in PanVK on Bifrost v7
+ Use the robustness of the device and the default attachment count for
+ shader objects.
+ Take vertex strides from the dynamic state and save the bound stages
+ around internal draws.
+ Pass the view index to every draw of a multiview pass.
+ Reset the mapping of input attachments when rendering starts.
+ Skip draws that have no vertex shader.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Use the dynamic strides and accept draws of shader objects. */
+ /* Modified 2026-12-22: Fix images in vertex shaders. */
+ /* Modified 2026-12-22: Draw tessellated patches and use the first layer by default. */
+ /* Modified 2026-12-21: Link the shaders again when the vertex shader changes. */
+@@ -40,6 +41,7 @@
+ #include "pan_props.h"
+ #include "pan_shader.h"
+ 
++#include "vk_common_entrypoints.h"
+ #include "vk_format.h"
+ #include "vk_meta.h"
+ #include "vk_pipeline_layout.h"
+@@ -587,7 +589,7 @@ static void
+ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
+                        const struct vk_vertex_attribute_state *attrib_info,
+                        const struct vk_vertex_binding_state *buf_info,
+-                       const struct panvk_attrib_buf *buf,
++                       uint32_t stride, const struct panvk_attrib_buf *buf,
+                        struct mali_attribute_packed *desc,
+                        struct libpan_draw_helper_attrib_info *helper_attrib_info)
+ {
+@@ -605,11 +607,11 @@ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
+       /* In case of indirect draw, the descriptor will be patched at runtime */
+       if (helper_attrib_info != NULL) {
+          helper_attrib_info->base_offset = offset;
+-         helper_attrib_info->stride = per_instance ? buf_info->stride : 0;
++         helper_attrib_info->stride = per_instance ? stride : 0;
+       } else {
+          cfg.offset = offset;
+          if (per_instance && !draw->tess)
+-            cfg.offset += draw->info.instance.base * buf_info->stride;
++            cfg.offset += draw->info.instance.base * stride;
+       }
+    }
+ }
+@@ -688,6 +690,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+             attribs_infos ? &attribs_infos[i] : NULL;
+          panvk_draw_emit_attrib(draw, &vi->attributes[i],
+                                 &vi->bindings[buf_idx],
++                                dyns->vi_binding_strides[buf_idx],
+                                 &cmdbuf->state.gfx.vb.bufs[buf_idx],
+                                 &attrib_descs[i], helper_attrib_info);
+       } else {
+@@ -1398,6 +1401,8 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
+       return result;
+ 
+    draw->info.layer_id = layer;
++   cmdbuf->state.gfx.sysvals.view_index =
++      cmdbuf->state.gfx.render.view_mask ? layer : 0;
+    if (draw->info.layer_id > 0) {
+       cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
+       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+@@ -1473,7 +1478,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+    VkResult result;
+ 
+    /* If there's no vertex shader, we can skip the draw. */
+-   if (!panvk_priv_mem_check_alloc(vs->rsd))
++   if (!vs || !panvk_priv_mem_check_alloc(vs->rsd))
+       return;
+ 
+    /* Needs to be done before get_fs() is called because it depends on
+@@ -1543,7 +1548,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+    VkResult result;
+ 
+    /* If there's no vertex shader, we can skip the draw. */
+-   if (!panvk_priv_mem_check_alloc(vs->rsd))
++   if (!vs || !panvk_priv_mem_check_alloc(vs->rsd))
+       return;
+ 
+    /* Needs to be done before get_fs() is called because it depends on
+@@ -1807,7 +1812,8 @@ panvk_cmd_draw_tess(struct panvk_cmd_buffer *cmdbuf,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+ 
+    /* If there's no evaluation shader, we can skip the draw. */
+-   if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->rsd))
++   if (!cmdbuf->state.gfx.vs.shader || !cmdbuf->state.gfx.tcs.shader ||
++       !panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->rsd))
+       return;
+ 
+    /* The size of the varyings decides how the draw is split */
+@@ -1886,7 +1892,7 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   if (instanceCount == 0 || vertexCount == 0)
++   if (!cmdbuf->state.gfx.vs.shader || instanceCount == 0 || vertexCount == 0)
+       return;
+ 
+    /* gl_BaseVertexARB is a signed integer, and it should expose the value of
+@@ -2081,8 +2087,22 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+ 
+       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+       cmdbuf->state.gfx.render.fb.needs_load = !resuming;
++
++      const VkRenderingAttachmentLocationInfoKHR att_loc_info = {
++         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
++         .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
++      };
++      vk_cmd_set_rendering_attachment_locations(&cmdbuf->vk, &att_loc_info);
+    }
+ 
++   const VkRenderingInputAttachmentIndexInfoKHR input_info = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,
++      .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
++   };
++   cmdbuf->vk.dynamic_graphics_state.ial.color_attachment_count =
++      input_info.colorAttachmentCount;
++   vk_common_CmdSetRenderingInputAttachmentIndicesKHR(commandBuffer, &input_info);
++
+    if (!cmdbuf->cur_batch)
+       panvk_per_arch(cmd_open_batch)(cmdbuf);
+ }
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Save the bound stages of shader objects. */
+ /* Modified 2026-12-22: Save the tessellation stages. */
+ 
+ #ifndef PANVK_CMD_META_H
+@@ -31,6 +32,7 @@ struct panvk_cmd_meta_compute_save_ctx {
+       bool dirty;
+    } push_set0;
+    struct panvk_push_constant_state push_constants;
++   VkShaderStageFlags pipeline_shader_stages;
+    bool cond_render_enabled;
+    bool cond_render_inherited;
+ };
+@@ -45,6 +47,7 @@ struct panvk_cmd_meta_graphics_save_ctx {
+       bool dirty;
+    } push_set0;
+    struct panvk_push_constant_state push_constants;
++   VkShaderStageFlags pipeline_shader_stages;
+    struct panvk_attrib_buf vb0;
+ 
+    struct {
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-23: Pass the view index and handle an unbound vertex shader. */
+ /* Modified 2026-12-22: Add software vertex shaders, tessellation state and the patch number. */
+ 
+ #ifndef PANVK_SHADER_H
+@@ -186,6 +187,7 @@ struct panvk_graphics_sysvals {
+ 
+    /* Whether the patch number comes in PANVK_VARYING_SLOT_PATCH_ID */
+    uint32_t has_patch_id;
++   uint32_t view_index;
+ 
+    struct {
+       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
+@@ -576,7 +578,9 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
+ static inline const struct panvk_shader_variant *
+ panvk_hw_vs_variant(const struct panvk_shader *shader)
+ {
+-   assert(shader);
++   if (!shader)
++      return NULL;
++
+    assert(shader->vk.stage == MESA_SHADER_VERTEX);
+    return &shader->variants[PANVK_VS_VARIANT_HW];
+ }
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2025 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Save the bound stages of shader objects. */
+ /* Modified 2026-12-22: Save the tessellation stages. */
+ 
+ #include "panvk_buffer.h"
+@@ -95,6 +96,7 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
++   save_ctx->pipeline_shader_stages = cmdbuf->vk.pipeline_shader_stages;
+    save_ctx->cs.shader = cmdbuf->state.compute.shader;
+    save_ctx->cs.desc = cmdbuf->state.compute.cs.desc;
+ #if PAN_ARCH >= 10
+@@ -138,6 +140,7 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    cmdbuf->state.push_constants = save_ctx->push_constants;
++   cmdbuf->vk.pipeline_shader_stages = save_ctx->pipeline_shader_stages;
+    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+ 
+    cmdbuf->state.compute.shader = save_ctx->cs.shader;
+@@ -170,6 +173,7 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    save_ctx->push_constants = cmdbuf->state.push_constants;
++   save_ctx->pipeline_shader_stages = cmdbuf->vk.pipeline_shader_stages;
+    save_ctx->fs.shader = cmdbuf->state.gfx.fs.shader;
+    save_ctx->fs.desc = cmdbuf->state.gfx.fs.desc;
+    save_ctx->vs.shader = cmdbuf->state.gfx.vs.shader;
+@@ -239,6 +243,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+    cmdbuf->state.push_constants = save_ctx->push_constants;
++   cmdbuf->vk.pipeline_shader_stages = save_ctx->pipeline_shader_stages;
+    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+    gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+    gfx_state_set_dirty(cmdbuf, TES_PUSH_UNIFORMS);
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Advertise shader objects on Bifrost v7. */
+ /* Modified 2026-12-22: Advertise tessellation and optional vertex stores on Bifrost. */
+ /* Modified 2026-12-19: Hide the incremental present extension on PIE. */
+ /* Modified 2026-12-18: Advertise IOSurface imports and gate placed mapping. */
+@@ -245,6 +246,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
+       .EXT_shader_module_identifier = true,
++      .EXT_shader_object = PAN_ARCH == 7,
+       .EXT_shader_replicated_composites = true,
+       .EXT_shader_stencil_export = true,
+       .EXT_shader_subgroup_ballot = true,
+@@ -722,6 +724,9 @@ panvk_per_arch(get_physical_device_features)(
+       /* VK_EXT_shader_module_identifier */
+       .shaderModuleIdentifier = true,
+ 
++      /* VK_EXT_shader_object */
++      .shaderObject = PAN_ARCH == 7,
++
+       /* VK_EXT_shader_replicated_composites */
+       .shaderReplicatedComposites = true,
+ 
+@@ -1334,9 +1339,6 @@ panvk_per_arch(get_physical_device_properties)(
+       .robustUniformBufferAccessSizeAlignment = 16,
+ 
+       /* VK_EXT_shader_object */
+-      /* We do not currently support VK_EXT_shader_object but this is used
+-       * internally by vk_shader
+-       */
+       .shaderBinaryVersion = 0,
+ 
+       /* VK_KHR_maintenance7 */
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Accept shaders compiled without pipeline state. */
+ /* Modified 2026-12-22: Compile tessellation shaders and pass the patch number to fragment shaders. */
+ 
+ #include "genxml/gen_macros.h"
+@@ -108,14 +109,14 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       val = load_sysval(b, graphics, bit_size, layer_id);
+       break;
+    case nir_intrinsic_load_view_index:
+-      if (!ctx->state || ctx->state->mv->view_mask == 0)
++      if (ctx->state && ctx->state->mv && !ctx->state->mv->view_mask)
+          val = nir_imm_zero(b, 1, 32);
+       else
+-         val = load_sysval(b, graphics, bit_size, layer_id);
++         val = load_sysval(b, graphics, bit_size, view_index);
+       break;
+ #else
+    case nir_intrinsic_load_view_index:
+-      if (ctx->state->mv->view_mask == 0) {
++      if (!ctx->state || ctx->state->mv->view_mask == 0) {
+          val = nir_imm_zero(b, 1, 32);
+          break;
+       } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+@@ -2685,7 +2686,7 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
+       }
+       break;
+    default:
+-      assert(!"Unsupported stage");
++      assert(shader == NULL);
+       break;
+    }
+ }
+--- a/src/vulkan/runtime/vk_shader.c
++++ b/src/vulkan/runtime/vk_shader.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Use the device robustness and reset the attachment count. */
+ 
+ #include "vk_shader.h"
+ 
+@@ -648,7 +649,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
+          } else {
+             struct vk_sampler_state_array embedded_samplers = {0};
+             nir_shader *nir = vk_shader_to_nir(device, vk_info,
+-                                               &vk_robustness_disabled,
++                                               &device->robustness_state,
+                                                &embedded_samplers);
+             if (nir == NULL) {
+                result = vk_errorf(device, VK_ERROR_UNKNOWN,
+@@ -659,7 +660,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
+             struct vk_shader_compile_info info;
+             struct set_layouts set_layouts;
+             vk_shader_compile_info_init(&info, &set_layouts,
+-                                        vk_info, &vk_robustness_disabled,
++                                        vk_info, &device->robustness_state,
+                                         &embedded_samplers, nir);
+ 
+             struct vk_shader *shader;
+@@ -702,7 +703,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
+          const VkShaderCreateInfoEXT *vk_info = &pCreateInfos[linked[l].idx];
+ 
+          nir_shader *nir = vk_shader_to_nir(device, vk_info,
+-                                            &vk_robustness_disabled,
++                                            &device->robustness_state,
+                                             &embedded_samplers[l]);
+          if (nir == NULL) {
+             result = vk_errorf(device, VK_ERROR_UNKNOWN,
+@@ -711,7 +712,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
+          }
+ 
+          vk_shader_compile_info_init(&infos[l], &set_layouts[l],
+-                                     vk_info, &vk_robustness_disabled,
++                                     vk_info, &device->robustness_state,
+                                      &embedded_samplers[l], nir);
+       }
+ 
+@@ -776,8 +777,10 @@ vk_common_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
+    }
+ 
+    vk_cmd_unbind_pipelines_for_stages(cmd_buffer, vk_stages);
+-   if (vk_stages & ~VK_SHADER_STAGE_COMPUTE_BIT)
++   if (vk_stages & ~VK_SHADER_STAGE_COMPUTE_BIT) {
+       vk_cmd_set_rp_attachments(cmd_buffer, ~0);
++      vk_cmd_set_cb_attachment_count(cmd_buffer, MESA_VK_MAX_COLOR_ATTACHMENTS);
++   }
+ 
+    ops->cmd_bind_shaders(cmd_buffer, stageCount, stages, shaders);
+ }

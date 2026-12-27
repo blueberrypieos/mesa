@@ -698,9 +698,22 @@ Files-Included:
  src/panfrost/vulkan/panvk_vX_shader.c
  src/panfrost/vulkan/panvk_wsi.c
  src/panfrost/vulkan/panvk_wsi.h
+ src/poly/cl/geometry.cl
+ src/poly/cl/meson.build
  src/poly/cl/restart.h
+ src/poly/cl/tessellation.cl
+ src/poly/cl/tessellator.h
  src/poly/geometry.h
+ src/poly/meson.build
+ src/poly/nir/meson.build
+ src/poly/nir/poly_nir.h
+ src/poly/nir/poly_nir_lower_gs.c
+ src/poly/nir/poly_nir_lower_sysvals.c
+ src/poly/nir/poly_nir_lower_tess.c
+ src/poly/nir/poly_nir_lower_vs.c
+ src/poly/nir/poly_nir_passthrough_gs.c
  src/poly/prim.h
+ src/poly/tessellator.h
  src/tool/meson.build
  src/util/00-mesa-defaults.conf
  src/util/anon_file.c
@@ -2171,9 +2184,77 @@ Copyright: 2023 Alyssa Rosenzweig
 License: MIT
 
 Files: src/poly/prim.h
+ src/poly/cl/geometry.cl
 Copyright: 2023 Alyssa Rosenzweig
  2023 Valve Corporation
  2025 Collabora Ltd.
+License: MIT
+
+Files: src/panfrost/compiler/bifrost/bi_swizzles.c.py
+ src/panfrost/compiler/bifrost/bi_swizzles.h
+ src/panfrost/libpan/draw_helper.cl
+ src/panfrost/libpan/draw_helper.h
+ src/panfrost/vulkan/panvk_host_copy.c
+ src/poly/meson.build
+ src/poly/nir/meson.build
+Copyright: 2025 Collabora Ltd.
+License: MIT
+
+Files: src/compiler/libcl/libcl_vk.h
+ src/compiler/nir/nir_fixup_is_exported.c
+ src/compiler/nir/nir_lower_calls_to_builtins.c
+ src/compiler/nir/nir_lower_scratch_to_var.c
+ src/compiler/nir/nir_opt_call.c
+ src/compiler/nir/nir_opt_clip_cull_const.c
+ src/compiler/nir/nir_opt_licm.c
+ src/compiler/nir/nir_precompiled.h
+ src/panfrost/compiler/bifrost/bi_reindex_ssa.c
+ src/poly/tessellator.h
+ src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
+ src/vulkan/runtime/vk_nir_lower_descriptor_heaps.h
+Copyright: 2024 Valve Corporation
+License: MIT
+
+Files: src/poly/cl/meson.build
+Copyright: 2024 Valve Corporation
+ 2025 Collabora Ltd.
+License: MIT
+
+Files: src/poly/cl/tessellation.cl
+ src/poly/nir/poly_nir.h
+ src/poly/nir/poly_nir_lower_tess.c
+Copyright: 2023 Alyssa Rosenzweig
+License: MIT
+
+Files: src/compiler/clc/meson.build
+ src/poly/cl/tessellator.h
+Copyright: Microsoft Corporation
+License: MIT
+
+Files: src/poly/nir/poly_nir_lower_gs.c
+Copyright: 2023 Alyssa Rosenzweig
+ 2023 Valve Corporation
+ 2015 Intel Corporation
+License: MIT
+
+Files: src/compiler/nir/nir_lower_image_atomics_to_global.c
+ src/compiler/nir/nir_lower_tess_coord_z.c
+ src/compiler/nir/nir_opt_loop.c
+ src/compiler/nir/nir_opt_mqsad.c
+ src/compiler/nir/nir_trivialize_registers.c
+ src/panfrost/compiler/midgard/midgard_nir_type_csel.c
+ src/panfrost/compiler/midgard/midgard_opt_prop.c
+ src/poly/nir/poly_nir_lower_sysvals.c
+ src/poly/nir/poly_nir_lower_vs.c
+ src/util/u_dynarray.c
+ src/vulkan/runtime/vk_blend.h
+Copyright: 2023 Valve Corporation
+License: MIT
+
+Files: src/poly/nir/poly_nir_passthrough_gs.c
+Copyright: 2024 Valve Corporation
+ 2024 Alyssa Rosenzweig
+ 2022 Collabora Ltd.
 License: MIT
 
 Files: src/poly/cl/restart.h
@@ -2242,18 +2323,6 @@ License: MIT
 
 Files: src/compiler/nir/nir_lower_frag_coord_to_pixel_coord.c
 Copyright: 2023 Valve Corpoation
-License: MIT
-
-Files: src/compiler/nir/nir_lower_image_atomics_to_global.c
- src/compiler/nir/nir_lower_tess_coord_z.c
- src/compiler/nir/nir_opt_loop.c
- src/compiler/nir/nir_opt_mqsad.c
- src/compiler/nir/nir_trivialize_registers.c
- src/panfrost/compiler/midgard/midgard_nir_type_csel.c
- src/panfrost/compiler/midgard/midgard_opt_prop.c
- src/util/u_dynarray.c
- src/vulkan/runtime/vk_blend.h
-Copyright: 2023 Valve Corporation
 License: MIT
 
 Files: src/panfrost/lib/pan_afbc.c
@@ -2367,20 +2436,6 @@ Files: src/compiler/nir/nir_opt_frag_coord_to_pixel_coord.c
 Copyright: 2024 Valve Corpoation
 License: MIT
 
-Files: src/compiler/libcl/libcl_vk.h
- src/compiler/nir/nir_fixup_is_exported.c
- src/compiler/nir/nir_lower_calls_to_builtins.c
- src/compiler/nir/nir_lower_scratch_to_var.c
- src/compiler/nir/nir_opt_call.c
- src/compiler/nir/nir_opt_clip_cull_const.c
- src/compiler/nir/nir_opt_licm.c
- src/compiler/nir/nir_precompiled.h
- src/panfrost/compiler/bifrost/bi_reindex_ssa.c
- src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
- src/vulkan/runtime/vk_nir_lower_descriptor_heaps.h
-Copyright: 2024 Valve Corporation
-License: MIT
-
 Files: src/panfrost/compiler/pan_nir_lower_var_special.c
 Copyright: 2024,2026 Collabora Ltd.
 License: MIT
@@ -2401,14 +2456,6 @@ License: MIT
 
 Files: src/vulkan/util/vk_internal_exts.h
 Copyright: 2025 Collabora Ltd
-License: MIT
-
-Files: src/panfrost/compiler/bifrost/bi_swizzles.c.py
- src/panfrost/compiler/bifrost/bi_swizzles.h
- src/panfrost/libpan/draw_helper.cl
- src/panfrost/libpan/draw_helper.h
- src/panfrost/vulkan/panvk_host_copy.c
-Copyright: 2025 Collabora Ltd.
 License: MIT
 
 Files: src/panfrost/genxml/v12.xml
@@ -2549,10 +2596,6 @@ Files: src/compiler/nir/nir_opt_fp_math_ctrl.c
  src/vulkan/runtime/vk_frame_pacer.c
  src/vulkan/runtime/vk_frame_pacer.h
 Copyright: 2026 Valve Corporation
-License: MIT
-
-Files: src/compiler/clc/meson.build
-Copyright: Microsoft Corporation
 License: MIT
 
 Files: src/util/u_cpu_detect.c
@@ -3914,6 +3957,7 @@ License: MIT-Next-Paragraph
 
 Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
  debian/src/broadcom/v3d_nir_viewport_order.c
+ debian/src/panfrost/tessellation.h
  debian/src/pie/iosurface.xml
  debian/src/pie/meson.build
  debian/src/pie/pie_drm.c
@@ -3935,6 +3979,28 @@ Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
  debian/src/pie/vulkan/vulkan_pie.h
  debian/src/tests/iosurface.c
 Copyright: 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/src/panfrost/panvk_vX_cmd_tess.c
+Copyright: 2026 The Blueberry Pie OS Authors
+ 2024 Collabora Ltd.
+ 2026 LunarG, Inc.
+ 2026 Google LLC
+License: MIT
+
+Files: debian/src/panfrost/panvk_vX_nir_lower_tess.c
+Copyright: 2026 The Blueberry Pie OS Authors
+ 2021-2026 Collabora Ltd.
+ 2023 Valve Corporation
+License: MIT
+
+Files: debian/src/panfrost/tessellation.cl
+Copyright: 2026 The Blueberry Pie OS Authors
+ 2026 LunarG, Inc.
+ 2026 Google LLC
+ 2024 Collabora Ltd.
+ 2023 Alyssa Rosenzweig
+ 2023 Valve Corporation
 License: MIT
 
 Files: debian/src/pie/libdrm/xf86drm.h
@@ -4110,6 +4176,80 @@ Copyright: 2026 NXP
  2016 Red Hat.
  2016 Bas Nieuwenhuizen
  2015 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0020-panvk-tessellation.patch
+Copyright: 2017-2020 Intel Corporation
+ 2018 Valve Corporation
+ 2016 Broadcom
+ 2020 Intel Corporation
+ 2023 Alyssa Rosenzweig
+ 2024 Collabora Ltd
+ 2020,2026 Collabora Ltd.
+ 2022 Alyssa Rosenzweig
+ 2025 Arm Ltd.
+ 2024 Collabora
+ 2021 Collabora Ltd.
+ 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2024 Collabora Ltd.
+ 2026 NXP
+ 2017 Intel Corporation
+ 2024 Arm Ltd.
+ 2019-2026 Google LLC
+ Microsoft Corporation
+ 2023 Valve Corporation
+ 2024 Valve Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0021-panvk-vertex-images-and-input-attachments.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2024 Collabora Ltd.
+ 2025 Collabora Ltd.
+ 2026 NXP
+ 2024 Arm Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0022-panvk-shader-object.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2024 Collabora Ltd.
+ 2026 NXP
+ 2021 Collabora Ltd.
+ 2025 Arm Ltd.
+ 2019-2026 Google LLC
+ 2024 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0023-panvk-viewports.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2024 Collabora Ltd.
+ 2026 NXP
+ 2024 Arm Ltd.
+ 2021 Collabora Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0024-panvk-vertex-position.patch
+Copyright: 2015 Intel Corporation
+ 2019-2026 Google LLC
+ 2021 Collabora Ltd.
+ 2025 Arm Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0025-panvk-empty-index-range.patch
+Copyright: 2025 Collabora Ltd.
  2026 The Blueberry Pie OS Authors
 License: MIT
 

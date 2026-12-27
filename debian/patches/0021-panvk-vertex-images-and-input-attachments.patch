@@ -1,0 +1,144 @@
+Description: Fix vertex shader images, input attachments and empty draws on Bifrost
+ Use the right buffer index for the images of a vertex shader and copy
+ them for every draw.
+ Read depth and stencil input attachments from the tile only if they
+ are bound. Update the input attachment table when rendering starts.
+ Skip indirect draws of no vertices.
+ Accept indexed and indirect draws with no vertex buffers. End the draw if
+ its attributes cannot be allocated.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-25
+---
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -2,6 +2,7 @@
+  * Copyright 2025 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-23: Skip indirect draws of no vertices. */
+ 
+ #include "compiler/libcl/libcl.h"
+ #include "compiler/libcl/libcl_vk.h"
+@@ -393,7 +394,8 @@ static void
+ panlib_patch_draw(struct panlib_draw_info *draw)
+ {
+    /* First of all, we need to ensure each jobs have the proper header */
+-   bool is_null_job = draw->vertex_range == 0 || draw->instance.count == 0;
++   bool is_null_job = draw->vertex_range == 0 || draw->vertex.count == 0 ||
++                      draw->instance.count == 0;
+ 
+    if (draw->idvs_job != NULL) {
+       panlib_patch_job_type_header(
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Fix images in vertex shaders. */
+ /* Modified 2026-12-22: Draw tessellated patches and use the first layer by default. */
+ /* Modified 2026-12-21: Link the shaders again when the vertex shader changes. */
+ 
+@@ -657,7 +658,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+          cmdbuf, desc,
+          num_vs_attribs * sizeof(struct libpan_draw_helper_attrib_info), 8);
+ 
+-      if (!bufs_infos_storage.gpu ||
++      if ((num_vbs && !bufs_infos_storage.gpu) ||
+           (num_vs_attribs && !attribs_infos_storage.gpu))
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+@@ -713,16 +714,20 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
+-static void
++static VkResult
+ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
+                               struct panvk_draw_data *draw)
+ {
+-   panvk_draw_prepare_vs_attribs(cmdbuf, draw);
++   VkResult result = panvk_draw_prepare_vs_attribs(cmdbuf, draw);
++   if (result != VK_SUCCESS)
++      return result;
++
+    draw->vs.attributes = cmdbuf->state.gfx.vs.attribs;
+    draw->vs.attribute_bufs = cmdbuf->state.gfx.vs.attrib_bufs;
+    draw->indirect_info.attribs = cmdbuf->state.gfx.vs.indirect_attribs_infos;
+    draw->indirect_info.attrib_bufs =
+       cmdbuf->state.gfx.vs.indirect_attrib_bufs_infos;
++   return VK_SUCCESS;
+ }
+ 
+ static void
+@@ -1143,7 +1148,7 @@ panvk_draw_prepare_vs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+ 
+    VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
+       cmdbuf, vs_desc_info, &cmdbuf->state.gfx.desc_state, vs_desc_state,
+-      num_vbs * pan_size(ATTRIBUTE_BUFFER) * 2, &ptr);
++      num_vbs * 2, &ptr);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -1315,9 +1320,15 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+    /* This allocates and initializes the image table, which we need before we
+     * can copy descriptors.
+     */
+-   panvk_draw_prepare_attributes(cmdbuf, draw);
++   result = panvk_draw_prepare_attributes(cmdbuf, draw);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
++   /* The image table is part of the vertex attributes, which are new for every
++    * draw.
++    */
++   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
++       vs_desc_info->others.count[PANVK_BIFROST_DESC_TABLE_IMG]) {
+       result = panvk_draw_prepare_vs_copy_desc_job(cmdbuf, draw);
+       if (result != VK_SUCCESS)
+          return result;
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2024 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Fix the input attachment table. */
+ /* Modified 2026-12-22: Add tessellation state. */
+ 
+ #include "panvk_buffer.h"
+@@ -817,7 +818,9 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+       iam[ia_idx].conversion = conv.opaque[0];
+    }
+ 
+-   if (ial->depth_att != MESA_VK_ATTACHMENT_UNUSED) {
++   if (ial->depth_att != MESA_VK_ATTACHMENT_UNUSED &&
++       (cmdbuf->state.gfx.render.bound_attachments &
++        MESA_VK_RP_ATTACHMENT_DEPTH_BIT)) {
+       uint32_t ia_idx =
+          ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : ial->depth_att + 1;
+ 
+@@ -840,7 +843,9 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+ #endif
+    }
+ 
+-   if (ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED) {
++   if (ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED &&
++       (cmdbuf->state.gfx.render.bound_attachments &
++        MESA_VK_RP_ATTACHMENT_STENCIL_BIT)) {
+       uint32_t ia_idx =
+          ial->stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : ial->stencil_att + 1;
+ 
+@@ -963,7 +968,9 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ 
+    }
+ 
+-   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
++   /* The table depends on the attachments too */
++   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
++       gfx_state_dirty(cmdbuf, RENDER_STATE))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+ 
+    const struct panvk_shader_variant *vs = get_vs_variant(cmdbuf);

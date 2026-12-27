@@ -17,3 +17,9 @@
 0017-v3dv-modifier-plane-count.patch
 0018-panvk-plane-layout-error.patch
 0019-v3dv-compressed-uploads.patch
+0020-panvk-tessellation.patch
+0021-panvk-vertex-images-and-input-attachments.patch
+0022-panvk-shader-object.patch
+0023-panvk-viewports.patch
+0024-panvk-vertex-position.patch
+0025-panvk-empty-index-range.patch

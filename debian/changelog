@@ -1,3 +1,26 @@
+mesa (26.3.2+ds2-1) blueberry-pie-os; urgency=medium
+
+  * Enable tessellation shaders in PanVK on Mali Bifrost v7. Set
+    pan_enable_tessellation=false to turn them off.
+  * Enable VK_EXT_shader_object and up to 16 viewports in PanVK on
+    Bifrost v7.
+  * Set pan_enable_bifrost_vertex_stores=true to turn on
+    vertexPipelineStoresAndAtomics on Bifrost v7. A vertex shader can then
+    write for vertices that no primitive uses.
+  * Fix images in vertex shaders and depth and stencil input attachments
+    on Bifrost.
+  * Skip indirect draws of no vertices on Bifrost.
+  * Skip indexed draws whose indices all restart in PanVK on Bifrost. With
+    16-bit indices they hung the GPU.
+  * Keep the device on Bifrost when a vertex or tessellation evaluation
+    shader writes no position.
+  * Draw to layer zero on Bifrost when the last vertex stage selects no
+    layer and multiview is off.
+  * Report resolve shaders on Bifrost that cannot be allocated.
+  * Break piegpu-core before 7. Tessellation needs its Mali heap fix.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 01:09:04 +0000
+
 mesa (26.3.2+ds1-7) blueberry-pie-os; urgency=medium
 
   * Send each frame to the compositor within vkQueuePresentKHR.

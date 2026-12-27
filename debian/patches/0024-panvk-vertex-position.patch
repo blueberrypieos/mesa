@@ -1,0 +1,76 @@
+Description: Give vertex stages a position on Bifrost in PanVK if it is missing
+ The tiler reads the position of every vertex. A vertex shader that writes
+ a point size but no position gave it a null pointer, and the device was
+ lost. The same goes for an evaluation shader in point mode.
+ On Bifrost a vertex or evaluation shader that writes no position now
+ writes one outside of the clip volume. A draw with an empty evaluation
+ shader runs the vertex and control shader too.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-25
+---
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-24: Give vertex and evaluation shaders on Bifrost a position. */
+ /* Modified 2026-12-22: Accept shaders compiled without pipeline state. */
+ /* Modified 2026-12-22: Compile tessellation shaders and pass the patch number to fragment shaders. */
+ 
+@@ -306,6 +307,34 @@ lower_layer_writes(nir_shader *nir)
+                                        nir_metadata_control_flow,
+                                        temp_layer_var);
+ }
++
++/* The tiler reads the position of every vertex. A shader that writes none gets
++ * one outside of the clip volume, which drops the primitives. This includes an
++ * empty shader, so that its draw runs the stages before it.
++ */
++static bool
++add_missing_position(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++
++   nir_shader_gather_info(nir, impl);
++   if (nir->info.outputs_written & VARYING_BIT_POS)
++      return false;
++
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++
++   nir_store_output(&b, nir_imm_vec4(&b, INFINITY, INFINITY, INFINITY, 1.0f),
++                    nir_imm_int(&b, 0), .write_mask = 0xf,
++                    .src_type = nir_type_float32,
++                    .io_semantics = {
++                       .location = VARYING_SLOT_POS,
++                       .num_slots = 1,
++                    });
++   nir_progress(true, impl, nir_metadata_control_flow);
++   NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   return true;
++}
+ #endif
+ 
+ #if PAN_ARCH >= 10
+@@ -1539,6 +1568,11 @@ panvk_compile_shader(struct panvk_device *dev,
+          /* This somehow folds the location for multi-slot nir_load/nir_store */
+          NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
++#if PAN_ARCH < 9
++         if (v == PANVK_VS_VARIANT_HW)
++            NIR_PASS(_, nir, add_missing_position);
++#endif
++
+          struct pan_varying_layout varying_layout;
+          if (v == PANVK_VS_VARIANT_HW) {
+             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
+@@ -1715,6 +1749,7 @@ panvk_compile_shader(struct panvk_device *dev,
+          if (write_patch_id)
+             panvk_per_arch(nir_write_patch_id)(nir);
+          panvk_per_arch(nir_lower_tes)(nir, &shader->tess);
++         NIR_PASS(_, nir, add_missing_position);
+          pan_nir_lower_mediump_io(nir);
+          NIR_PASS(_, nir, nir_opt_constant_folding);
+ 

@@ -1,0 +1,30 @@
+Description: Skip indexed draws whose indices all restart in PanVK on Bifrost
+ The search for the smallest and largest index finds none in such a draw.
+ With 16-bit or 8-bit indices the draw then ran the vertex shader for four
+ billion vertices and hung the GPU.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -2,6 +2,7 @@
+  * Copyright 2025 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-24: Skip indexed draws whose indices all restart. */
+ /* Modified 2026-12-23: Skip indirect draws of no vertices. */
+ 
+ #include "compiler/libcl/libcl.h"
+@@ -538,7 +539,10 @@ panlib_draw_indexed_indirect_helper(
+    const int32_t vertex_offset = cmd->vertexOffset;
+    const uint32_t min_vertex = index_min_max_res->min;
+    const uint32_t max_vertex = index_min_max_res->max;
+-   const uint32_t vertex_range = max_vertex - min_vertex + 1;
++
++   /* The minimum is above the maximum if all indices restart */
++   const uint32_t vertex_range =
++      min_vertex <= max_vertex ? max_vertex - min_vertex + 1 : 0;
+ 
+    struct panlib_draw_info draw = {
+       .idvs_job = idvs_job,

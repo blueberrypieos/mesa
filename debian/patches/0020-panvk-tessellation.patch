@@ -1,0 +1,3837 @@
+Description: Support tessellation shaders in PanVK on Bifrost v7
+ Run the vertex and control shaders as compute jobs. Tessellate with
+ libpoly in compute jobs and draw the result with the evaluation shader
+ as the hardware vertex shader.
+ Add a dense vertex numbering to libpoly.
+ Draw large and indirect draws in parts and passes. The memory of a pass
+ is at most a sixteenth of the RAM and 128 MiB. Try smaller passes
+ if memory runs low. Report a device loss if one patch cannot be allocated.
+ Give fragment shaders the patch number as primitive ID.
+ Draw to layer zero when the last vertex stage selects no layer and
+ multiview is off.
+ Make every hardware vertex job wait for its descriptor copy or its
+ indirect draw helper.
+ Resolve at the end of a render pass even if its last batch is empty.
+ Report an error if a resolve shader cannot be allocated.
+ .
+ The shader variants, stage binding, compute vertex lowering, poly
+ system values and state saved for internal draws follow Mesa MR 44118
+ by Faith Ekstrand, Olivia Lee and Mary Guillemard at Collabora.
+ .
+ Tessellation is on by default. Set pan_enable_tessellation=false to
+ turn it off. It needs piegpu-core 7.
+ .
+ vertexPipelineStoresAndAtomics is off by default. The hardware can run
+ a vertex shader for vertices that no primitive uses, so programs can
+ see extra writes. Set pan_enable_bifrost_vertex_stores=true to turn it
+ on.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/meson.build
++++ b/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017-2020 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Build libpoly for PanVK.
+ # Modified 2026-12-15: Build the PIE transport from debian/src.
+ # Modified 2026-12-13: Select the host helpers or the native drivers for PIE, and the PIE header search order.
+ 
+@@ -1070,7 +1071,7 @@ with_llvm = with_llvm \
+ 
+ with_poly = [
+   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
+-  with_kosmickrisp_vk,
++  with_kosmickrisp_vk, with_panfrost_vk,
+ ].contains(true)
+ 
+ dep_clc = null_dep
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -21,6 +21,7 @@
+  * IN THE SOFTWARE.
+  *
+  */
++/* Modified 2026-12-22: Add the libpoly parameter intrinsics. */
+ /* Modified 2026-12-22: Treat V3D viewport loads as uniform. */
+ 
+ #include "nir.h"
+@@ -236,6 +237,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+ 
+    /* Intrinsics which are always uniform */
+    case nir_intrinsic_load_preamble:
++   case nir_intrinsic_load_provoking_last:
+    case nir_intrinsic_load_push_constant_zink:
+    case nir_intrinsic_load_work_dim:
+    case nir_intrinsic_load_num_workgroups:
+@@ -404,6 +406,12 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_ttmp_register_amd:
+    case nir_intrinsic_load_scalar_arg_amd:
+    case nir_intrinsic_load_ro_sink_address_poly:
++   case nir_intrinsic_load_input_topology_poly:
++   case nir_intrinsic_load_vs_outputs_poly:
++   case nir_intrinsic_load_vertex_param_buffer_poly:
++   case nir_intrinsic_load_geometry_param_buffer_poly:
++   case nir_intrinsic_load_tess_param_buffer_poly:
++   case nir_intrinsic_load_stat_query_address_poly:
+    case nir_intrinsic_load_frame_arg_pan:
+    case nir_intrinsic_load_noperspective_varyings_pan:
+    case nir_intrinsic_load_multisampled_pan:
+@@ -834,6 +842,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_texc2_pan:
+    case nir_intrinsic_load_tex_pan:
+    case nir_intrinsic_lea_tex_pan:
++   case nir_intrinsic_ro_to_rw_poly:
+    case nir_intrinsic_atomic_counter_read:
+    case nir_intrinsic_atomic_counter_read_deref:
+    case nir_intrinsic_is_sparse_texels_resident:
+--- a/src/compiler/nir/nir_lower_io_to_scalar.c
++++ b/src/compiler/nir/nir_lower_io_to_scalar.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  * IN THE SOFTWARE.
+  */
++/* Modified 2026-12-22: Split 64-bit per-vertex values by their bit size. */
+ 
+ #include "nir.h"
+ #include "nir_builder.h"
+@@ -48,7 +49,7 @@ lower_load_input_to_scalar(nir_builder *b, nir_intrinsic_instr *intr)
+    nir_def *loads[NIR_MAX_VEC_COMPONENTS];
+ 
+    for (unsigned i = 0; i < intr->num_components; i++) {
+-      bool is_64bit = (nir_intrinsic_instr_dest_type(intr) & NIR_ALU_TYPE_SIZE_MASK) == 64;
++      bool is_64bit = intr->def.bit_size == 64;
+       unsigned newi = is_64bit ? i * 2 : i;
+       unsigned newc = nir_intrinsic_component(intr);
+       nir_intrinsic_instr *chan_intr =
+@@ -136,7 +137,7 @@ lower_store_output_to_scalar(nir_builder *b, nir_intrinsic_instr *intr)
+       if (!(nir_intrinsic_write_mask(intr) & (1 << i)))
+          continue;
+ 
+-      bool is_64bit = (nir_intrinsic_instr_src_type(intr, 0) & NIR_ALU_TYPE_SIZE_MASK) == 64;
++      bool is_64bit = nir_src_bit_size(intr->src[0]) == 64;
+       unsigned newi = is_64bit ? i * 2 : i;
+       unsigned newc = nir_intrinsic_component(intr);
+       unsigned new_component = (newc + newi) % 4;
+--- a/src/panfrost/clc/pan_compile.c
++++ b/src/panfrost/clc/pan_compile.c
+@@ -4,6 +4,7 @@
+  * Copyright 2020 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Use 64-bit derefs until explicit IO is lowered. */
+ 
+ #include "compiler/glsl_types.h"
+ #include "compiler/spirv/nir_spirv.h"
+@@ -375,6 +376,9 @@ main(int argc, const char **argv)
+             .fau.reserved = fau_reserved,
+          };
+ 
++         s->info.stage = MESA_SHADER_KERNEL;
++         s->info.cs.ptr_size = 64;
++
+          nir_link_shader_functions(s, nir);
+          NIR_PASS(_, s, nir_inline_functions);
+          nir_remove_non_entrypoints(s);
+@@ -425,6 +429,8 @@ main(int argc, const char **argv)
+                      nir_var_mem_shared | nir_var_mem_global,
+                   nir_address_format_62bit_generic);
+ 
++         s->info.stage = MESA_SHADER_COMPUTE;
++
+          optimize(s);
+ 
+          NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2025 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Allow attribute loads in compute shaders. */
+ 
+ #include "compiler/nir/nir_builder.h"
+ #include "panfrost/compiler/pan_compiler.h"
+@@ -1497,7 +1498,8 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       break;
+ 
+    case nir_intrinsic_load_attr_pan:
+-      assert(stage == MESA_SHADER_VERTEX);
++      assert(stage == MESA_SHADER_VERTEX ||
++             stage == MESA_SHADER_COMPUTE);
+       bi_emit_load_attr(b, instr);
+       break;
+ 
+--- a/src/panfrost/libpan/meson.build
++++ b/src/panfrost/libpan/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2024 Collabora
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Add the tessellation kernels.
+ # Modified 2026-12-13: Search the PIE build headers first for Panfrost shaders.
+ 
+ 
+@@ -8,6 +9,7 @@ libpan_shader_files = files(
+   'query_pool.cl',
+   'draw_helper.cl',
+   'indirect_dispatch.cl',
++  '../../../debian/src/panfrost/tessellation.cl',
+ )
+ 
+ idep_libpan_per_arch = {}
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Track the memory and the parts of tessellated draws. */
+ /* Modified 2026-12-20: Track the completion of each JM batch. */
+ 
+ #ifndef PANVK_CMD_BUFFER_H
+@@ -60,6 +61,24 @@ struct panvk_batch {
+    } tiler;
+    struct pan_tls_info tlsinfo;
+    unsigned wls_total_size;
++
++   /* Tessellated draws */
++   struct {
++      /* 'struct panlib_tess_loop' of the first batch of a draw that is done in
++       * parts. The next batch in the list is its second one.
++       */
++      struct panvk_priv_mem loop;
++
++      /* What small draws can use of the heap and of the tiler heap. The heap is
++       * reset before the first one.
++       */
++      unsigned reset_job;
++      uint64_t heap_B;
++      uint64_t tiler_B;
++   } tess;
++
++   /* Run the fragment job even if there is no draw */
++   bool force_frag;
+ #ifdef HAVE_PIE_GPU
+    uint32_t done;
+ #endif
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-24: Reset the heap in every batch and report a failed resolve shader. */
+ /* Modified 2026-12-20: Release JM batch sync objects and recording state. */
+ 
+ #include "genxml/gen_macros.h"
+@@ -76,6 +77,8 @@ panvk_free_batch(struct panvk_cmd_buffer *cmdbuf, struct panvk_batch *batch)
+       pan_kmod_sync_destroy(dev->kmod.dev, batch->done);
+    }
+ #endif
++   if (panvk_priv_mem_check_alloc(batch->tess.loop))
++      panvk_pool_free_mem(&batch->tess.loop);
+    util_dynarray_fini(&batch->jobs);
+    util_dynarray_fini(&batch->event_ops);
+    vk_free(&cmdbuf->vk.pool->alloc, batch);
+@@ -157,7 +160,7 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+       GENX(pan_emit_tls)(&batch->tlsinfo, batch->tls.cpu);
+ 
+    if (batch->fb.desc.cpu &&
+-       (cmdbuf->cur_batch->vtc_jc.first_tiler ||
++       (cmdbuf->cur_batch->vtc_jc.first_tiler || batch->force_frag ||
+         cmdbuf->state.gfx.render.fb.needs_store)) {
+       panvk_per_arch(cmd_select_tile_size)(cmdbuf);
+ 
+@@ -187,8 +190,11 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+       VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+          cmdbuf, &render->fb.layout, fbd_info.load,
+          render->fb.needs_store ? &render->fb.resolve : NULL, &fs);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmdbuf->vk, result);
++         cmdbuf->cur_batch = NULL;
+          return;
++      }
+ 
+       uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+       assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
+@@ -356,6 +362,10 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    cmdbuf->cur_batch->jobs = UTIL_DYNARRAY_INIT;
+    cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
++
++   /* A batch only starts after the previous one is done with the heap */
++   cmdbuf->state.uses_poly_heap = false;
++
+    assert(cmdbuf->cur_batch);
+    return cmdbuf->cur_batch;
+ }
+@@ -367,8 +377,8 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+ 
+-   /* The first time poly_heap is used in a primary command buffer, we need to
+-    * reset the heap bottom position. */
++   /* The first time poly_heap is used in a batch, we need to reset the heap
++    * bottom position. */
+    if (cmdbuf->state.uses_poly_heap ||
+        cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+       *job_id = 0;
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Draw tessellated patches and use the first layer by default. */
+ /* Modified 2026-12-21: Link the shaders again when the vertex shader changes. */
+ 
+ #include "genxml/gen_macros.h"
+@@ -44,6 +45,10 @@
+ 
+ struct panvk_draw_data {
+    struct panvk_draw_info info;
++
++   /* With tessellation, info describes the draw of the tessellated patches */
++   struct panvk_tess_draw *tess;
++
+    unsigned vertex_range;
+    unsigned padded_vertex_count;
+    struct mali_invocation_packed invocation;
+@@ -90,6 +95,13 @@ is_indirect_draw(const struct panvk_draw_data *draw)
+           draw->info.index.index_size != 0;
+ }
+ 
++static uint64_t *
++hw_vs_push_uniforms(struct panvk_cmd_buffer *cmdbuf)
++{
++   return cmdbuf->state.gfx.tes.shader ? &cmdbuf->state.gfx.tes.push_uniforms
++                                       : &cmdbuf->state.gfx.vs.push_uniforms;
++}
++
+ static bool
+ has_depth_att(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -226,6 +238,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+                 dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
+                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_ONE_ENABLE) ||
++                gfx_state_dirty(cmdbuf, TES) ||
+                 gfx_state_dirty(cmdbuf, FS) || gfx_state_dirty(cmdbuf, OQ) ||
+                 gfx_state_dirty(cmdbuf, RENDER_STATE);
+ 
+@@ -238,7 +251,6 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_rasterization_state *rs = &dyns->rs;
+    const struct vk_depth_stencil_state *ds = &dyns->ds;
+-   const struct vk_input_assembly_state *ia = &dyns->ia;
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(get_fs(cmdbuf));
+    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
+@@ -249,8 +261,8 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+    bool writes_s = writes_stencil(cmdbuf);
+ 
+    bool msaa = dyns->ms.rasterization_samples > 1;
+-   if ((ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+-        ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
++   if ((draw->info.prim == MESA_PRIM_LINES ||
++        draw->info.prim == MESA_PRIM_LINE_STRIP) &&
+        rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) {
+       /* we need to disable MSAA when rendering bresenham lines.
+        *
+@@ -412,8 +424,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
+                             struct panvk_draw_data *draw)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_link *link = &cmdbuf->state.gfx.link;
+    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
+       cmdbuf, PANVK_VARY_BUF_MAX + 1, ATTRIBUTE_BUFFER);
+@@ -421,11 +432,9 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    struct mali_attribute_buffer_packed *buf_descs = bufs.cpu;
+-   const struct vk_input_assembly_state *ia =
+-      &cmdbuf->vk.dynamic_graphics_state.ia;
+    bool writes_point_size =
+       vs->info.vs.writes_point_size &&
+-      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++      draw->info.prim == MESA_PRIM_POINTS;
+    uint64_t psiz_buf = 0;
+ 
+    for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; i++) {
+@@ -465,8 +474,8 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
+ 
+    if (writes_point_size)
+       draw->psiz = psiz_buf;
+-   else if (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+-            ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
++   else if (draw->info.prim == MESA_PRIM_LINES ||
++            draw->info.prim == MESA_PRIM_LINE_STRIP)
+       draw->line_width = cmdbuf->vk.dynamic_graphics_state.rs.line.width;
+    else
+       draw->line_width = 1.0f;
+@@ -491,6 +500,18 @@ panvk_draw_emit_attrib_buf(
+    bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+    struct mali_attribute_buffer_packed *buf_ext = &desc[1];
+ 
++   /* The software vertex shader computes the element itself */
++   if (draw->tess) {
++      pan_pack(desc, ATTRIBUTE_BUFFER, cfg) {
++         cfg.type = MALI_ATTRIBUTE_TYPE_1D;
++         cfg.stride = stride;
++         cfg.pointer = addr;
++         cfg.size = size;
++      }
++      memset(buf_ext, 0, pan_size(ATTRIBUTE_BUFFER));
++      return;
++   }
++
+    /* In case of indirect draw, the descriptor will be patched at runtime */
+    if (helper_buf_info != NULL) {
+       pan_pack(desc, ATTRIBUTE_BUFFER, cfg) {
+@@ -586,7 +607,7 @@ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
+          helper_attrib_info->stride = per_instance ? buf_info->stride : 0;
+       } else {
+          cfg.offset = offset;
+-         if (per_instance)
++         if (per_instance && !draw->tess)
+             cfg.offset += draw->info.instance.base * buf_info->stride;
+       }
+    }
+@@ -602,8 +623,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+                               struct panvk_draw_data *draw)
+ {
+    const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+-   const struct panvk_shader_variant *vs_variant =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs_variant = get_vs_variant(cmdbuf);
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+    const struct vk_vertex_input_state *vi = dyns->vi;
+@@ -629,7 +649,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+    struct libpan_draw_helper_attrib_buf_info *bufs_infos = NULL;
+    struct libpan_draw_helper_attrib_info *attribs_infos = NULL;
+ 
+-   if (is_indirect_draw(draw)) {
++   if (is_indirect_draw(draw) && !draw->tess) {
+       struct pan_ptr bufs_infos_storage = panvk_cmd_alloc_dev_mem(
+          cmdbuf, desc,
+          num_vbs * sizeof(struct libpan_draw_helper_attrib_buf_info), 8);
+@@ -786,15 +806,17 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
+                       const struct panvk_draw_data *draw,
+                       struct mali_draw_packed *dcd)
+ {
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_desc_state *vs_desc_state =
+-      &cmdbuf->state.gfx.vs.desc;
++      draw->tess ? &cmdbuf->state.gfx.tes.desc : &cmdbuf->state.gfx.vs.desc;
+ 
+    pan_pack(dcd, DRAW, cfg) {
+       cfg.state = panvk_priv_mem_dev_addr(vs->rsd);
+-      cfg.attributes = draw->vs.attributes;
+-      cfg.attribute_buffers = draw->vs.attribute_bufs;
++      cfg.attributes = draw->tess ? vs_desc_state->img_attrib_table
++                                  : draw->vs.attributes;
++      cfg.attribute_buffers =
++         draw->tess ? vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_IMG]
++                    : draw->vs.attribute_bufs;
+       cfg.varyings = draw->vs.varyings;
+       cfg.varying_buffers = draw->varying_bufs;
+       cfg.thread_storage = draw->tls;
+@@ -807,7 +829,7 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+       cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
+-      cfg.push_uniforms = cmdbuf->state.gfx.vs.push_uniforms;
++      cfg.push_uniforms = *hw_vs_push_uniforms(cmdbuf);
+       cfg.textures = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+       cfg.samplers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+    }
+@@ -873,17 +895,15 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
+                            const struct panvk_draw_data *draw,
+                            struct mali_primitive_packed *prim)
+ {
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(get_fs(cmdbuf));
+    const struct vk_dynamic_graphics_state *dyns =
+       &cmdbuf->vk.dynamic_graphics_state;
+-   const struct vk_input_assembly_state *ia = &dyns->ia;
+    const struct vk_rasterization_state *rs = &dyns->rs;
+    bool writes_point_size =
+       vs->info.vs.writes_point_size &&
+-      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++      draw->info.prim == MESA_PRIM_POINTS;
+    bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
+    assert(!(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID));
+    bool fs_reads_primitive_id = fs ? fs->info.fs.reads_primitive_id : false;
+@@ -933,8 +953,7 @@ panvk_emit_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
+                                 const struct panvk_draw_data *draw,
+                                 struct mali_primitive_size_packed *primsz)
+ {
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const bool writes_point_size =
+       vs->info.vs.writes_point_size && draw->info.prim == MESA_PRIM_POINTS;
+ 
+@@ -960,7 +979,9 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
+    const bool non_polygon = reduced_prim != MESA_PRIM_TRIANGLES;
+ 
+    pan_pack(dcd, DRAW, cfg) {
+-      cfg.front_face_ccw = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
++      cfg.front_face_ccw =
++         (rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE) ^
++         (draw->tess && draw->tess->flip_front_face);
+       cfg.cull_front_face =
+          !non_polygon && (rs->cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
+       cfg.cull_back_face =
+@@ -1126,7 +1147,7 @@ panvk_draw_prepare_vs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (ptr.cpu) {
++   if (ptr.cpu && !draw->tess) {
+       util_dynarray_append(&batch->jobs, ptr.cpu);
+    }
+ 
+@@ -1150,7 +1171,7 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (ptr.cpu) {
++   if (ptr.cpu && !draw->tess) {
+       util_dynarray_append(&batch->jobs, ptr.cpu);
+    }
+ 
+@@ -1163,11 +1184,10 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
+ {
+    struct panvk_cmd_graphics_state *gfx = &cmd->state.gfx;
+ 
+-   if (!gfx_state_dirty(cmd, VS) && !gfx_state_dirty(cmd, FS))
++   if (!hw_vs_user_dirty(cmd) && !gfx_state_dirty(cmd, FS))
+       return VK_SUCCESS;
+ 
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmd->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmd);
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(get_fs(cmd));
+ 
+@@ -1185,8 +1205,7 @@ static VkResult
+ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ {
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
+    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+@@ -1198,15 +1217,16 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ 
+    /* There are only 16 bits in the descriptor for the job ID. Each job has a
+     * pilot shader dealing with descriptor copies, and we need one
+-    * <vertex,tiler> pair per draw.
++    * <vertex,tiler> pair per draw. Tessellation adds up to 12 jobs.
+     */
+-   if (batch->vtc_jc.job_index + (4 * cmdbuf->state.gfx.render.layer_count) >=
++   if (batch->vtc_jc.job_index + (4 * cmdbuf->state.gfx.render.layer_count) +
++          (draw->tess ? 12 : 0) >=
+        UINT16_MAX) {
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+    }
+ 
+-   if (gfx_state_dirty(cmdbuf, VS) || fs_user_dirty(cmdbuf)) {
++   if (hw_vs_user_dirty(cmdbuf) || fs_user_dirty(cmdbuf)) {
+       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
+       if (result != VK_SUCCESS)
+          return result;
+@@ -1267,7 +1287,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+    uint32_t used_set_mask =
+       vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
+ 
+-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
++   if (draw->tess)
++      used_set_mask |= cmdbuf->state.gfx.tcs.shader->desc_info.used_set_mask |
++                       cmdbuf->state.gfx.tes.shader->desc_info.used_set_mask;
++
++   if (gfx_state_dirty(cmdbuf, DESC_STATE) || vs_user_dirty(cmdbuf) ||
++       gfx_state_dirty(cmdbuf, TCS) ||
+        gfx_state_dirty(cmdbuf, FS)) {
+       result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
+                                                       used_set_mask);
+@@ -1319,6 +1344,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+       }
+    }
+ 
++   if (draw->tess) {
++      result = panvk_per_arch(cmd_prepare_tess_descs)(cmdbuf, draw->tess);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    draw->tls = batch->tls.gpu;
+    draw->fb = batch->fb.desc.gpu;
+ 
+@@ -1346,8 +1377,7 @@ static VkResult
+ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
+                    struct panvk_draw_data *draw, uint32_t layer)
+ {
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(get_fs(cmdbuf));
+    VkResult result;
+@@ -1367,7 +1397,7 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
+       cmdbuf, vs, &vs_push_uniforms, 1);
+    if (result != VK_SUCCESS)
+       return result;
+-   cmdbuf->state.gfx.vs.push_uniforms = vs_push_uniforms.gpu;
++   *hw_vs_push_uniforms(cmdbuf) = vs_push_uniforms.gpu;
+ 
+    if (fs) {
+       struct pan_ptr fs_push_uniforms;
+@@ -1406,10 +1436,29 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
+    return VK_SUCCESS;
+ }
+ 
++/* Number of views, or of layers. The draw is repeated for each of them. A shader
++ * that does not select a layer draws to the first one.
++ */
++static uint32_t
++draw_layer_count(const struct panvk_cmd_buffer *cmdbuf)
++{
++   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++
++   if (cmdbuf->state.gfx.tes.shader)
++      return 1;
++
++   if (render->view_mask)
++      return util_bitcount(render->view_mask);
++
++   return shader_uses_sysval(get_hw_vs(cmdbuf), graphics, layer_id)
++             ? render->layer_count
++             : 1;
++}
++
+ static void
+ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ {
+-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    VkResult result;
+ 
+    /* If there's no vertex shader, we can skip the draw. */
+@@ -1448,9 +1497,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ 
+    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
+-   uint32_t enabled_layer_count = view_mask
+-                                     ? util_bitcount(view_mask)
+-                                     : cmdbuf->state.gfx.render.layer_count;
++   uint32_t enabled_layer_count = draw_layer_count(cmdbuf);
+ 
+    for (uint32_t i = 0; i < enabled_layer_count; i++) {
+       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
+@@ -1460,11 +1507,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ 
+       if (vs->info.vs.idvs) {
+          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
+-                        false, 0, copy_desc_job_id, &draw->jobs.idvs, false);
++                        false, copy_desc_job_id, 0, &draw->jobs.idvs, false);
+       } else {
+          unsigned vjob_id =
+             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, false,
+-                           0, copy_desc_job_id, &draw->jobs.vertex, false);
++                           copy_desc_job_id, 0, &draw->jobs.vertex, false);
+ 
+          if (draw->jobs.tiler.gpu != 0) {
+             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
+@@ -1481,7 +1528,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+                         struct panvk_draw_data *draw)
+ {
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    VkResult result;
+ 
+    /* If there's no vertex shader, we can skip the draw. */
+@@ -1501,18 +1548,21 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+    const struct vk_vertex_input_state *vi =
+       cmdbuf->vk.dynamic_graphics_state.vi;
+ 
+-   unsigned init_heap_job_id;
+-   result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf, &init_heap_job_id);
+-   if (result != VK_SUCCESS)
+-      return;
++   unsigned init_heap_job_id = 0;
++
++   if (!draw->tess) {
++      result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf, &init_heap_job_id);
++      if (result != VK_SUCCESS)
++         return;
++   }
+ 
+    unsigned copy_desc_job_id =
+-      draw->jobs.vertex_copy_desc.gpu
++      draw->jobs.vertex_copy_desc.gpu && !draw->tess
+          ? pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false,
+                           0, 0, &draw->jobs.vertex_copy_desc, false)
+          : 0;
+ 
+-   if (draw->jobs.frag_copy_desc.gpu) {
++   if (draw->jobs.frag_copy_desc.gpu && !draw->tess) {
+       /* We don't need to add frag_copy_desc as a dependency because the
+        * tiler job doesn't execute the fragment shader, the fragment job
+        * will, and the tiler/fragment synchronization happens at the batch
+@@ -1523,14 +1573,21 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+ 
+    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
+-   uint32_t enabled_layer_count = view_mask
+-                                     ? util_bitcount(view_mask)
+-                                     : cmdbuf->state.gfx.render.layer_count;
++   uint32_t enabled_layer_count = draw_layer_count(cmdbuf);
+ 
+    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+    uint64_t index_min_max_res_ptr = 0;
+    uint32_t job_before_indirect_helper = copy_desc_job_id;
+-   if (draw->info.index.index_size) {
++   uint64_t heap = panvk_priv_mem_dev_addr(dev->poly_heap.state);
++   if (draw->tess) {
++      heap = draw->tess->heap;
++      index_min_max_res_ptr = draw->tess->index_range;
++      job_before_indirect_helper = panvk_per_arch(cmd_launch_tess)(
++         cmdbuf, draw->tess, draw->vs.attributes, draw->vs.attribute_bufs,
++         &draw->jobs.vertex_copy_desc, &draw->jobs.frag_copy_desc);
++      if (!job_before_indirect_helper)
++         return;
++   } else if (draw->info.index.index_size) {
+       index_min_max_res_ptr =
+          panvk_cmd_alloc_dev_mem(
+             cmdbuf, desc,
+@@ -1592,27 +1649,27 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+       assert(draw->info.indirect.buffer_dev_addr != 0 ||
+              draw->info.index.index_size);
+ 
+-      uint32_t attrib_bufs_valid = vi->bindings_valid;
+-      uint32_t attribs_valid = vi->attributes_valid;
++      uint32_t attrib_bufs_valid = draw->tess ? 0 : vi->bindings_valid;
++      uint32_t attribs_valid = draw->tess ? 0 : vi->attributes_valid;
+       uint64_t first_vertex_sysval = 0x8ull << 60;
+       uint64_t first_instance_sysval = 0x8ull << 60;
+       uint64_t raw_vertex_offset_sysval = 0x8ull << 60;
+       if (shader_uses_sysval(vs, graphics, vs.first_vertex)) {
+-         first_vertex_sysval = cmdbuf->state.gfx.vs.push_uniforms +
++         first_vertex_sysval = *hw_vs_push_uniforms(cmdbuf) +
+                                shader_remapped_sysval_offset(
+                                   vs, sysval_offset(graphics, vs.first_vertex));
+       }
+ 
+       if (shader_uses_sysval(vs, graphics, vs.base_instance)) {
+          first_instance_sysval =
+-            cmdbuf->state.gfx.vs.push_uniforms +
++            *hw_vs_push_uniforms(cmdbuf) +
+             shader_remapped_sysval_offset(
+                vs, sysval_offset(graphics, vs.base_instance));
+       }
+ 
+       if (shader_uses_sysval(vs, graphics, vs.raw_vertex_offset)) {
+          raw_vertex_offset_sysval =
+-            cmdbuf->state.gfx.vs.push_uniforms +
++            *hw_vs_push_uniforms(cmdbuf) +
+             shader_remapped_sysval_offset(
+                vs, sysval_offset(graphics, vs.raw_vertex_offset));
+       }
+@@ -1626,7 +1683,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+           draw->info.index.index_size) {
+          const struct panlib_draw_indexed_indirect_helper_args args = {
+             .cmd = draw->info.indirect.buffer_dev_addr,
+-            .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
++            .heap = heap,
+             .index_buffer_ptr = draw->info.index.buffer_dev_addr,
+             .index_min_max_res = index_min_max_res_ptr,
+             .index_size = draw->info.index.index_size,
+@@ -1679,11 +1736,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+ 
+       if (vs->info.vs.idvs) {
+          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
+-                        false, 0, prev_job, &draw->jobs.idvs, false);
++                        false, prev_job, 0, &draw->jobs.idvs, false);
+       } else {
+          unsigned vjob_id =
+-            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, true, 0,
+-                           prev_job, &draw->jobs.vertex, false);
++            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, true,
++                           prev_job, 0, &draw->jobs.vertex, false);
+ 
+          if (draw->jobs.tiler.gpu != 0) {
+             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
+@@ -1711,6 +1768,85 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
+    clear_dirty_after_draw(cmdbuf);
+ }
+ 
++/* Start a new batch in the render pass, so that the load operations are not
++ * part of it
++ */
++static VkResult
++split_render_pass(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++
++   if (render->fb.needs_load && render->bound_attachments) {
++      VkResult result = panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
++      if (result != VK_SUCCESS)
++         return result;
++
++      cmdbuf->cur_batch->force_frag = true;
++   }
++
++   panvk_per_arch(cmd_close_batch)(cmdbuf);
++   panvk_per_arch(cmd_open_batch)(cmdbuf);
++   return VK_SUCCESS;
++}
++
++static void
++panvk_cmd_draw_tess(struct panvk_cmd_buffer *cmdbuf,
++                    struct panvk_tess_draw tess)
++{
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++
++   /* If there's no evaluation shader, we can skip the draw. */
++   if (!panvk_priv_mem_check_alloc(get_hw_vs(cmdbuf)->rsd))
++      return;
++
++   /* The size of the varyings decides how the draw is split */
++   cmdbuf->state.gfx.fs.required =
++      fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
++
++   VkResult result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
++   if (result != VK_SUCCESS)
++      return;
++
++   if (!panvk_per_arch(cmd_init_tess_draw)(cmdbuf, &tess))
++      return;
++
++   const bool parts = panvk_priv_mem_check_alloc(tess.loop);
++   struct panvk_batch *batch = cmdbuf->cur_batch;
++
++   if (parts) {
++      result = split_render_pass(cmdbuf);
++      if (result != VK_SUCCESS) {
++         panvk_pool_free_mem(&tess.loop);
++         return;
++      }
++   } else if (batch->tess.heap_B + tess.heap_B >
++              pan_kmod_bo_size(dev->tess.heap->bo)) {
++      panvk_per_arch(cmd_close_batch)(cmdbuf);
++      panvk_per_arch(cmd_open_batch)(cmdbuf);
++   }
++
++   struct panvk_draw_data draw = {
++      .info = {
++         .vertex.base = tess.first_vertex,
++         .instance.base = tess.first_instance,
++         .index.buffer_dev_addr = parts ? 0 : dev->tess.heap->addr.dev,
++         .index.index_size = sizeof(uint32_t),
++         .indirect.buffer_dev_addr = tess.draw_cmd,
++         .indirect.draw_count = 1,
++         .prim = tess.prim,
++      },
++      .tess = &tess,
++   };
++
++   panvk_cmd_draw_indirect(cmdbuf, &draw);
++
++   if (parts) {
++      panvk_pool_free_mem(&tess.loop);
++      panvk_per_arch(cmd_close_batch)(cmdbuf);
++      panvk_per_arch(cmd_open_batch)(cmdbuf);
++   }
++}
++
+ static unsigned
+ padded_vertex_count(struct panvk_cmd_buffer *cmdbuf, uint32_t vertex_count,
+                     uint32_t instance_count)
+@@ -1718,8 +1854,7 @@ padded_vertex_count(struct panvk_cmd_buffer *cmdbuf, uint32_t vertex_count,
+    if (instance_count == 1)
+       return vertex_count;
+ 
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+    bool idvs = vs->info.vs.idvs;
+ 
+    /* Index-Driven Vertex Shading requires different instances to
+@@ -1751,6 +1886,17 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+     * firstInstnace. */
+    assert(firstInstance < INT32_MAX);
+ 
++   if (cmdbuf->state.gfx.tes.shader) {
++      panvk_cmd_draw_tess(cmdbuf,
++                          (struct panvk_tess_draw){
++                             .vertex_count = vertexCount,
++                             .instance_count = instanceCount,
++                             .first_vertex = firstVertex,
++                             .first_instance = firstInstance,
++                          });
++      return;
++   }
++
+    struct panvk_draw_data draw = {
+       .info = {
+          .vertex.base = firstVertex,
+@@ -1783,6 +1929,20 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+     * firstInstnace. */
+    assert(firstInstance < INT32_MAX);
+ 
++   if (cmdbuf->state.gfx.tes.shader) {
++      panvk_cmd_draw_tess(
++         cmdbuf,
++         (struct panvk_tess_draw){
++            .vertex_count = indexCount,
++            .instance_count = instanceCount,
++            .index_size = cmdbuf->state.gfx.ib.index_size,
++            .first_index = firstIndex,
++            .first_vertex = vertexOffset,
++            .first_instance = firstInstance,
++         });
++      return;
++   }
++
+    struct pan_ptr indirect_index_alloc = panvk_cmd_alloc_dev_mem(
+       cmdbuf, desc, sizeof(struct VkDrawIndexedIndirectCommand), 8);
+ 
+@@ -1824,6 +1984,15 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+    /* We cannot support arbitrary draw count on JM */
+    assert(drawCount == 1);
+ 
++   if (cmdbuf->state.gfx.tes.shader) {
++      panvk_cmd_draw_tess(cmdbuf,
++                          (struct panvk_tess_draw){
++                             .indirect_cmd =
++                                panvk_buffer_gpu_ptr(buffer, offset),
++                          });
++      return;
++   }
++
+    struct panvk_draw_data draw = {
+       .info = {
+          .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+@@ -1856,6 +2025,16 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+    /* We cannot support arbitrary draw count on JM */
+    assert(drawCount == 1);
+ 
++   if (cmdbuf->state.gfx.tes.shader) {
++      panvk_cmd_draw_tess(cmdbuf,
++                          (struct panvk_tess_draw){
++                             .indirect_cmd =
++                                panvk_buffer_gpu_ptr(buffer, offset),
++                             .index_size = cmdbuf->state.gfx.ib.index_size,
++                          });
++      return;
++   }
++
+    struct panvk_draw_data draw = {
+       .info = {
+          .index = panvk_draw_info_index(cmdbuf, 0),
+@@ -1906,13 +2085,15 @@ panvk_per_arch(CmdEndRendering2KHR)(
+ 
+    if (!(cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT)) {
+       const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;
+-      bool always_load = fb_load->z.always || fb_load->s.always;
++      const struct pan_fb_store *fb_store = &cmdbuf->state.gfx.render.fb.store;
++      bool always = fb_load->z.always || fb_load->s.always ||
++                    fb_store->zs.always || fb_store->s.always;
+       for (unsigned rt = 0; rt < PAN_MAX_RTS; rt++) {
+-         if (fb_load->rts[rt].always)
+-            always_load = true;
++         if (fb_load->rts[rt].always || fb_store->rts[rt].always)
++            always = true;
+       }
+ 
+-      if (always_load)
++      if (always)
+          panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
+ 
+       cmdbuf->state.gfx.render.fb.needs_store = true;
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Return the job of a dispatch. */
+ 
+ #include "bifrost/bifrost_compile.h"
+ #include "pan_desc.h"
+@@ -88,4 +89,6 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, job_barrier,
+                   suppress_prefetch, grid.jm.local_dep, grid.jm.global_dep,
+                   &job, false);
++
++   ctx->job = job;
+ }
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Submit large tessellated draws in parts and add tiler heap memory before draws. */
+ /* Modified 2026-12-20: Wait for each JM batch before reissuing it. */
+ /* Modified 2026-12-18: Route threaded queue idle through the common path. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+@@ -39,10 +40,165 @@
+ #endif
+ #include "vk_framebuffer.h"
+ 
++#include "pan_jc.h"
++#include "tessellation.h"
++
+ #include "kmod/pan_kmod.h"
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
++/* Memory is added to a heap in chunks of this size */
++#define HEAP_CHUNK_B (2 << 20)
++
++/* Wait until the GPU is done with the last submission of a batch */
++static VkResult
++panvk_queue_wait_batch(struct panvk_gpu_queue *queue, struct panvk_batch *batch)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++#ifdef HAVE_PIE_GPU
++   const bool threaded = queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
++   bool ready = false;
++   if (threaded)
++      vk_queue_unlock(&queue->vk);
++   while (!vk_device_is_lost(&dev->vk) && !pie_drm_device_error()) {
++      int ret = pan_kmod_sync_wait(dev->kmod.dev, &batch->done, 1,
++                                   os_time_get_absolute_timeout(10000000ull),
++                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++      if (!ret) {
++         ready = true;
++         break;
++      }
++      if (errno != ETIME && errno != EINTR)
++         os_time_sleep(1000);
++   }
++   if (threaded)
++      vk_queue_lock(&queue->vk);
++   if (!ready || vk_device_is_lost(&dev->vk) || pie_drm_device_error())
++      return vk_queue_set_lost(&queue->vk, "GPU lost during JM batch completion wait");
++#else
++   if (pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
++                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
++      return vk_queue_set_lost(&queue->vk, "JM batch wait failed: %m");
++#endif
++   return VK_SUCCESS;
++}
++
++/* Add memory to the tiler heap up to a size. A job chain that writes to a chunk
++ * without memory waits for it, and a chain has 500 ms, so there is one chain per
++ * chunk.
++ */
++static VkResult
++panvk_queue_commit_tiler_heap(struct panvk_gpu_queue *queue, uint64_t size)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_priv_bo *heap = dev->tiler_heap;
++   const uint64_t heap_size = pan_kmod_bo_size(heap->bo);
++   const unsigned job_size = ALIGN_POT(pan_size(WRITE_VALUE_JOB), 64);
++
++   size = MIN2(size, heap_size);
++
++#ifdef HAVE_PIE_GPU
++   uint64_t used, budget;
++
++   if (dev->tess.tiler_committed < size) {
++      pie_drm_memory_budget(&used, &budget);
++      if (size - dev->tess.tiler_committed > budget - used)
++         return VK_SUCCESS;
++   }
++#endif
++
++   if (!panvk_priv_mem_check_alloc(dev->tess.commit_jobs)) {
++      dev->tess.commit_jobs = panvk_pool_alloc_mem(
++         &dev->mempools.rw, (struct panvk_pool_alloc_info){
++                               .size = heap_size / HEAP_CHUNK_B * job_size,
++                               .alignment = 64,
++                            });
++      if (!panvk_priv_mem_check_alloc(dev->tess.commit_jobs))
++         return VK_SUCCESS;
++   }
++
++   while (dev->tess.tiler_committed < size) {
++      struct panvk_priv_mem mem = dev->tess.commit_jobs;
++      const unsigned offset =
++         dev->tess.tiler_committed / HEAP_CHUNK_B * job_size;
++      struct pan_jc jc = {0};
++      struct pan_ptr job = {
++         .cpu = (uint8_t *)panvk_priv_mem_host_addr(mem) + offset,
++         .gpu = panvk_priv_mem_dev_addr(mem) + offset,
++      };
++
++      memset(job.cpu, 0, job_size);
++      pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
++         payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_32;
++         payload.address = heap->addr.dev + dev->tess.tiler_committed;
++      }
++      pan_jc_add_job(&jc, MALI_JOB_TYPE_WRITE_VALUE, false, false, 0, 0, &job,
++                     false);
++      panvk_priv_mem_flush(mem, offset, job_size);
++      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
++
++      uint32_t bos[] = {
++         pan_kmod_bo_handle(panvk_priv_mem_bo(mem)->bo),
++         pan_kmod_bo_handle(heap->bo),
++      };
++      struct drm_panfrost_submit submit = {
++         .bo_handles = (uintptr_t)bos,
++         .bo_handle_count = ARRAY_SIZE(bos),
++         .in_syncs = (uintptr_t)&queue->sync,
++         .in_sync_count = 1,
++         .out_sync = queue->sync,
++         .jc = jc.first_job,
++      };
++
++      if (pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit))
++         return vk_queue_set_lost(&queue->vk, "JM heap submission failed: %m");
++
++      dev->tess.tiler_committed += HEAP_CHUNK_B;
++   }
++
++   return VK_SUCCESS;
++}
++
++static bool
++panvk_queue_grow_tess_pass(struct panvk_gpu_queue *queue, uint64_t size,
++                           uint64_t minimum)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panvk_priv_bo **pass = &dev->tess.pass;
++
++   if (*pass && pan_kmod_bo_size((*pass)->bo) >= size)
++      return true;
++
++   uint64_t alloc = MIN2(util_next_power_of_two64(size), dev->tess.max_pass_B);
++
++   if (*pass && pan_kmod_bo_size((*pass)->bo) >= minimum) {
++      struct panvk_priv_bo *larger;
++      if (panvk_priv_bo_create(dev, alloc, PAN_KMOD_BO_FLAG_NO_MMAP,
++                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
++                               &larger) == VK_SUCCESS) {
++         panvk_priv_bo_unref(*pass);
++         *pass = larger;
++      }
++      return true;
++   }
++
++   panvk_priv_bo_unref(*pass);
++   *pass = NULL;
++
++   for (;;) {
++      if (panvk_priv_bo_create(dev, alloc, PAN_KMOD_BO_FLAG_NO_MMAP,
++                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
++                               pass) == VK_SUCCESS)
++         return true;
++
++      if (alloc == minimum)
++         return false;
++
++      alloc = alloc > size ? size : MAX2(alloc / 2, minimum);
++   }
++}
++
+ static VkResult
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+@@ -63,25 +219,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
+ #ifdef HAVE_PIE_GPU
+-      const bool threaded = queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
+-      bool ready = false;
+-      if (threaded)
+-         vk_queue_unlock(&queue->vk);
+-      while (!vk_device_is_lost(&dev->vk) && !pie_drm_device_error()) {
+-         ret = pan_kmod_sync_wait(dev->kmod.dev, &batch->done, 1,
+-                                  os_time_get_absolute_timeout(10000000ull),
+-                                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+-         if (!ret) {
+-            ready = true;
+-            break;
+-         }
+-         if (errno != ETIME && errno != EINTR)
+-            os_time_sleep(1000);
+-      }
+-      if (threaded)
+-         vk_queue_lock(&queue->vk);
+-      if (!ready || vk_device_is_lost(&dev->vk) || pie_drm_device_error())
+-         return vk_queue_set_lost(&queue->vk, "GPU lost during JM batch completion wait");
++      VkResult result = panvk_queue_wait_batch(queue, batch);
++      if (result != VK_SUCCESS)
++         return result;
+ #endif
+       util_dynarray_foreach(&batch->jobs, void *, job)
+          memset((*job), 0, 4 * 4);
+@@ -288,13 +428,171 @@ panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++panvk_queue_submit_one(struct panvk_gpu_queue *queue,
++                       struct panvk_cmd_buffer *cmdbuf,
++                       struct panvk_batch *batch, const uint32_t *semaphores,
++                       unsigned nr_semaphores)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++
++   if (batch->tess.tiler_B) {
++      VkResult result =
++         panvk_queue_commit_tiler_heap(queue, batch->tess.tiler_B);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   /* FIXME: should be done at the batch level */
++   unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
++                     panvk_pool_num_bos(&cmdbuf->varying_pool) +
++                     panvk_pool_num_bos(&cmdbuf->tls_pool) +
++                     batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
++                     (batch->blit.dst ? 1 : 0) +
++                     (batch->vtc_jc.first_tiler ? 1 : 0) +
++                     (dev->tess.pass ? 1 : 0) + 1;
++   unsigned bo_idx = 0;
++   uint32_t bos[nr_bos];
++
++   panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
++   bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
++
++   panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
++   bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
++
++   panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
++   bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
++
++   for (unsigned i = 0; i < batch->fb.bo_count; i++)
++      bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
++
++   if (batch->blit.src)
++      bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
++
++   if (batch->blit.dst)
++      bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
++
++   if (batch->vtc_jc.first_tiler)
++      bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
++
++   if (dev->tess.pass)
++      bos[bo_idx++] = pan_kmod_bo_handle(dev->tess.pass->bo);
++
++   bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
++   assert(bo_idx == nr_bos);
++
++   /* Merge identical BO entries. */
++   for (unsigned x = 0; x < nr_bos; x++) {
++      for (unsigned y = x + 1; y < nr_bos;) {
++         if (bos[x] == bos[y])
++            bos[y] = bos[--nr_bos];
++         else
++            y++;
++      }
++   }
++
++   unsigned nr_in_fences = 0;
++   unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
++      &batch->event_ops, struct panvk_cmd_event_op);
++   uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
++   memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
++   nr_in_fences += nr_semaphores;
++
++   panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
++
++   return panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
++                                   nr_in_fences);
++}
++
++/* Submit a tessellated draw that is done in parts: for each part the batch with
++ * the shaders before the tessellator, then the batch with the draw once for each
++ * pass. The first batch says how many passes there are.
++ */
++static VkResult
++panvk_queue_submit_tess(struct panvk_gpu_queue *queue,
++                        struct panvk_cmd_buffer *cmdbuf,
++                        struct panvk_batch *batch,
++                        struct panvk_batch *draw_batch,
++                        const uint32_t *semaphores, unsigned nr_semaphores)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   struct panlib_tess_loop loop = {0};
++
++   do {
++      VkResult result =
++         panvk_queue_submit_one(queue, cmdbuf, batch, semaphores, nr_semaphores);
++      if (result != VK_SUCCESS)
++         return result;
++
++      result = panvk_queue_wait_batch(queue, batch);
++      if (result != VK_SUCCESS)
++         return result;
++
++      panvk_priv_mem_readback(batch->tess.loop, 0, struct panlib_tess_loop, ptr)
++         loop = *ptr;
++
++      if (!loop.passes)
++         continue;
++
++      if (loop.pass_B > loop.max_heap_B)
++         return vk_queue_set_lost(&queue->vk,
++                                  "Tessellated patch needs %u bytes, limit %u",
++                                  loop.patch_B, loop.max_heap_B);
++
++      if (!panvk_queue_grow_tess_pass(queue, loop.pass_B + 1, loop.patch_B + 1))
++         return vk_queue_set_lost(&queue->vk,
++                                  "No GPU memory for a %u byte tessellated patch",
++                                  loop.patch_B + 1);
++
++      const bool split = pan_kmod_bo_size(dev->tess.pass->bo) <= loop.pass_B;
++      panvk_priv_mem_write(batch->tess.loop,
++                           offsetof(struct panlib_tess_loop, heap),
++                           struct poly_heap, heap) {
++         heap->base = dev->tess.pass->addr.dev;
++         heap->bottom = 0;
++         heap->size = pan_kmod_bo_size(dev->tess.pass->bo);
++      }
++
++      result = panvk_queue_commit_tiler_heap(
++         queue, panvk_per_arch(tess_tiler_size)(loop.pass_indices));
++      if (result != VK_SUCCESS)
++         return result;
++
++      for (uint32_t i = 0; split || i < loop.passes; i++) {
++         result = panvk_queue_submit_one(queue, cmdbuf, draw_batch, semaphores,
++                                         nr_semaphores);
++         if (result != VK_SUCCESS)
++            return result;
++
++         if (split) {
++            result = panvk_queue_wait_batch(queue, draw_batch);
++            if (result != VK_SUCCESS)
++               return result;
++
++            const uint32_t first = loop.pass_end;
++            panvk_priv_mem_readback(batch->tess.loop, 0,
++                                    struct panlib_tess_loop, ptr)
++               loop = *ptr;
++
++            if (loop.pass_end <= first)
++               return vk_queue_set_lost(&queue->vk,
++                                        "Tessellation pass made no progress");
++            if (loop.pass_end == loop.nr_patches)
++               break;
++         }
++      }
++   } while (loop.more);
++
++   return VK_SUCCESS;
++}
++
+ VkResult
+ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
+ #ifdef HAVE_PIE_GPU
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    bool submitted = false;
+ #endif
+    unsigned nr_semaphores = submit->wait_count + 1;
+@@ -314,66 +612,25 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+ 
+       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+-         /* FIXME: should be done at the batch level */
+-         unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
+-                           panvk_pool_num_bos(&cmdbuf->varying_pool) +
+-                           panvk_pool_num_bos(&cmdbuf->tls_pool) +
+-                           batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
+-                           (batch->blit.dst ? 1 : 0) +
+-                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1;
+-         unsigned bo_idx = 0;
+-         uint32_t bos[nr_bos];
+-
+-         panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
+-
+-         panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
+-
+-         panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
+-         bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
+-
+-         for (unsigned i = 0; i < batch->fb.bo_count; i++)
+-            bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+-
+-         if (batch->blit.src)
+-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
+-
+-         if (batch->blit.dst)
+-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
+-
+-         if (batch->vtc_jc.first_tiler)
+-            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+-
+-         bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
+-         assert(bo_idx == nr_bos);
+-
+-         /* Merge identical BO entries. */
+-         for (unsigned x = 0; x < nr_bos; x++) {
+-            for (unsigned y = x + 1; y < nr_bos;) {
+-               if (bos[x] == bos[y])
+-                  bos[y] = bos[--nr_bos];
+-               else
+-                  y++;
+-            }
++         struct panvk_batch *loop_batch = NULL;
++         VkResult result;
++
++         if (panvk_priv_mem_check_alloc(batch->tess.loop)) {
++            loop_batch = batch;
++            batch = list_entry(batch->node.next, struct panvk_batch, node);
++            result = panvk_queue_submit_tess(queue, cmdbuf, loop_batch, batch,
++                                             semaphores, nr_semaphores);
++         } else {
++            result = panvk_queue_submit_one(queue, cmdbuf, batch, semaphores,
++                                            nr_semaphores);
+          }
+ 
+-         unsigned nr_in_fences = 0;
+-         unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
+-            &batch->event_ops, struct panvk_cmd_event_op);
+-         uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
+-         memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
+-         nr_in_fences += nr_semaphores;
+-
+-         panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+-
+-         VkResult result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
+-                                                    nr_bos, in_fences, nr_in_fences);
+          if (result != VK_SUCCESS)
+             return result;
+ 
+ #ifdef HAVE_PIE_GPU
+-         submitted |= batch->vtc_jc.first_job || batch->frag_jc.first_job;
++         submitted |= loop_batch || batch->vtc_jc.first_job ||
++                      batch->frag_jc.first_job;
+ #endif
+          result = panvk_signal_event_syncobjs(queue, batch);
+          if (result != VK_SUCCESS)
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -3,6 +3,7 @@
+ # Derived from the freedreno driver which is:
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Add the tessellation sources.
+ # Modified 2026-12-13: Build PanVK for JM architectures 6 and 7 on PIE.
+ 
+ panvk_entrypoints = custom_target(
+@@ -77,6 +78,8 @@ bifrost_archs = [6, 7]
+ bifrost_inc_dir = ['bifrost']
+ bifrost_files = [
+   'bifrost/panvk_vX_meta_desc_copy.c',
++  '../../../debian/src/panfrost/panvk_vX_cmd_tess.c',
++  '../../../debian/src/panfrost/panvk_vX_nir_lower_tess.c',
+ ]
+ 
+ valhall_archs = [9, 10, 11]
+@@ -175,11 +178,13 @@ foreach arch : panvk_archs
+     'panvk_v@0@'.format(arch),
+     per_arch_files,
+     include_directories : [
++      include_directories('../../../debian/src/panfrost'),
+       inc_include,
+       inc_src,
+       inc_panfrost,
+       inc_panvk_per_arch,
+     ],
++    link_with : [libpoly_nir],
+     dependencies : [
+       idep_nir_headers,
+       idep_pan_packers,
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add tessellation state. */
+ 
+ #ifndef PANVK_CMD_DRAW_H
+ #define PANVK_CMD_DRAW_H
+@@ -137,12 +138,18 @@ struct panvk_rendering_state {
+ enum panvk_cmd_graphics_dirty_state {
+    PANVK_CMD_GRAPHICS_DIRTY_BASE_INSTANCE,
+    PANVK_CMD_GRAPHICS_DIRTY_VS,
++   PANVK_CMD_GRAPHICS_DIRTY_TCS,
++   PANVK_CMD_GRAPHICS_DIRTY_TES,
++   PANVK_CMD_GRAPHICS_DIRTY_GS,
+    PANVK_CMD_GRAPHICS_DIRTY_FS,
+    PANVK_CMD_GRAPHICS_DIRTY_VB,
+    PANVK_CMD_GRAPHICS_DIRTY_OQ,
+    PANVK_CMD_GRAPHICS_DIRTY_DESC_STATE,
+    PANVK_CMD_GRAPHICS_DIRTY_RENDER_STATE,
+    PANVK_CMD_GRAPHICS_DIRTY_VS_PUSH_UNIFORMS,
++   PANVK_CMD_GRAPHICS_DIRTY_TCS_PUSH_UNIFORMS,
++   PANVK_CMD_GRAPHICS_DIRTY_TES_PUSH_UNIFORMS,
++   PANVK_CMD_GRAPHICS_DIRTY_GS_PUSH_UNIFORMS,
+    PANVK_CMD_GRAPHICS_DIRTY_FS_PUSH_UNIFORMS,
+    PANVK_CMD_GRAPHICS_DIRTY_IDVS,
+    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
+@@ -182,6 +189,23 @@ struct panvk_cmd_graphics_state {
+       bool restart;
+    } idvs;
+ 
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++   } gs;
++
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++      uint64_t push_uniforms;
++   } tes;
++
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++      uint64_t push_uniforms;
++   } tcs;
++
+    struct {
+       const struct panvk_shader *shader;
+       struct panvk_shader_desc_state desc;
+@@ -308,6 +332,41 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
+    return hierarchy_mask;
+ }
+ 
++static inline const struct panvk_shader_variant *
++panvk_gfx_state_get_vs_variant(const struct panvk_cmd_graphics_state *gfx)
++{
++   if (gfx->gs.shader || gfx->tes.shader)
++      return panvk_sw_vs_variant(gfx->vs.shader);
++   else
++      return panvk_hw_vs_variant(gfx->vs.shader);
++}
++
++#define get_vs_variant(__cmdbuf)                                               \
++   panvk_gfx_state_get_vs_variant(&(__cmdbuf)->state.gfx)
++
++static inline const struct panvk_shader_variant *
++panvk_gfx_state_get_hw_vs(const struct panvk_cmd_graphics_state *gfx)
++{
++   if (gfx->gs.shader)
++      UNREACHABLE("Geometry shaders not yet supported");
++   else if (gfx->tes.shader)
++      return panvk_shader_only_variant(gfx->tes.shader);
++   else
++      return panvk_hw_vs_variant(gfx->vs.shader);
++}
++
++#define get_hw_vs(__cmdbuf)                                                    \
++   panvk_gfx_state_get_hw_vs(&(__cmdbuf)->state.gfx)
++
++/* Anything that might change the value returned by get_vs_variant() or
++ * get_hw_vs() makes users of the vertex shader dirty.
++ */
++#define vs_user_dirty(__cmdbuf)                                                \
++   (gfx_state_dirty(__cmdbuf, VS) || gfx_state_dirty(__cmdbuf, TES) ||         \
++    gfx_state_dirty(__cmdbuf, GS))
++
++#define hw_vs_user_dirty(__cmdbuf) vs_user_dirty(__cmdbuf)
++
+ static inline bool
+ fs_required(const struct panvk_cmd_graphics_state *state,
+             const struct vk_dynamic_graphics_state *dyn_state)
+@@ -554,4 +613,68 @@ void panvk_per_arch(cmd_draw_volume)(struct vk_command_buffer *cmd,
+                                      uint32_t layer_count);
+ #endif
+ 
++#if PAN_ARCH < 9
++struct panlib_tess_targets;
++
++/* A draw with tessellation shaders. The first part is the API draw. */
++struct panvk_tess_draw {
++   uint32_t vertex_count;
++   uint32_t instance_count;
++
++   /* Zero for a non-indexed draw */
++   uint32_t index_size;
++   uint32_t first_index;
++
++   int32_t first_vertex;
++   uint32_t first_instance;
++
++   /* Address of the draw command of an indirect draw, else zero. The counts and
++    * first_index are then unused.
++    */
++   uint64_t indirect_cmd;
++
++   /* Set by cmd_init_tess_draw() */
++   uint32_t patches;
++   enum mesa_prim prim;
++   bool flip_front_face;
++   uint64_t tess_params;
++   uint64_t vertex_params;
++   uint64_t draw_cmd;
++   uint64_t index_range;
++   uint64_t targets;
++   struct panlib_tess_targets *targets_cpu;
++
++   /* What a small draw can use of the heap and of the tiler heap */
++   uint64_t heap_B;
++   uint64_t tiler_B;
++
++   /* Address of the 'struct poly_heap' */
++   uint64_t heap;
++
++   /* 'struct panlib_tess_loop' of a draw that is done in parts */
++   struct panvk_priv_mem loop;
++
++   /* Set by cmd_prepare_tess_descs() */
++   struct pan_ptr tcs_copy_desc;
++   struct pan_ptr tes_copy_desc;
++};
++
++/* Allocate and fill the parameters. The shaders must be linked. Returns false
++ * for nothing to draw.
++ */
++bool panvk_per_arch(cmd_init_tess_draw)(struct panvk_cmd_buffer *cmdbuf,
++                                        struct panvk_tess_draw *draw);
++
++VkResult panvk_per_arch(cmd_prepare_tess_descs)(struct panvk_cmd_buffer *cmdbuf,
++                                                struct panvk_tess_draw *draw);
++
++/* Add the vertex, control and tessellator jobs. Returns the ID of the last job,
++ * which writes the index buffer, or zero.
++ */
++unsigned panvk_per_arch(cmd_launch_tess)(
++   struct panvk_cmd_buffer *cmdbuf, const struct panvk_tess_draw *draw,
++   uint64_t vs_attribs, uint64_t vs_attrib_bufs,
++   const struct pan_ptr *vs_copy_desc, const struct pan_ptr *fs_copy_desc);
++#endif
++
+ #endif
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Save the tessellation stages. */
+ 
+ #ifndef PANVK_CMD_META_H
+ #define PANVK_CMD_META_H
+@@ -62,6 +63,21 @@ struct panvk_cmd_meta_graphics_save_ctx {
+       struct panvk_shader_desc_state desc;
+    } vs;
+ 
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++   } gs;
++
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++   } tes;
++
++   struct {
++      const struct panvk_shader *shader;
++      struct panvk_shader_desc_state desc;
++   } tcs;
++
+    struct panvk_occlusion_query_state occlusion_query;
+    bool cond_render_enabled;
+    bool cond_render_inherited;
+--- a/src/panfrost/vulkan/panvk_cmd_precomp.h
++++ b/src/panfrost/vulkan/panvk_cmd_precomp.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Return the job of a dispatch. */
+ 
+ #ifndef PANVK_CMD_PRECOMP_H
+ #define PANVK_CMD_PRECOMP_H
+@@ -14,12 +15,18 @@
+ #include "util/simple_mtx.h"
+ #include "libpan_dgc.h"
+ #include "libpan_shaders.h"
++#include "pan_pool.h"
+ #include "panvk_macros.h"
+ 
+ struct panvk_cmd_buffer;
+ 
+ struct panvk_precomp_ctx {
+    struct panvk_cmd_buffer *cmdbuf;
++
++#if PAN_ARCH < 9
++   /* Job added by the last dispatch */
++   struct pan_ptr job;
++#endif
+ };
+ 
+ static inline struct panvk_precomp_ctx
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add the memory for tessellated draws. */
+ 
+ #ifndef PANVK_DEVICE_H
+ #define PANVK_DEVICE_H
+@@ -126,6 +127,31 @@ struct panvk_device {
+       struct panvk_priv_mem state;
+    } poly_heap;
+ 
++   /* JM only: memory for tessellated draws. It is not allocated on fault,
++    * because a job that waits for memory can run into the job timeout.
++    */
++   struct {
++      simple_mtx_t lock;
++
++      /* Heap of small draws and of the first batch of large ones, created with
++       * the first draw, and its 'struct poly_heap'
++       */
++      struct panvk_priv_bo *heap;
++      struct panvk_priv_mem heap_state;
++
++      /* Memory for a pass of a large draw. Grows up to max_pass_B. Belongs to
++       * the queue.
++       */
++      struct panvk_priv_bo *pass;
++      uint64_t max_pass_B;
++
++      /* How much of the tiler heap has memory, and the jobs that touch it.
++       * Belong to the queue.
++       */
++      uint64_t tiler_committed;
++      struct panvk_priv_mem commit_jobs;
++   } tess;
++
+    struct {
+       struct pandecode_context *decode_ctx;
+    } debug;
+@@ -304,6 +330,15 @@ VkResult panvk_per_arch(init_tiler_oom)(struct panvk_device *device);
+ #endif
+ 
+ VkResult panvk_per_arch(device_init_poly_heap)(struct panvk_device *dev);
++
++#if PAN_ARCH < 9
++uint64_t panvk_per_arch(tess_max_pass_size)(void);
++void panvk_per_arch(device_init_tess)(struct panvk_device *dev);
++void panvk_per_arch(device_cleanup_tess)(struct panvk_device *dev);
++
++/* Tiler heap memory for primitives with this many indices in all */
++uint64_t panvk_per_arch(tess_tiler_size)(uint32_t indices);
++#endif
+ #endif
+ 
+ #endif
+--- a/src/panfrost/vulkan/panvk_drirc_gen.py
++++ b/src/panfrost/vulkan/panvk_drirc_gen.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ # Copyright © 2021 Collabora Ltd.
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-22: Add the options for tessellation and vertex stores on Bifrost.
+ 
+ import argparse
+ import sys
+@@ -36,6 +37,13 @@ def declare_options():
+           "Enable fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics on any "
+           "architecture. (This may not work reliably and is for debug purposes only!)",
+           c_name="force_enable_shader_atomics"),
++        B("pan_enable_tessellation", True,
++          "Enable tessellationShader on Bifrost v7",
++          c_name="enable_tessellation"),
++        B("pan_enable_bifrost_vertex_stores", False,
++          "Enable vertexPipelineStoresAndAtomics on Bifrost v7. A vertex shader can run "
++          "for vertices that no primitive uses, so programs can see extra writes.",
++          c_name="enable_bifrost_vertex_stores"),
+     ]
+ 
+     debug_options = []
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2021 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add software vertex shaders, tessellation state and the patch number. */
+ 
+ #ifndef PANVK_SHADER_H
+ #define PANVK_SHADER_H
+@@ -24,6 +25,8 @@
+ 
+ #include "vk_shader.h"
+ 
++#include "poly/geometry.h"
++
+ extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
+ 
+ #define MAX_RTS 8
+@@ -78,7 +81,9 @@ enum panvk_desc_table_id {
+    PANVK_DESC_TABLE_COMPUTE_COUNT = PANVK_DESC_TABLE_CS_DYN_SSBOS + 1,
+    PANVK_DESC_TABLE_VS_DYN_SSBOS = MAX_SETS,
+    PANVK_DESC_TABLE_FS_DYN_SSBOS = MAX_SETS + 1,
+-   PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_FS_DYN_SSBOS + 1,
++   PANVK_DESC_TABLE_TCS_DYN_SSBOS = MAX_SETS + 2,
++   PANVK_DESC_TABLE_TES_DYN_SSBOS = MAX_SETS + 3,
++   PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_TES_DYN_SSBOS + 1,
+ };
+ #endif
+ 
+@@ -150,6 +155,14 @@ struct panvk_graphics_sysvals {
+       } scale, offset;
+    } viewport;
+ 
++   struct {
++      /* Address of input assembly buffer if geom/tess is used, else 0 */
++      aligned_u64 vertex_params;
++
++      /* Address of tessellation param buffer if tess is used, else 0 */
++      aligned_u64 tess_params;
++   } poly;
++
+    struct {
+ #if PAN_ARCH < 9
+       int32_t raw_vertex_offset;
+@@ -171,6 +184,9 @@ struct panvk_graphics_sysvals {
+     */
+    int32_t layer_id;
+ 
++   /* Whether the patch number comes in PANVK_VARYING_SLOT_PATCH_ID */
++   uint32_t has_patch_id;
++
+    struct {
+       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
+    } desc;
+@@ -441,28 +457,84 @@ enum panvk_vs_variant {
+    /* Hardware vertex shader, when next stage is fragment */
+    PANVK_VS_VARIANT_HW,
+ 
++   /* Hardware compute shader, when next is geometry/tessellation */
++   PANVK_VS_VARIANT_SW,
++
+    PANVK_VS_VARIANTS,
+ };
+ 
++/* Compile-time state that links the stages of a tessellation pipeline */
++struct panvk_tess_info {
++   /* Mask of the per-vertex outputs of a software VS or a TCS */
++   uint64_t per_vertex_outputs;
++
++   /* TCS */
++   uint32_t tcs_stride_B;
++   uint8_t tcs_vertices_out;
++   uint8_t tcs_patch_outputs;
++
++   /* TCS and TES: enum tess_primitive_mode, enum gl_tess_spacing. Zero if only
++    * the other stage has them.
++    */
++   uint8_t mode;
++   uint8_t spacing;
++   uint8_t ccw;
++   uint8_t points;
++   uint8_t _pad[6];
++};
++static_assert(sizeof(struct panvk_tess_info) == 24, "no implicit padding");
++
++/* The software VS runs with this many vertices in a workgroup */
++#define PANVK_SW_VS_LOCAL_SIZE 8
++
++/* What load_vertex_param_buffer_poly points to on Bifrost */
++struct panvk_sw_vs_params {
++   struct poly_vertex_params poly;
++
++   /* Vertex and instance of the draw that invocation 0 runs */
++   uint32_t first_vertex;
++   uint32_t first_instance;
++
++   uint32_t instance_mask;
++   uint32_t steps[MAX_VS_ATTRIBS];
++};
++
++#if PAN_ARCH < 9
++/* Turn a vertex shader with lowered IO into a compute shader. Returns the
++ * number of attributes.
++ */
++uint32_t panvk_per_arch(nir_lower_sw_vs)(struct nir_shader *nir,
++   struct panvk_tess_info *info);
++
++/* Turn a tessellation control shader with lowered IO into a compute shader */
++void panvk_per_arch(nir_lower_tcs)(struct nir_shader *nir,
++   struct panvk_tess_info *info);
++
++/* Passes the patch number from the evaluation shader to the fragment shader */
++#define PANVK_VARYING_SLOT_PATCH_ID VARYING_SLOT_FOGC
++
++void panvk_per_arch(nir_write_patch_id)(struct nir_shader *nir);
++void panvk_per_arch(nir_lower_fs_primitive_id)(
++   struct nir_shader *nir, const struct pan_varying_layout *vs_varying_layout);
++
++/* Turn a tessellation evaluation shader with lowered IO into a vertex shader */
++void panvk_per_arch(nir_lower_tes)(struct nir_shader *nir,
++   struct panvk_tess_info *info);
++#endif
++
+ struct panvk_shader {
+    struct vk_shader vk;
+ 
+    struct panvk_shader_desc_info desc_info;
++   struct panvk_tess_info tess;
++   uint8_t variant_count;
+ 
+    struct panvk_shader_variant variants[];
+ };
+ 
+-static inline unsigned
+-panvk_shader_num_variants(mesa_shader_stage stage)
+-{
+-   if (stage == MESA_SHADER_VERTEX)
+-      return PANVK_VS_VARIANTS;
+-
+-   return 1;
+-}
+-
+ static const char *panvk_vs_shader_variant_name[] = {
+    [PANVK_VS_VARIANT_HW] = NULL,
++   [PANVK_VS_VARIANT_SW] = "Software",
+ };
+ 
+ static const char *
+@@ -470,14 +542,14 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
+                           struct panvk_shader_variant *variant)
+ {
+    unsigned i = variant - shader->variants;
+-   assert(i < panvk_shader_num_variants(shader->vk.stage));
++   assert(i < shader->variant_count);
+ 
+    if (shader->vk.stage == MESA_SHADER_VERTEX) {
+       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
+       return panvk_vs_shader_variant_name[i];
+    }
+ 
+-   assert(panvk_shader_num_variants(shader->vk.stage) == 1);
++   assert(shader->variant_count == 1);
+ 
+    return NULL;
+ }
+@@ -488,7 +560,7 @@ panvk_shader_only_variant(const struct panvk_shader *shader)
+    if (!shader)
+       return NULL;
+ 
+-   assert(panvk_shader_num_variants(shader->vk.stage) == 1);
++   assert(shader->variant_count == 1);
+    return &shader->variants[0];
+ }
+ 
+@@ -501,6 +573,22 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
+    return &shader->variants[0];
+ }
+ 
++static inline const struct panvk_shader_variant *
++panvk_hw_vs_variant(const struct panvk_shader *shader)
++{
++   assert(shader);
++   assert(shader->vk.stage == MESA_SHADER_VERTEX);
++   return &shader->variants[PANVK_VS_VARIANT_HW];
++}
++
++static inline const struct panvk_shader_variant *
++panvk_sw_vs_variant(const struct panvk_shader *shader)
++{
++   assert(shader && shader->vk.stage == MESA_SHADER_VERTEX);
++   assert(shader->variant_count > PANVK_VS_VARIANT_SW);
++   return &shader->variants[PANVK_VS_VARIANT_SW];
++}
++
+ static inline uint64_t
+ panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
+ {
+@@ -511,14 +599,14 @@ panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
+    for (struct panvk_shader_variant *__var = (__shader) ?                      \
+                                              (__shader)->variants : NULL;      \
+         (__shader) && __var < (__shader)->variants +                           \
+-                   panvk_shader_num_variants((__shader)->vk.stage);            \
++                   (__shader)->variant_count;                                  \
+         ++__var)
+ 
+ #define panvk_shader_foreach_variant_const(__shader, __var)                    \
+    for (const struct panvk_shader_variant *__var = (__shader) ?                \
+                                                    (__shader)->variants : NULL;\
+         (__shader) && __var < (__shader)->variants +                           \
+-                   panvk_shader_num_variants((__shader)->vk.stage);            \
++                   (__shader)->variant_count;                                  \
+         ++__var)
+ 
+ #if PAN_ARCH < 9
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2024 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add tessellation state. */
+ 
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_alloc.h"
+@@ -874,6 +875,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
+                   info->vertex.raw_offset);
+    set_gfx_sysval(cmdbuf, dirty_sysvals, layer_id, info->layer_id);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, has_patch_id,
++                  cmdbuf->state.gfx.tes.shader != NULL);
+ #endif
+ 
+    if (dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS)) {
+@@ -963,8 +966,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
+ 
+-   const struct panvk_shader_variant *vs =
+-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *vs = get_vs_variant(cmdbuf);
+ 
+ #if PAN_ARCH < 9
+    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+@@ -985,6 +987,18 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+ 
+    uint32_t used_set_mask = 0;
+    used_set_mask |= cmdbuf->state.gfx.vs.shader->desc_info.used_set_mask;
++
++   if (cmdbuf->state.gfx.tes.shader) {
++      set_gfx_sysval(cmdbuf, dirty_sysvals,
++                     desc.sets[PANVK_DESC_TABLE_TCS_DYN_SSBOS],
++                     cmdbuf->state.gfx.tcs.desc.dyn_ssbos);
++      set_gfx_sysval(cmdbuf, dirty_sysvals,
++                     desc.sets[PANVK_DESC_TABLE_TES_DYN_SSBOS],
++                     cmdbuf->state.gfx.tes.desc.dyn_ssbos);
++      used_set_mask |= cmdbuf->state.gfx.tcs.shader->desc_info.used_set_mask |
++                       cmdbuf->state.gfx.tes.shader->desc_info.used_set_mask;
++   }
++
+    if (fs)
+       used_set_mask |= cmdbuf->state.gfx.fs.shader->desc_info.used_set_mask;
+ 
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2025 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Save the tessellation stages. */
+ 
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_meta.h"
+@@ -173,6 +174,12 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
+    save_ctx->fs.desc = cmdbuf->state.gfx.fs.desc;
+    save_ctx->vs.shader = cmdbuf->state.gfx.vs.shader;
+    save_ctx->vs.desc = cmdbuf->state.gfx.vs.desc;
++   save_ctx->gs.shader = cmdbuf->state.gfx.gs.shader;
++   save_ctx->gs.desc = cmdbuf->state.gfx.gs.desc;
++   save_ctx->tes.shader = cmdbuf->state.gfx.tes.shader;
++   save_ctx->tes.desc = cmdbuf->state.gfx.tes.desc;
++   save_ctx->tcs.shader = cmdbuf->state.gfx.tcs.shader;
++   save_ctx->tcs.desc = cmdbuf->state.gfx.tcs.desc;
+    save_ctx->vb0 = cmdbuf->state.gfx.vb.bufs[0];
+ 
+    save_ctx->dyn_state.all = cmdbuf->vk.dynamic_graphics_state;
+@@ -233,12 +240,21 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ 
+    cmdbuf->state.push_constants = save_ctx->push_constants;
+    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
++   gfx_state_set_dirty(cmdbuf, TES_PUSH_UNIFORMS);
++   gfx_state_set_dirty(cmdbuf, TCS_PUSH_UNIFORMS);
+    gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+ 
+    cmdbuf->state.gfx.fs.shader = save_ctx->fs.shader;
+    cmdbuf->state.gfx.fs.desc = save_ctx->fs.desc;
+    cmdbuf->state.gfx.vs.shader = save_ctx->vs.shader;
+    cmdbuf->state.gfx.vs.desc = save_ctx->vs.desc;
++   cmdbuf->state.gfx.gs.shader = save_ctx->gs.shader;
++   cmdbuf->state.gfx.gs.desc = save_ctx->gs.desc;
++   cmdbuf->state.gfx.tes.shader = save_ctx->tes.shader;
++   cmdbuf->state.gfx.tes.desc = save_ctx->tes.desc;
++   cmdbuf->state.gfx.tcs.shader = save_ctx->tcs.shader;
++   cmdbuf->state.gfx.tcs.desc = save_ctx->tcs.desc;
+    cmdbuf->state.gfx.vb.bufs[0] = save_ctx->vb0;
+ 
+ #if PAN_ARCH < 9
+@@ -250,6 +266,9 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+ #else
+    cmdbuf->state.gfx.fs.desc.res_table = 0;
+    cmdbuf->state.gfx.vs.desc.res_table = 0;
++   cmdbuf->state.gfx.gs.desc.res_table = 0;
++   cmdbuf->state.gfx.tes.desc.res_table = 0;
++   cmdbuf->state.gfx.tcs.desc.res_table = 0;
+ #endif
+ 
+    cmdbuf->vk.dynamic_graphics_state = save_ctx->dyn_state.all;
+@@ -260,6 +279,9 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
+           cmdbuf->vk.dynamic_graphics_state.set,
+           sizeof(cmdbuf->vk.dynamic_graphics_state.set));
+    gfx_state_set_dirty(cmdbuf, VS);
++   gfx_state_set_dirty(cmdbuf, GS);
++   gfx_state_set_dirty(cmdbuf, TCS);
++   gfx_state_set_dirty(cmdbuf, TES);
+    gfx_state_set_dirty(cmdbuf, FS);
+    gfx_state_set_dirty(cmdbuf, VB);
+    gfx_state_set_dirty(cmdbuf, OQ);
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Update the tessellation stages. */
+ 
+ #include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_buffer.h"
+@@ -105,6 +106,17 @@ panvk_per_arch(CmdPushConstants2KHR)(
+    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
+       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+ 
++   if (pPushConstantsInfo->stageFlags &
++       VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
++      gfx_state_set_dirty(cmdbuf, TCS_PUSH_UNIFORMS);
++
++   if (pPushConstantsInfo->stageFlags &
++       VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
++      gfx_state_set_dirty(cmdbuf, TES_PUSH_UNIFORMS);
++
++   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_GEOMETRY_BIT)
++      gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
++
+    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)
+       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+ 
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add the memory for tessellated draws. */
+ /* Modified 2026-12-19: Set the device's GPU context for the Vulkan runtime. */
+ /* Modified 2026-12-13: Use the PIE GPU service on JM devices. */
+ 
+@@ -619,6 +620,10 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+ #if PAN_ARCH >= 10
+    simple_mtx_init(&device->poly_heap.init_lock, mtx_plain);
+ #else
++#if PAN_ARCH < 9
++   panvk_per_arch(device_init_tess)(device);
++#endif
++
+    result = panvk_per_arch(device_init_poly_heap)(device);
+    if (result != VK_SUCCESS)
+       goto err_free_priv_bos;
+@@ -717,6 +722,9 @@ err_free_priv_bos:
+    panvk_priv_bo_unref(device->printf.bo);
+    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
+    panvk_priv_bo_unref(device->sample_positions);
++#if PAN_ARCH < 9
++   panvk_per_arch(device_cleanup_tess)(device);
++#endif
+    panvk_pool_free_mem(&device->poly_heap.state);
+    panvk_priv_bo_unref(device->poly_heap.buffer);
+ #if PAN_ARCH >= 10
+@@ -765,6 +773,9 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
+    u_printf_destroy(&device->printf.ctx);
+    panvk_priv_bo_unref(device->printf.bo);
+    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
++#if PAN_ARCH < 9
++   panvk_per_arch(device_cleanup_tess)(device);
++#endif
+    panvk_pool_free_mem(&device->poly_heap.state);
+    panvk_priv_bo_unref(device->poly_heap.buffer);
+ #if PAN_ARCH >= 10
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -7,6 +7,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add the tessellation stages. */
+ 
+ #include "panvk_device.h"
+ #include "panvk_image.h"
+@@ -266,6 +267,10 @@ shader_ssbo_table(nir_builder *b, unsigned set, unsigned binding,
+       return PANVK_DESC_TABLE_VS_DYN_SSBOS;
+    case MESA_SHADER_FRAGMENT:
+       return PANVK_DESC_TABLE_FS_DYN_SSBOS;
++   case MESA_SHADER_TESS_CTRL:
++      return PANVK_DESC_TABLE_TCS_DYN_SSBOS;
++   case MESA_SHADER_TESS_EVAL:
++      return PANVK_DESC_TABLE_TES_DYN_SSBOS;
+    default:
+       assert(!"Invalid stage");
+       return ~0;
+@@ -1232,6 +1237,12 @@ create_copy_table(nir_shader *nir, struct lower_desc_ctx *ctx)
+       /* Dummy sampler comes after the vertex attributes. */
+       dummy_sampler_idx = 16;
+       break;
++   case MESA_SHADER_TESS_CTRL:
++   case MESA_SHADER_TESS_EVAL:
++   case MESA_SHADER_GEOMETRY:
++      /* Dummy sampler comes first. */
++      dummy_sampler_idx = 0;
++      break;
+    case MESA_SHADER_FRAGMENT:
+       /* Dummy sampler comes after the varyings. */
+       dummy_sampler_idx = desc_info->num_varying_attr_descs;
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Advertise tessellation and optional vertex stores on Bifrost. */
+ /* Modified 2026-12-19: Hide the incremental present extension on PIE. */
+ /* Modified 2026-12-18: Advertise IOSurface imports and gate placed mapping. */
+ /* Modified 2026-12-15: Report the PIE Vulkan allocation count. */
+@@ -29,6 +30,7 @@
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_draw.h"
+ #include "panvk_descriptor_set_layout.h"
++#include "panvk_device.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
+ 
+@@ -330,6 +332,17 @@ has_texture_compression_bc(const struct panvk_physical_device *physical_device)
+       BITFIELD_BIT(MALI_BC6H_UF16) | BITFIELD_BIT(MALI_BC7_UNORM));
+ }
+ 
++static bool
++has_tessellation(const struct panvk_instance *instance)
++{
++#if PAN_ARCH == 7
++   return instance->drirc.misc.enable_tessellation &&
++          panvk_per_arch(tess_max_pass_size)() != 0;
++#else
++   return false;
++#endif
++}
++
+ void
+ panvk_per_arch(get_physical_device_features)(
+    const struct panvk_instance *instance,
+@@ -345,7 +358,7 @@ panvk_per_arch(get_physical_device_features)(
+       .imageCubeArray = true,
+       .independentBlend = true,
+       .geometryShader = false,
+-      .tessellationShader = false,
++      .tessellationShader = has_tessellation(instance),
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+       .logicOp = true,
+@@ -369,6 +382,7 @@ panvk_per_arch(get_physical_device_features)(
+          indices anymore. */
+       .vertexPipelineStoresAndAtomics =
+          (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
++         (PAN_ARCH == 7 && instance->drirc.misc.enable_bifrost_vertex_stores) ||
+          instance->drirc.misc.force_enable_shader_atomics,
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize = false,
+@@ -883,6 +897,7 @@ panvk_per_arch(get_physical_device_properties)(
+    os_get_page_size(&os_page_size);
+ 
+    const bool has_disk_cache = device->vk.disk_cache != NULL;
++   const bool has_tess = has_tessellation(instance);
+ 
+    /* Ensure that the max threads count per workgroup is valid for Bifrost */
+    assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
+@@ -990,15 +1005,15 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxVertexInputBindingStride = MESA_VK_MAX_VERTEX_BINDING_STRIDE,
+       /* 32 vec4 varyings. */
+       .maxVertexOutputComponents = 128,
+-      /* Tesselation shaders not supported. */
+-      .maxTessellationGenerationLevel = 0,
+-      .maxTessellationPatchSize = 0,
+-      .maxTessellationControlPerVertexInputComponents = 0,
+-      .maxTessellationControlPerVertexOutputComponents = 0,
+-      .maxTessellationControlPerPatchOutputComponents = 0,
+-      .maxTessellationControlTotalOutputComponents = 0,
+-      .maxTessellationEvaluationInputComponents = 0,
+-      .maxTessellationEvaluationOutputComponents = 0,
++      /* Tessellation limits */
++      .maxTessellationGenerationLevel = has_tess ? 64 : 0,
++      .maxTessellationPatchSize = has_tess ? 32 : 0,
++      .maxTessellationControlPerVertexInputComponents = has_tess ? 128 : 0,
++      .maxTessellationControlPerVertexOutputComponents = has_tess ? 128 : 0,
++      .maxTessellationControlPerPatchOutputComponents = has_tess ? 120 : 0,
++      .maxTessellationControlTotalOutputComponents = has_tess ? 4216 : 0,
++      .maxTessellationEvaluationInputComponents = has_tess ? 128 : 0,
++      .maxTessellationEvaluationOutputComponents = has_tess ? 128 : 0,
+       /* Geometry shaders not supported. */
+       .maxGeometryShaderInvocations = 0,
+       .maxGeometryInputComponents = 0,
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Compile tessellation shaders and pass the patch number to fragment shaders. */
+ 
+ #include "genxml/gen_macros.h"
+ 
+@@ -107,8 +108,7 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       val = load_sysval(b, graphics, bit_size, layer_id);
+       break;
+    case nir_intrinsic_load_view_index:
+-      assert(b->shader->info.stage != MESA_SHADER_COMPUTE);
+-      if (ctx->state->mv->view_mask == 0)
++      if (!ctx->state || ctx->state->mv->view_mask == 0)
+          val = nir_imm_zero(b, 1, 32);
+       else
+          val = load_sysval(b, graphics, bit_size, layer_id);
+@@ -146,7 +146,8 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       /* TODO: We only implement single-draw direct and indirect draws, so this
+        * is sufficient. We'll revisit this when we get around to implementing
+        * multidraw. */
+-      assert(b->shader->info.stage == MESA_SHADER_VERTEX);
++      assert(b->shader->info.stage == MESA_SHADER_VERTEX ||
++             b->shader->info.stage == MESA_SHADER_COMPUTE);
+       val = nir_imm_int(b, 0);
+       break;
+ 
+@@ -210,6 +211,14 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
+       val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
+       break;
+ 
++   case nir_intrinsic_load_vertex_param_buffer_poly:
++      val = load_sysval(b, graphics, bit_size, poly.vertex_params);
++      break;
++
++   case nir_intrinsic_load_tess_param_buffer_poly:
++      val = load_sysval(b, graphics, bit_size, poly.tess_params);
++      break;
++
+    default:
+       return false;
+    }
+@@ -995,8 +1004,6 @@ panvk_lower_nir_io(nir_shader *nir)
+     * instructions.
+     */
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+-
+-   pan_nir_lower_mediump_io(nir);
+ }
+ 
+ static VkResult
+@@ -1404,12 +1411,30 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
+ 
+ static const struct vk_shader_ops panvk_shader_ops;
+ 
++#if PAN_ARCH < 9
++/* For variants that run as another stage than the API stage: images start at
++ * image_base in the attribute table.
++ */
++static void
++panvk_set_attribute_count(const struct panvk_shader *shader,
++                          struct panvk_shader_variant *variant,
++                          uint32_t attribute_count, uint32_t image_base)
++{
++   uint32_t images =
++      shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
++
++   variant->info.attribute_count =
++      images ? image_base + images : attribute_count;
++}
++#endif
++
+ static VkResult
+ panvk_compile_shader(struct panvk_device *dev,
+                      struct vk_shader_compile_info *info,
+                      const struct vk_graphics_pipeline_state *state,
+                      const struct pan_varying_layout *vs_varying_layout,
+                      const uint32_t *noperspective_varyings,
++                     bool write_patch_id,
+                      const VkAllocationCallbacks *pAllocator,
+                      struct vk_shader **shader_out)
+ {
+@@ -1419,14 +1444,19 @@ panvk_compile_shader(struct panvk_device *dev,
+    struct panvk_shader *shader;
+    VkResult result;
+ 
+-   size_t size =
+-      sizeof(struct panvk_shader) + sizeof(struct panvk_shader_variant) *
+-                                       panvk_shader_num_variants(info->stage);
++   const bool needs_sw =
++      PAN_ARCH == 7 && info->stage == MESA_SHADER_VERTEX &&
++      (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
++   const unsigned variant_count = needs_sw ? PANVK_VS_VARIANTS : 1;
++   size_t size = sizeof(struct panvk_shader) +
++                 sizeof(struct panvk_shader_variant) * variant_count;
+    shader = vk_shader_zalloc(&dev->vk, &panvk_shader_ops, info->stage,
+                              pAllocator, size);
+    if (shader == NULL)
+       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   shader->variant_count = variant_count;
++
+    nir_variable_mode robust_modes = 0;
+    if (info->robustness->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+       robust_modes |= nir_var_mem_ubo;
+@@ -1443,10 +1473,23 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+    switch (info->stage) {
+    case MESA_SHADER_VERTEX: {
+-      const enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
+-      for (enum panvk_vs_variant v = 0; v <= last_variant; v++) {
++      const bool needs_hw =
++         !needs_sw ||
++         info->next_stage_mask != VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
++      const enum panvk_vs_variant last_variant =
++         needs_sw ? PANVK_VS_VARIANT_SW : PANVK_VS_VARIANT_HW;
++
++      panvk_lower_nir(dev, info->nir, info->set_layout_count,
++                      info->set_layouts, info->robustness, state,
++                      &shader->desc_info, false);
++
++      for (enum panvk_vs_variant v = needs_hw ? PANVK_VS_VARIANT_HW
++                                              : PANVK_VS_VARIANT_SW;
++           v <= last_variant; v++) {
+          struct panvk_shader_variant *variant = &shader->variants[v];
+ 
++         struct pan_compile_inputs variant_inputs = inputs;
++
+          /* Each variant gets its own NIR. To save an extra clone, we use the
+           * original NIR for the last stage.
+           */
+@@ -1454,14 +1497,10 @@ panvk_compile_shader(struct panvk_device *dev,
+          nir_shader *nir =
+             clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
+ 
+-         panvk_lower_nir(dev, nir, info->set_layout_count,
+-                         info->set_layouts, info->robustness,
+-                         state, &shader->desc_info, false);
+-
+ #if PAN_ARCH >= 10 && PAN_ARCH < 14
+-         if (inputs.view_mask) {
++         if (variant_inputs.view_mask) {
+             nir_lower_multiview_options options = {
+-               .view_mask = inputs.view_mask,
++               .view_mask = variant_inputs.view_mask,
+                .allowed_per_view_outputs = ~0
+             };
+ 
+@@ -1494,6 +1533,8 @@ panvk_compile_shader(struct panvk_device *dev,
+          }
+          nir_assign_io_var_locations(nir, nir_var_shader_out);
+          panvk_lower_nir_io(nir);
++         if (v == PANVK_VS_VARIANT_HW)
++            pan_nir_lower_mediump_io(nir);
+          /* This somehow folds the location for multi-slot nir_load/nir_store */
+          NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
+@@ -1501,15 +1542,27 @@ panvk_compile_shader(struct panvk_device *dev,
+          if (v == PANVK_VS_VARIANT_HW) {
+             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
+             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
+-            inputs.varying_layout = &varying_layout;
++            variant_inputs.varying_layout = &varying_layout;
+          }
+ 
++#if PAN_ARCH < 9
++         uint32_t attrib_count = 0;
++         if (v == PANVK_VS_VARIANT_SW)
++            attrib_count = panvk_per_arch(nir_lower_sw_vs)(nir, &shader->tess);
++#endif
++
+          variant->own_bin = true;
+ 
+-         result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+-                                    noperspective_varyings,
++         result = panvk_compile_nir(dev, nir, info->flags, &variant_inputs,
++                                    state, noperspective_varyings,
+                                     &shader->desc_info, variant);
+ 
++#if PAN_ARCH < 9
++         if (v == PANVK_VS_VARIANT_SW)
++            panvk_set_attribute_count(shader, variant, attrib_count,
++                                      MAX_VS_ATTRIBS);
++#endif
++
+          /* If we cloned, it's our job to clean up */
+          if (clone_nir)
+             ralloc_free(nir);
+@@ -1554,6 +1607,10 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
++#if PAN_ARCH < 9
++      panvk_per_arch(nir_lower_fs_primitive_id)(nir, vs_varying_layout);
++#endif
++      pan_nir_lower_mediump_io(nir);
+ 
+       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+        * to a driver-provided FAU instead of using the blend descriptors
+@@ -1626,6 +1683,63 @@ panvk_compile_shader(struct panvk_device *dev,
+       break;
+    }
+ 
++#if PAN_ARCH < 9
++   case MESA_SHADER_TESS_CTRL:
++   case MESA_SHADER_TESS_EVAL: {
++      struct panvk_shader_variant *variant = &shader->variants[0];
++      nir_shader *nir = info->nir;
++      struct pan_varying_layout varying_layout;
++
++      NIR_PASS(_, nir, nir_lower_tess_level_array_vars_to_vec);
++
++      panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
++                      info->robustness, state, &shader->desc_info, false);
++
++      nir_assign_io_var_locations(nir, nir_var_shader_in);
++      nir_assign_io_var_locations(nir, nir_var_shader_out);
++
++      /* libpoly takes indirect offsets for everything it lowers */
++      NIR_PASS(_, nir, nir_lower_var_copies);
++      NIR_PASS(_, nir, nir_lower_io,
++               info->stage == MESA_SHADER_TESS_CTRL
++                  ? nir_var_shader_in | nir_var_shader_out
++                  : nir_var_shader_in,
++               glsl_type_size, 0);
++
++      if (info->stage == MESA_SHADER_TESS_CTRL) {
++         NIR_PASS(_, nir, nir_opt_constant_folding);
++         panvk_per_arch(nir_lower_tcs)(nir, &shader->tess);
++      } else {
++         panvk_lower_nir_io(nir);
++         if (write_patch_id)
++            panvk_per_arch(nir_write_patch_id)(nir);
++         panvk_per_arch(nir_lower_tes)(nir, &shader->tess);
++         pan_nir_lower_mediump_io(nir);
++         NIR_PASS(_, nir, nir_opt_constant_folding);
++
++         pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
++         pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
++         inputs.varying_layout = &varying_layout;
++
++         /* IDVS runs the stores of a vertex shader twice */
++         inputs.no_idvs = nir->info.writes_memory;
++      }
++
++      variant->own_bin = true;
++
++      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
++                                 noperspective_varyings, &shader->desc_info,
++                                 variant);
++      if (result != VK_SUCCESS) {
++         panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
++         return result;
++      }
++
++      panvk_set_attribute_count(shader, variant, 0, 0);
++      break;
++   }
++#endif
++
+    default:
+       UNREACHABLE("Unknown shader stage");
+    }
+@@ -1653,15 +1767,14 @@ panvk_per_arch(create_shader_from_binary)(struct panvk_device *dev,
+    struct panvk_shader *shader;
+    VkResult result;
+ 
+-   size_t size =
+-      sizeof(struct panvk_shader) + sizeof(struct panvk_shader_variant) *
+-                                       panvk_shader_num_variants(info->stage);
++   size_t size = sizeof(struct panvk_shader) +
++                 sizeof(struct panvk_shader_variant);
+    shader = vk_shader_zalloc(&dev->vk, &panvk_shader_ops, info->stage,
+                              &dev->vk.alloc, size);
+    if (shader == NULL)
+       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   assert(panvk_shader_num_variants(info->stage) == 1);
++   shader->variant_count = 1;
+ 
+    struct panvk_shader_variant *variant = &shader->variants[0];
+    variant->info = *info;
+@@ -1695,6 +1808,7 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+    struct panvk_device *dev = to_panvk_device(vk_dev);
+    bool use_static_noperspective = false;
+    uint32_t noperspective_varyings = 0;
++   bool write_patch_id = true;
+    VkResult result;
+    int32_t i;
+ 
+@@ -1706,6 +1820,13 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+       nir_shader *nir = infos[shader_count - 1].nir;
+       noperspective_varyings = pan_nir_collect_noperspective_varyings_fs(nir);
+       use_static_noperspective = true;
++
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      write_patch_id =
++         shader_count < 2 ||
++         infos[shader_count - 2].next_stage_mask !=
++            VK_SHADER_STAGE_FRAGMENT_BIT ||
++         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+    }
+ 
+    /* Vulkan runtime passes us shaders in stage order */
+@@ -1735,7 +1856,8 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+       }
+ 
+       result = panvk_compile_shader(dev, &infos[i], state, vs_varying_layout,
+-                                    noperspective_varyings_ptr, pAllocator,
++                                    noperspective_varyings_ptr,
++                                    write_patch_id, pAllocator,
+                                     &shaders_out[i]);
+ 
+       if (result != VK_SUCCESS)
+@@ -1964,17 +2086,22 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+    VkResult result;
+ 
+    mesa_shader_stage stage = blob_read_uint8(blob);
+-   if (blob->overrun)
++   unsigned variant_count =
++      stage == MESA_SHADER_VERTEX ? blob_read_uint8(blob) : 1;
++   if (blob->overrun || !variant_count || variant_count > PANVK_VS_VARIANTS)
+       return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+ 
+    size_t size =
+       sizeof(struct panvk_shader) +
+-      sizeof(struct panvk_shader_variant) * panvk_shader_num_variants(stage);
++      sizeof(struct panvk_shader_variant) * variant_count;
+    shader =
+       vk_shader_zalloc(vk_dev, &panvk_shader_ops, stage, pAllocator, size);
+    if (shader == NULL)
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   shader->variant_count = variant_count;
++   blob_copy_bytes(blob, &shader->tess, sizeof(shader->tess));
++
+    result = shader_desc_info_deserialize(device, blob, shader);
+    if (result != VK_SUCCESS) {
+       panvk_shader_destroy(vk_dev, &shader->vk, pAllocator);
+@@ -2088,7 +2215,10 @@ panvk_shader_serialize(struct vk_device *vk_dev,
+       container_of(vk_shader, struct panvk_shader, vk);
+ 
+    blob_write_uint8(blob, vk_shader->stage);
++   if (vk_shader->stage == MESA_SHADER_VERTEX)
++      blob_write_uint8(blob, shader->variant_count);
+ 
++   blob_write_bytes(blob, &shader->tess, sizeof(shader->tess));
+    shader_desc_info_serialize(blob, shader);
+ 
+    panvk_shader_foreach_variant(shader, variant) {
+@@ -2328,6 +2458,12 @@ varying_buf_id(gl_varying_slot loc)
+    }
+ }
+ 
++static bool
++is_special_varying(gl_varying_slot loc)
++{
++   return loc < VARYING_SLOT_VAR0 && loc != PANVK_VARYING_SLOT_PATCH_ID;
++}
++
+ static mali_pixel_format
+ varying_format(gl_varying_slot loc, enum pipe_format pfmt)
+ {
+@@ -2380,7 +2516,7 @@ emit_varying_attrs(struct panvk_pool *desc_pool,
+             gl_varying_slot loc = slot->location;
+ 
+             enum pipe_format pfmt = PIPE_FORMAT_NONE;
+-            bool is_hw = loc < VARYING_SLOT_VAR0;
++            bool is_hw = is_special_varying(loc);
+             bool is_present = is_hw || bit_sizes[loc] != 0;
+ 
+             if (is_present && !is_hw) {
+@@ -2457,7 +2593,7 @@ panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
+ 
+       const gl_varying_slot pos = fs_var->location;
+       /* Skip special varyings. */
+-      if (pos < VARYING_SLOT_VAR0)
++      if (is_special_varying(pos))
+          continue;
+ 
+       /* Special buffers are handled explicitly before this loop, everything
+@@ -2520,6 +2656,27 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
+          gfx_state_set_dirty(cmd, VS_PUSH_UNIFORMS);
+       }
+       break;
++   case MESA_SHADER_TESS_CTRL:
++      if (cmd->state.gfx.tcs.shader != shader) {
++         cmd->state.gfx.tcs.shader = shader;
++         gfx_state_set_dirty(cmd, TCS);
++         gfx_state_set_dirty(cmd, TCS_PUSH_UNIFORMS);
++      }
++      break;
++   case MESA_SHADER_TESS_EVAL:
++      if (cmd->state.gfx.tes.shader != shader) {
++         cmd->state.gfx.tes.shader = shader;
++         gfx_state_set_dirty(cmd, TES);
++         gfx_state_set_dirty(cmd, TES_PUSH_UNIFORMS);
++      }
++      break;
++   case MESA_SHADER_GEOMETRY:
++      if (cmd->state.gfx.gs.shader != shader) {
++         cmd->state.gfx.gs.shader = shader;
++         gfx_state_set_dirty(cmd, GS);
++         gfx_state_set_dirty(cmd, GS_PUSH_UNIFORMS);
++      }
++      break;
+    case MESA_SHADER_FRAGMENT:
+       if (cmd->state.gfx.fs.shader != shader) {
+          cmd->state.gfx.fs.shader = shader;
+@@ -2645,8 +2802,8 @@ VkResult panvk_per_arch(create_shader)(
+    panvk_preprocess_nir(dev->vk.physical, nir, &rs);
+ 
+    struct vk_shader *vk_shader;
+-   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, NULL, NULL,
+-                                          &vk_shader);
++   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, NULL, false,
++                                          NULL, &vk_shader);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+--- a/src/poly/cl/tessellation.cl
++++ b/src/poly/cl/tessellation.cl
+@@ -2,6 +2,7 @@
+  * Copyright 2023 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #include "poly/geometry.h"
+ #include "poly/tessellator.h"
+@@ -114,6 +115,41 @@ poly_tes_in_address(constant struct poly_tess_params *p, uint raw_id, uint vtx_i
+                                p->tcs_per_vertex_outputs);
+ }
+ 
++static uint2
++load_dense_point(constant struct poly_tess_params *p, uint raw_id)
++{
++   /* The points do not change while the tess eval shader runs */
++   uintptr_t addr = (uintptr_t)&p->patch_coord_buffer[raw_id];
++   return *((constant uint2 *)addr);
++}
++
++uint
++poly_tes_patch_id_dense(constant struct poly_tess_params *p, uint raw_id)
++{
++   return p->first_patch + (poly_tess_point_patch(load_dense_point(p, raw_id)) %
++                            p->patches_per_instance);
++}
++
++float2
++poly_load_tess_coord_dense(constant struct poly_tess_params *p, uint raw_id)
++{
++   uint2 fixed = load_dense_point(p, raw_id) & POLY_TESS_COORD_MASK;
++
++   /* Convert fixed point to float */
++   return convert_float2(fixed) / (1u << 16);
++}
++
++uintptr_t
++poly_tes_in_address_dense(constant struct poly_tess_params *p, uint raw_id,
++                          uint vtx_id, gl_varying_slot location)
++{
++   uint patch = poly_tess_point_patch(load_dense_point(p, raw_id));
++
++   return poly_tcs_out_address(p, patch, vtx_id, location,
++                               p->tcs_patch_constants, p->output_patch_size,
++                               p->tcs_per_vertex_outputs);
++}
++
+ float4
+ poly_tess_level_outer_default(constant struct poly_tess_params *p)
+ {
+--- a/src/poly/cl/tessellator.h
++++ b/src/poly/cl/tessellator.h
+@@ -19,6 +19,7 @@
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+ */
++/* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #ifndef __OPENCL_VERSION__
+ #error "Tessellator should only be imported by OpenCL C code"
+@@ -70,42 +71,33 @@ typedef struct TESS_FACTOR_CONTEXT {
+    int splitPointOnFloorHalfTessFactor;
+ } TESS_FACTOR_CONTEXT;
+ 
++/* Remapping of the point numbers of one of the two rows given to Stitch*().
++ * badValue becomes replacementValue. Other values are XORed with invertMask,
++ * which is 0 or -1, and then added to delta.
++ */
+ struct INDEX_PATCH_CONTEXT {
+-   int insidePointIndexDeltaToRealValue;
+-   int insidePointIndexBadValue;
+-   int insidePointIndexReplacementValue;
+-   int outsidePointIndexPatchBase;
+-   int outsidePointIndexDeltaToRealValue;
+-   int outsidePointIndexBadValue;
+-   int outsidePointIndexReplacementValue;
+-};
+-
+-struct INDEX_PATCH_CONTEXT2 {
+-   int baseIndexToInvert;
+-   int indexInversionEndPoint;
+-   int cornerCaseBadValue;
+-   int cornerCaseReplacementValue;
++   int badValue;
++   int replacementValue;
++   int invertMask;
++   int delta;
+ };
+ 
+ struct CHWTessellator {
+    enum poly_tess_mode mode;
+    uint index_bias;
+ 
++   /* Dense mode: patch ID in the bits of u/v above the coordinate, else 0 */
++   uint2 point_tag;
++
+    // array where we will store u/v's for the points we generate
+    global struct poly_tess_point *Point;
+ 
+    // array where we will store index topology
+    global void *Index;
+ 
+-   // A second index patch we have to do handles the leftover strip of quads in
+-   // the middle of an odd quad patch after finishing all the concentric rings.
+-   // This also handles the leftover strip of points in the middle of an even
+-   // quad patch, when stitching the row of triangles up the left side (V major
+-   // quad) or bottom (U major quad) of the inner ring
+-   bool bUsingPatchedIndices;
+-   bool bUsingPatchedIndices2;
+-   struct INDEX_PATCH_CONTEXT IndexPatchCtx;
+-   struct INDEX_PATCH_CONTEXT2 IndexPatchCtx2;
++   // Index patches for the inside and the outside row of points
++   struct INDEX_PATCH_CONTEXT InsidePatch;
++   struct INDEX_PATCH_CONTEXT OutsidePatch;
+ };
+ 
+ #define FXP_INTEGER_BITS  15
+@@ -173,6 +165,59 @@ poly_draw_empty(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+ {
+    if (mode == POLY_TESS_MODE_COUNT) {
+       p->counts[patch] = 0;
++
++      if (p->vertex_counts)
++         p->vertex_counts[patch] = 0;
++   }
++}
++
++/*
++ * Dense mode: record the number of domain points of a patch in COUNT mode.
++ */
++static inline void
++poly_count_points(constant struct poly_tess_params *p,
++                  enum poly_tess_mode mode, uint patch, uint count)
++{
++   if (mode == POLY_TESS_MODE_COUNT && p->vertex_counts)
++      p->vertex_counts[patch] = count;
++}
++
++/*
++ * Dense mode: first vertex of a patch, after an inclusive prefix sum of
++ * p->vertex_counts.
++ */
++static inline uint
++poly_dense_vertex_base(constant struct poly_tess_params *p, uint patch)
++{
++   return patch ? p->vertex_counts[patch - 1] : 0;
++}
++
++static inline void
++ResetPatches(private struct CHWTessellator *ctx)
++{
++   ctx->InsidePatch.badValue = ctx->OutsidePatch.badValue = -1;
++   ctx->InsidePatch.replacementValue = ctx->OutsidePatch.replacementValue = 0;
++   ctx->InsidePatch.invertMask = 0;
++   ctx->InsidePatch.delta = 0;
++}
++
++static inline void
++poly_tess_init_ctx(private struct CHWTessellator *ctx,
++                   constant struct poly_tess_params *p,
++                   enum poly_tess_mode mode, uint patch)
++{
++   ctx->mode = mode;
++   ctx->index_bias = 0;
++   ctx->point_tag = 0;
++   ResetPatches(ctx);
++
++   if (!p->vertex_counts) {
++      ctx->index_bias = patch * POLY_TES_PATCH_ID_STRIDE;
++   } else {
++      if (mode != POLY_TESS_MODE_COUNT)
++         ctx->index_bias = poly_dense_vertex_base(p, patch);
++
++      ctx->point_tag = poly_tess_point_tag(patch);
+    }
+ }
+ 
+@@ -192,6 +237,9 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+       atomic_fetch_add((volatile atomic_uint *)(p->statistic), count);
+    }
+ 
++   if (p->vertex_counts)
++      return &p->patch_coord_buffer[poly_dense_vertex_base(p, patch)];
++
+    uint32_t elsize_B = sizeof(struct poly_tess_point);
+    uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count, 16);
+    uint32_t alloc_el = alloc_B / elsize_B;
+@@ -270,37 +318,35 @@ fxpFloor(const FXP input)
+ }
+ 
+ static inline int
+-PatchIndexValue(private struct CHWTessellator *ctx, int index)
++InsideIndex(private struct CHWTessellator *ctx, int index)
+ {
+-   if (ctx->bUsingPatchedIndices) {
+-      // assumed remapped outide indices are > remapped inside vertices
+-      if (index >= ctx->IndexPatchCtx.outsidePointIndexPatchBase) {
+-         if (index == ctx->IndexPatchCtx.outsidePointIndexBadValue)
+-            return ctx->IndexPatchCtx.outsidePointIndexReplacementValue;
+-         else
+-            return index + ctx->IndexPatchCtx.outsidePointIndexDeltaToRealValue;
+-      } else {
+-         if (index == ctx->IndexPatchCtx.insidePointIndexBadValue)
+-            return ctx->IndexPatchCtx.insidePointIndexReplacementValue;
+-         else
+-            return index + ctx->IndexPatchCtx.insidePointIndexDeltaToRealValue;
+-      }
+-   } else if (ctx->bUsingPatchedIndices2) {
+-      if (index == ctx->IndexPatchCtx2.cornerCaseBadValue) {
+-         return ctx->IndexPatchCtx2.cornerCaseReplacementValue;
+-      } else if (index >= ctx->IndexPatchCtx2.baseIndexToInvert) {
+-         return ctx->IndexPatchCtx2.indexInversionEndPoint - index;
+-      }
+-   }
++   return index == ctx->InsidePatch.badValue
++             ? ctx->InsidePatch.replacementValue
++             : (index ^ ctx->InsidePatch.invertMask) + ctx->InsidePatch.delta;
++}
++
++static inline int
++OutsideIndex(private struct CHWTessellator *ctx, int index)
++{
++   return index == ctx->OutsidePatch.badValue
++             ? ctx->OutsidePatch.replacementValue
++             : index;
++}
+ 
+-   return index;
++/* Number the inside points backwards: first becomes last, and so on */
++static inline void
++InvertInside(private struct CHWTessellator *ctx, int sum)
++{
++   ctx->InsidePatch.invertMask = -1;
++   ctx->InsidePatch.delta = sum + 1;
+ }
+ 
+ static inline void
+-DefinePoint(global struct poly_tess_point *out, FXP fxpU, FXP fxpV)
++DefinePoint(private struct CHWTessellator *ctx,
++            global struct poly_tess_point *out, FXP fxpU, FXP fxpV)
+ {
+-   out->u = fxpU;
+-   out->v = fxpV;
++   out->u = fxpU | ctx->point_tag.x;
++   out->v = fxpV | ctx->point_tag.y;
+ }
+ 
+ static inline void
+@@ -308,16 +354,13 @@ DefineIndex(private struct CHWTessellator *ctx, int index,
+             int indexStorageOffset)
+ {
+    global uint32_t *indices = (global uint32_t *)ctx->Index;
+-   indices[indexStorageOffset] = ctx->index_bias + PatchIndexValue(ctx, index);
++   indices[indexStorageOffset] = ctx->index_bias + index;
+ }
+ 
+ static inline void
+ DefineTriangle(private struct CHWTessellator *ctx, int index0, int index1,
+                int index2, int indexStorageBaseOffset)
+ {
+-   index0 = PatchIndexValue(ctx, index0);
+-   index1 = PatchIndexValue(ctx, index1);
+-   index2 = PatchIndexValue(ctx, index2);
+ 
+    vstore3(ctx->index_bias + (uint3)(index0, index1, index2), 0,
+            (global uint *)ctx->Index + indexStorageBaseOffset);
+@@ -434,7 +477,9 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+    int insidePoint = insideEdgePointBaseOffset;
+    int outsidePoint = outsideEdgePointBaseOffset;
+    if (bTrapezoid) {
+-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     OutsideIndex(ctx, outsidePoint + 1),
++                     InsideIndex(ctx, insidePoint),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+       outsidePoint++;
+@@ -444,11 +489,15 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+    case DIAGONALS_INSIDE_TO_OUTSIDE:
+       // Diagonals pointing from inside edge forward towards outside edge
+       for (p = 0; p < numInsideEdgePoints - 1; p++) {
+-         DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+ 
+-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -460,10 +509,14 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+ 
+       // First half
+       for (p = 0; p < numInsideEdgePoints / 2 - 1; p++) {
+-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -471,10 +524,14 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+       }
+ 
+       // Middle
+-      DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     InsideIndex(ctx, insidePoint + 1),
++                     InsideIndex(ctx, insidePoint),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint + 1,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     OutsideIndex(ctx, outsidePoint + 1),
++                     InsideIndex(ctx, insidePoint + 1),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+       insidePoint++;
+@@ -483,10 +540,14 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+ 
+       // Second half
+       for (; p < numInsideEdgePoints; p++) {
+-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -497,10 +558,14 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+       // First half, diagonals pointing from outside of outside edge to inside of
+       // inside edge
+       for (p = 0; p < numInsideEdgePoints / 2; p++) {
+-         DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        InsideIndex(ctx, insidePoint + 1),
++                        InsideIndex(ctx, insidePoint),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint + 1,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -509,10 +574,14 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+       // Second half, diagonals pointing from inside of inside edge to outside of
+       // outside edge
+       for (; p < numInsideEdgePoints - 1; p++) {
+-         DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -521,7 +590,9 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+       break;
+    }
+    if (bTrapezoid) {
+-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     OutsideIndex(ctx, outsidePoint + 1),
++                     InsideIndex(ctx, insidePoint),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+    }
+@@ -638,7 +709,9 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
+    // since we don't start the loop at 0 below, we need a special case.
+    if (0 < outsideNumHalfTessFactorPoints) {
+       // Advance outside
+-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     OutsideIndex(ctx, outsidePoint + 1),
++                     InsideIndex(ctx, insidePoint),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+       outsidePoint++;
+@@ -649,14 +722,18 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
+ 
+       if (bound < insideNumHalfTessFactorPoints) {
+          // Advance inside
+-         DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+       }
+       if (bound < outsideNumHalfTessFactorPoints) {
+          // Advance outside
+-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          outsidePoint++;
+@@ -667,23 +744,31 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
+        insideEdgeTessFactorOdd) {
+       if (insideEdgeTessFactorOdd == outsideTessFactorOdd) {
+          // Quad in the middle
+-         DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+-         DefineTriangle(ctx, insidePoint + 1, outsidePoint, outsidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint + 1),
++                        OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+          outsidePoint++;
+       } else if (!insideEdgeTessFactorOdd) {
+          // Triangle pointing inside
+-         DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          outsidePoint++;
+       } else {
+          // Triangle pointing outside
+-         DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -696,14 +781,18 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
+ 
+       if (bound < outsideNumHalfTessFactorPoints) {
+          // Advance outside
+-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++         DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                        OutsideIndex(ctx, outsidePoint + 1),
++                        InsideIndex(ctx, insidePoint),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          outsidePoint++;
+       }
+       if (bound < insideNumHalfTessFactorPoints) {
+          // Advance inside
+-         DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
++         DefineTriangle(ctx, InsideIndex(ctx, insidePoint),
++                        OutsideIndex(ctx, outsidePoint),
++                        InsideIndex(ctx, insidePoint + 1),
+                         baseIndexOffset);
+          baseIndexOffset += 3;
+          insidePoint++;
+@@ -712,7 +801,9 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
+    // Below case is not needed if we didn't optimize loop above and made it run
+    // from 31 down to 0.
+    if (0 < outsideNumHalfTessFactorPoints) {
+-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
++      DefineTriangle(ctx, OutsideIndex(ctx, outsidePoint),
++                     OutsideIndex(ctx, outsidePoint + 1),
++                     InsideIndex(ctx, insidePoint),
+                      baseIndexOffset);
+       baseIndexOffset += 3;
+       outsidePoint++;
+@@ -772,8 +863,12 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
+    int numLines =
+       NumPointsForTessFactor(lineDensityOdd, fxpTessFactor_V_LineDensity) - 1;
+ 
++   struct CHWTessellator ctx;
++   poly_tess_init_ctx(&ctx, p, mode, patch);
++
+    /* Points */
+    uint num_points = numPointsPerLine * numLines;
++   poly_count_points(p, mode, patch, num_points);
+    if (mode != POLY_TESS_MODE_COUNT) {
+       global struct poly_tess_point *points =
+          poly_heap_alloc_points(p, patch, num_points);
+@@ -786,16 +881,11 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
+             FXP fxpU =
+                PlacePointIn1D(&lineDetailTessFactorCtx, lineDetailOdd, point);
+ 
+-            DefinePoint(&points[pointOffset++], fxpU, fxpV);
++            DefinePoint(&ctx, &points[pointOffset++], fxpU, fxpV);
+          }
+       }
+    }
+ 
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
+-
+    /* Connectivity */
+    if (!p->points_mode) {
+       uint num_indices = numLines * (numPointsPerLine - 1) * 2;
+@@ -831,10 +921,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+    float tessFactor_Weq0 = factors[2];
+    float insideTessFactor_f = factors[4];
+ 
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
++   struct CHWTessellator ctx;
++   poly_tess_init_ctx(&ctx, p, mode, patch);
+ 
+    // Is the patch culled? NaN will pass.
+    if (!(tessFactor_Ueq0 > 0) || !(tessFactor_Veq0 > 0) ||
+@@ -900,16 +988,17 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+          /* Just do minimum tess factor */
+          if (mode == POLY_TESS_MODE_COUNT) {
+             p->counts[patch] = 3;
++            poly_count_points(p, mode, patch, 3);
+             return;
+          }
+ 
+          global struct poly_tess_point *points =
+             poly_heap_alloc_points(p, patch, 3);
+ 
+-         DefinePoint(&points[0], 0,
++         DefinePoint(&ctx, &points[0], 0,
+                      FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
+-         DefinePoint(&points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
+-         DefinePoint(&points[2], FXP_ONE,
++         DefinePoint(&ctx, &points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
++         DefinePoint(&ctx, &points[2], FXP_ONE,
+                      0); // U=1 (beginning of Weq0 edge UV)
+ 
+          if (!p->points_mode) {
+@@ -964,6 +1053,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+    }
+ 
+    /* GENERATE POINTS */
++   poly_count_points(p, mode, patch, NumPoints);
++
+    if (mode != POLY_TESS_MODE_COUNT) {
+       ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+ 
+@@ -983,7 +1074,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+ 
+             FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
+                                           outsideTessFactorOdd[edge], q);
+-            DefinePoint(&ctx.Point[pointOffset], (edge == 0) ? 0 : fxpParam,
++            DefinePoint(&ctx, &ctx.Point[pointOffset], (edge == 0) ? 0 : fxpParam,
+                         (edge == 0)   ? fxpParam
+                         : (edge == 2) ? FXP_ONE - fxpParam
+                                       : 0);
+@@ -1030,7 +1121,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+                // we know this fixed point math won't over/underflow
+                FXP tmp = fxpParam - (fxpPerpParam + 1 /*round*/) / deriv;
+ 
+-               DefinePoint(&ctx.Point[pointOffset],
++               DefinePoint(&ctx, &ctx.Point[pointOffset],
+                            edge > 0 ? tmp : fxpPerpParam,
+                            edge == 0   ? tmp
+                            : edge == 1 ? fxpPerpParam
+@@ -1040,7 +1131,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+       }
+       if (!insideTessFactorOdd) {
+          // Last point is the point at the center.
+-         DefinePoint(&ctx.Point[pointOffset], FXP_ONE_THIRD, FXP_ONE_THIRD);
++         DefinePoint(&ctx, &ctx.Point[pointOffset], FXP_ONE_THIRD, FXP_ONE_THIRD);
+       }
+    }
+ 
+@@ -1087,48 +1178,30 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+ 
+             int numTriangles = numPointsForInsideEdge + outsidePoints - 2;
+ 
+-            int insideBaseOffset;
+-            int outsideBaseOffset;
+             if (edge == 2) {
+-               ctx.IndexPatchCtx.insidePointIndexDeltaToRealValue =
+-                  insideOffset;
+-               ctx.IndexPatchCtx.insidePointIndexBadValue =
+-                  numPointsForInsideEdge - 1;
+-               ctx.IndexPatchCtx.insidePointIndexReplacementValue =
+-                  edge0InsidePointBaseOffset;
+-               ctx.IndexPatchCtx.outsidePointIndexPatchBase =
+-                  ctx.IndexPatchCtx.insidePointIndexBadValue +
+-                  1; // past inside patched index range
+-               ctx.IndexPatchCtx.outsidePointIndexDeltaToRealValue =
+-                  outsideEdgePointBaseOffset -
+-                  ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+-               ctx.IndexPatchCtx.outsidePointIndexBadValue =
+-                  ctx.IndexPatchCtx.outsidePointIndexPatchBase + outsidePoints -
+-                  1;
+-               ctx.IndexPatchCtx.outsidePointIndexReplacementValue =
+-                  edge0OutsidePointBaseOffset;
+-               ctx.bUsingPatchedIndices = true;
+-               insideBaseOffset = 0;
+-               outsideBaseOffset = ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+-            } else {
+-               insideBaseOffset = insideOffset;
+-               outsideBaseOffset = outsideEdgePointBaseOffset;
++               // The last point of both rows is the first point of the ring
++               ctx.InsidePatch.badValue =
++                  insideOffset + numPointsForInsideEdge - 1;
++               ctx.InsidePatch.replacementValue = edge0InsidePointBaseOffset;
++               ctx.OutsidePatch.badValue =
++                  outsideEdgePointBaseOffset + outsidePoints - 1;
++               ctx.OutsidePatch.replacementValue = edge0OutsidePointBaseOffset;
+             }
+             if (ring == 1) {
+                StitchTransition(
+-                  &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
++                  &ctx, /*baseIndexOffset: */ NumIndices, insideOffset,
+                   insideTessFactorCtx.numHalfTessFactorPoints,
+-                  insideTessFactorOdd, outsideBaseOffset,
++                  insideTessFactorOdd, outsideEdgePointBaseOffset,
+                   outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                   outsideTessFactorOdd[edge]);
+             } else {
+                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
+                              /*baseIndexOffset: */ NumIndices,
+-                             numPointsForInsideEdge, insideBaseOffset,
+-                             outsideBaseOffset);
++                             numPointsForInsideEdge, insideOffset,
++                             outsideEdgePointBaseOffset);
+             }
+             if (2 == edge) {
+-               ctx.bUsingPatchedIndices = false;
++               ResetPatches(&ctx);
+             }
+             NumIndices += numTriangles * 3;
+             outsideEdgePointBaseOffset += outsidePoints - 1;
+@@ -1160,10 +1233,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+    float insideTessFactor_U = factors[4];
+    float insideTessFactor_V = factors[5];
+ 
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
++   struct CHWTessellator ctx;
++   poly_tess_init_ctx(&ctx, p, mode, patch);
+ 
+    // Is the patch culled?
+    if (!(tessFactor_Ueq0 > 0) || // NaN will pass
+@@ -1238,6 +1309,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+           (FXP_ONE == outsideTessFactor[Ueq1]) &&
+           (FXP_ONE == outsideTessFactor[Veq1])) {
+ 
++         poly_count_points(p, mode, patch, 4);
++
+          /* Just do minimum tess factor */
+          if (!p->points_mode) {
+             ctx.Index = poly_draw(p, mode, false, patch, 6);
+@@ -1255,10 +1328,10 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+          global struct poly_tess_point *points =
+             poly_heap_alloc_points(p, patch, 4);
+ 
+-         DefinePoint(&points[0], 0, 0);
+-         DefinePoint(&points[1], FXP_ONE, 0);
+-         DefinePoint(&points[2], FXP_ONE, FXP_ONE);
+-         DefinePoint(&points[3], 0, FXP_ONE);
++         DefinePoint(&ctx, &points[0], 0, 0);
++         DefinePoint(&ctx, &points[1], FXP_ONE, 0);
++         DefinePoint(&ctx, &points[2], FXP_ONE, FXP_ONE);
++         DefinePoint(&ctx, &points[3], 0, FXP_ONE);
+          return;
+       }
+    }
+@@ -1301,6 +1374,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+                            (numPointsForInsideTessFactor[V] - 2);
+    NumPoints += numInteriorPoints;
+ 
++   poly_count_points(p, mode, patch, NumPoints);
++
+    if (mode != POLY_TESS_MODE_COUNT) {
+       ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+ 
+@@ -1318,7 +1393,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+ 
+             FXP u = odd ? fxpParam : ((edge == 2) ? FXP_ONE : 0);
+             FXP v = odd ? ((edge == 3) ? FXP_ONE : 0) : fxpParam;
+-            DefinePoint(&ctx.Point[pointOffset], u, v);
++            DefinePoint(&ctx, &ctx.Point[pointOffset], u, v);
+          }
+       }
+ 
+@@ -1354,7 +1429,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+                           : endPoint[odd_] - (p - startPoint);
+                FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[odd_],
+                                              insideTessFactorOdd[odd_], q);
+-               DefinePoint(&ctx.Point[pointOffset],
++               DefinePoint(&ctx, &ctx.Point[pointOffset],
+                            odd_ ? fxpPerpParam : fxpParam,
+                            odd_ ? fxpParam : fxpPerpParam);
+             }
+@@ -1368,7 +1443,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+          for (int p = startPoint; p <= endPoint; p++, pointOffset++) {
+             FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[U],
+                                           insideTessFactorOdd[U], p);
+-            DefinePoint(&ctx.Point[pointOffset], fxpParam, FXP_ONE_HALF);
++            DefinePoint(&ctx, &ctx.Point[pointOffset], fxpParam, FXP_ONE_HALF);
+          }
+       } else if ((numPointsForInsideTessFactor[V] >=
+                   numPointsForInsideTessFactor[U]) &&
+@@ -1378,7 +1453,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+          for (int p = endPoint; p >= startPoint; p--, pointOffset++) {
+             FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[V],
+                                           insideTessFactorOdd[V], p);
+-            DefinePoint(&ctx.Point[pointOffset], FXP_ONE_HALF, fxpParam);
++            DefinePoint(&ctx, &ctx.Point[pointOffset], FXP_ONE_HALF, fxpParam);
+          }
+       }
+    }
+@@ -1465,82 +1540,42 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+ 
+             int numTriangles =
+                numPointsForInsideEdge[odd] + numPointsForOutsideEdge_[edge] - 2;
+-            int insideBaseOffset;
+-            int outsideBaseOffset;
++            int insideBaseOffset = insideEdgePointBaseOffset_;
+ 
+             // We need to patch the indexing so Stitch() can think it sees 2
+             // sequentially increasing rows of points, even though we have
+             // wrapped around to the end of the inner and outer ring's points,
+-            // so the last point is really the first point for the ring. We make
+-            // it so that when Stitch() calls AddIndex(), that function will do
+-            // any necessary index adjustment.
++            // so the last point is really the first point for the ring.
+             if (edge == 3) {
++               ctx.OutsidePatch.badValue =
++                  outsideEdgePointBaseOffset + numPointsForOutsideEdge_[edge] - 1;
++               ctx.OutsidePatch.replacementValue = edge0OutsidePointBaseOffset;
++
+                if (ring == degeneratePointRing[odd]) {
+-                  ctx.IndexPatchCtx2.baseIndexToInvert =
+-                     insideEdgePointBaseOffset_ + 1;
+-                  ctx.IndexPatchCtx2.cornerCaseBadValue =
+-                     outsideEdgePointBaseOffset +
+-                     numPointsForOutsideEdge_[edge] - 1;
+-                  ctx.IndexPatchCtx2.cornerCaseReplacementValue =
+-                     edge0OutsidePointBaseOffset;
+-                  ctx.IndexPatchCtx2.indexInversionEndPoint =
+-                     (ctx.IndexPatchCtx2.baseIndexToInvert << 1) - 1;
+-                  insideBaseOffset = ctx.IndexPatchCtx2.baseIndexToInvert;
+-                  outsideBaseOffset = outsideEdgePointBaseOffset;
+-                  ctx.bUsingPatchedIndices2 = true;
++                  insideBaseOffset = insideEdgePointBaseOffset_ + 1;
++                  InvertInside(&ctx, (insideBaseOffset << 1) - 1);
+                } else {
+-                  ctx.IndexPatchCtx.insidePointIndexDeltaToRealValue =
+-                     insideEdgePointBaseOffset_;
+-                  ctx.IndexPatchCtx.insidePointIndexBadValue =
+-                     numPointsForInsideEdge[odd] - 1;
+-                  ctx.IndexPatchCtx.insidePointIndexReplacementValue =
+-                     edge0InsidePointBaseOffset;
+-                  ctx.IndexPatchCtx.outsidePointIndexPatchBase =
+-                     ctx.IndexPatchCtx.insidePointIndexBadValue +
+-                     1; // past inside patched index range
+-                  ctx.IndexPatchCtx.outsidePointIndexDeltaToRealValue =
+-                     outsideEdgePointBaseOffset -
+-                     ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+-                  ctx.IndexPatchCtx.outsidePointIndexBadValue =
+-                     ctx.IndexPatchCtx.outsidePointIndexPatchBase +
+-                     numPointsForOutsideEdge_[edge] - 1;
+-                  ctx.IndexPatchCtx.outsidePointIndexReplacementValue =
+-                     edge0OutsidePointBaseOffset;
+-
+-                  insideBaseOffset = 0;
+-                  outsideBaseOffset =
+-                     ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+-                  ctx.bUsingPatchedIndices = true;
++                  ctx.InsidePatch.badValue = insideEdgePointBaseOffset_ +
++                                             numPointsForInsideEdge[odd] - 1;
++                  ctx.InsidePatch.replacementValue = edge0InsidePointBaseOffset;
+                }
+             } else if ((edge == 2) && (ring == degeneratePointRing[odd])) {
+-               ctx.IndexPatchCtx2.baseIndexToInvert =
+-                  insideEdgePointBaseOffset_;
+-               ctx.IndexPatchCtx2.cornerCaseBadValue = -1;         // unused
+-               ctx.IndexPatchCtx2.cornerCaseReplacementValue = -1; // unused
+-               ctx.IndexPatchCtx2.indexInversionEndPoint =
+-                  ctx.IndexPatchCtx2.baseIndexToInvert << 1;
+-               insideBaseOffset = ctx.IndexPatchCtx2.baseIndexToInvert;
+-               outsideBaseOffset = outsideEdgePointBaseOffset;
+-               ctx.bUsingPatchedIndices2 = true;
+-            } else {
+-               insideBaseOffset = insideEdgePointBaseOffset_;
+-               outsideBaseOffset = outsideEdgePointBaseOffset;
++               InvertInside(&ctx, insideBaseOffset << 1);
+             }
+             if (ring == 1) {
+                StitchTransition(
+                   &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
+                   insideTessFactorCtx[odd].numHalfTessFactorPoints,
+-                  insideTessFactorOdd[odd], outsideBaseOffset,
++                  insideTessFactorOdd[odd], outsideEdgePointBaseOffset,
+                   outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                   outsideTessFactorOdd[edge]);
+             } else {
+                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
+                              /*baseIndexOffset: */ NumIndices,
+                              numPointsForInsideEdge[odd], insideBaseOffset,
+-                             outsideBaseOffset);
++                             outsideEdgePointBaseOffset);
+             }
+-            ctx.bUsingPatchedIndices = false;
+-            ctx.bUsingPatchedIndices2 = false;
++            ResetPatches(&ctx);
+             NumIndices += numTriangles * 3;
+             outsideEdgePointBaseOffset += numPointsForOutsideEdge_[edge] - 1;
+             if ((edge == 2) && (ring == degeneratePointRing[odd])) {
+@@ -1557,42 +1592,30 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+       // the center of the patch in this region.
+       if ((numPointsForInsideTessFactor[U] > numPointsForInsideTessFactor[V]) &&
+           insideTessFactorOdd[V]) {
+-         ctx.bUsingPatchedIndices2 = true;
+          int stripNumQuads = (((numPointsForInsideTessFactor[U] >> 1) -
+                                (numPointsForInsideTessFactor[V] >> 1))
+                               << 1) +
+                              (insideTessFactorOdd[U] ? 1 : 2);
+-         ctx.IndexPatchCtx2.baseIndexToInvert =
+-            outsideEdgePointBaseOffset + stripNumQuads + 2;
+-         ctx.IndexPatchCtx2.cornerCaseBadValue =
+-            ctx.IndexPatchCtx2.baseIndexToInvert;
+-         ctx.IndexPatchCtx2.cornerCaseReplacementValue =
+-            outsideEdgePointBaseOffset;
+-         ctx.IndexPatchCtx2.indexInversionEndPoint =
+-            ctx.IndexPatchCtx2.baseIndexToInvert +
+-            ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
++         int baseIndexToInvert = outsideEdgePointBaseOffset + stripNumQuads + 2;
++         ctx.InsidePatch.badValue = baseIndexToInvert;
++         ctx.InsidePatch.replacementValue = outsideEdgePointBaseOffset;
++         InvertInside(&ctx, (baseIndexToInvert << 1) + stripNumQuads);
+          StitchRegular(
+             &ctx, /*bTrapezoid*/ false, DIAGONALS_INSIDE_TO_OUTSIDE,
+             /*baseIndexOffset: */ NumIndices,
+             /*numInsideEdgePoints:*/ stripNumQuads + 1,
+-            /*insideEdgePointBaseOffset*/ ctx.IndexPatchCtx2.baseIndexToInvert,
++            /*insideEdgePointBaseOffset*/ baseIndexToInvert,
+             outsideEdgePointBaseOffset + 1);
+-         ctx.bUsingPatchedIndices2 = false;
+          NumIndices += stripNumQuads * 6;
+       } else if ((numPointsForInsideTessFactor[V] >=
+                   numPointsForInsideTessFactor[U]) &&
+                  insideTessFactorOdd[U]) {
+-         ctx.bUsingPatchedIndices2 = true;
+          int stripNumQuads = (((numPointsForInsideTessFactor[V] >> 1) -
+                                (numPointsForInsideTessFactor[U] >> 1))
+                               << 1) +
+                              (insideTessFactorOdd[V] ? 1 : 2);
+-         ctx.IndexPatchCtx2.baseIndexToInvert =
+-            outsideEdgePointBaseOffset + stripNumQuads + 1;
+-         ctx.IndexPatchCtx2.cornerCaseBadValue = -1; // unused
+-         ctx.IndexPatchCtx2.indexInversionEndPoint =
+-            ctx.IndexPatchCtx2.baseIndexToInvert +
+-            ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
++         int baseIndexToInvert = outsideEdgePointBaseOffset + stripNumQuads + 1;
++         InvertInside(&ctx, (baseIndexToInvert << 1) + stripNumQuads);
+          DIAGONALS diag = insideTessFactorOdd[V]
+                              ? DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE
+                              : DIAGONALS_INSIDE_TO_OUTSIDE;
+@@ -1600,9 +1623,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+             &ctx, /*bTrapezoid*/ false, diag,
+             /*baseIndexOffset: */ NumIndices,
+             /*numInsideEdgePoints:*/ stripNumQuads + 1,
+-            /*insideEdgePointBaseOffset*/ ctx.IndexPatchCtx2.baseIndexToInvert,
++            /*insideEdgePointBaseOffset*/ baseIndexToInvert,
+             outsideEdgePointBaseOffset);
+-         ctx.bUsingPatchedIndices2 = false;
+          NumIndices += stripNumQuads * 6;
+       }
+    }
+--- a/src/poly/nir/poly_nir.h
++++ b/src/poly/nir/poly_nir.h
+@@ -2,6 +2,7 @@
+  * Copyright 2023 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #pragma once
+ 
+@@ -57,6 +58,9 @@ bool poly_nir_lower_tcs(struct nir_shader *tcs,
+ 
+ bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
+ 
++/* Same, for poly_tess_params with vertex_counts set */
++bool poly_nir_lower_tes_dense(struct nir_shader *tes, bool to_hw_vs);
++
+ uint64_t poly_tcs_per_vertex_outputs(const struct nir_shader *nir);
+ 
+ unsigned poly_tcs_output_stride(const struct nir_shader *nir);
+--- a/src/poly/nir/poly_nir_lower_tess.c
++++ b/src/poly/nir/poly_nir_lower_tess.c
+@@ -2,6 +2,7 @@
+  * Copyright 2023 Alyssa Rosenzweig
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #include "poly/cl/libpoly.h"
+ #include "poly/geometry.h"
+@@ -57,7 +58,7 @@ tcs_out_addr(nir_builder *b, nir_intrinsic_instr *intr, nir_def *vertex_id)
+ }
+ 
+ static nir_def *
+-lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
++lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr, bool dense)
+ {
+    gl_varying_slot location = nir_intrinsic_io_semantics(intr).location;
+    nir_src *offset_src = nir_get_io_offset_src(intr);
+@@ -68,9 +69,12 @@ lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
+    if (intr->intrinsic == nir_intrinsic_load_per_vertex_input)
+       vertex = intr->src[0].ssa;
+ 
+-   nir_def *addr = poly_tes_in_address(b, nir_load_tess_param_buffer_poly(b),
+-                                       nir_load_vertex_id(b), vertex,
+-                                       nir_iadd_imm(b, offset, location));
++   nir_def *params = nir_load_tess_param_buffer_poly(b);
++   nir_def *vertex_id = nir_load_vertex_id(b);
++   nir_def *slot = nir_iadd_imm(b, offset, location);
++   nir_def *addr =
++      dense ? poly_tes_in_address_dense(b, params, vertex_id, vertex, slot)
++            : poly_tes_in_address(b, params, vertex_id, vertex, slot);
+ 
+    if (nir_intrinsic_has_component(intr))
+       addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
+@@ -218,14 +222,22 @@ poly_nir_lower_tcs(nir_shader *tcs, bool can_ignore_shader_out_barriers)
+ }
+ 
+ static nir_def *
+-lower_tes_impl(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++lower_tes_impl(nir_builder *b, nir_intrinsic_instr *intr, bool dense)
+ {
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_tess_coord_xy:
++      if (dense)
++         return poly_load_tess_coord_dense(
++            b, nir_load_tess_param_buffer_poly(b), nir_load_vertex_id(b));
++
+       return poly_load_tess_coord(b, nir_load_tess_param_buffer_poly(b),
+                                   nir_load_vertex_id(b));
+ 
+    case nir_intrinsic_load_primitive_id:
++      if (dense)
++         return poly_tes_patch_id_dense(b, nir_load_tess_param_buffer_poly(b),
++                                        nir_load_vertex_id(b));
++
+       return poly_tes_patch_id(b, nir_load_tess_param_buffer_poly(b),
+                                nir_load_vertex_id(b));
+ 
+@@ -233,7 +245,7 @@ lower_tes_impl(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    case nir_intrinsic_load_per_vertex_input:
+    case nir_intrinsic_load_tess_level_inner:
+    case nir_intrinsic_load_tess_level_outer:
+-      return lower_tes_load(b, intr);
++      return lower_tes_load(b, intr, dense);
+ 
+    case nir_intrinsic_load_patch_vertices_in:
+       return poly_tes_patch_vertices_in(b, nir_load_tess_param_buffer_poly(b));
+@@ -247,7 +259,7 @@ static bool
+ lower_tes(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *repl = lower_tes_impl(b, intr, data);
++   nir_def *repl = lower_tes_impl(b, intr, !!(uintptr_t)data);
+ 
+    if (repl) {
+       nir_def_replace(&intr->def, repl);
+@@ -270,13 +282,14 @@ lower_tes_indexing(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
+-bool
+-poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
++static bool
++lower_tes_shader(nir_shader *tes, bool to_hw_vs, bool dense)
+ {
+    nir_lower_tess_coord_z(
+       tes, tes->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES);
+ 
+-   nir_shader_intrinsics_pass(tes, lower_tes, nir_metadata_control_flow, NULL);
++   nir_shader_intrinsics_pass(tes, lower_tes, nir_metadata_control_flow,
++                              (void *)(uintptr_t)dense);
+ 
+    /* Points mode renders as points, make sure we write point size for the HW */
+    if (tes->info.tess.point_mode && to_hw_vs) {
+@@ -302,3 +315,15 @@ poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
+    nir_lower_idiv(tes, &(nir_lower_idiv_options){.allow_fp16 = true});
+    return nir_progress(true, nir_shader_get_entrypoint(tes), nir_metadata_none);
+ }
++
++bool
++poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
++{
++   return lower_tes_shader(tes, to_hw_vs, false);
++}
++
++bool
++poly_nir_lower_tes_dense(nir_shader *tes, bool to_hw_vs)
++{
++   return lower_tes_shader(tes, to_hw_vs, true);
++}
+--- a/src/poly/nir/poly_nir_lower_vs.c
++++ b/src/poly/nir/poly_nir_lower_vs.c
+@@ -2,6 +2,7 @@
+  * Copyright 2023 Valve Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Accept raw vertex IDs. */
+ 
+ #include "compiler/nir/nir_builder.h"
+ #include "poly/cl/libpoly.h"
+@@ -41,7 +42,8 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+-   if (intr->intrinsic == nir_intrinsic_load_vertex_id) {
++   if (intr->intrinsic == nir_intrinsic_load_vertex_id ||
++       intr->intrinsic == nir_intrinsic_load_raw_vertex_id) {
+       nir_def *id = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+       nir_def_replace(&intr->def, poly_nir_load_vertex_id(b, id));
+       return true;
+--- a/src/poly/tessellator.h
++++ b/src/poly/tessellator.h
+@@ -2,6 +2,7 @@
+  * Copyright 2024 Valve Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add dense vertex numbering. */
+ 
+ #pragma once
+ 
+@@ -28,6 +29,35 @@ struct poly_tess_point {
+ static_assert(sizeof(struct poly_tess_point) == 8,
+               "struct poly_tess_point must be 8 bytes");
+ 
++/* Dense vertex numbering, used when poly_tess_params::vertex_counts is set:
++ *
++ * - Vertices are numbered without gaps over all patches, in patch order.
++ * - patch_coord_buffer is indexed by vertex ID. coord_allocs is unused.
++ * - Both coordinates of a point use POLY_TESS_COORD_BITS bits. The bits above
++ *   hold the patch ID, low half in u and high half in v.
++ */
++#define POLY_TESS_COORD_BITS    17
++#define POLY_TESS_COORD_MASK    BITFIELD_MASK(POLY_TESS_COORD_BITS)
++#define POLY_TESS_PATCH_ID_BITS (32 - POLY_TESS_COORD_BITS)
++#define POLY_TESS_PATCH_ID_MASK BITFIELD_MASK(POLY_TESS_PATCH_ID_BITS)
++
++#ifdef __OPENCL_VERSION__
++static inline uint2
++poly_tess_point_tag(uint patch)
++{
++   return (uint2)(patch & POLY_TESS_PATCH_ID_MASK,
++                  patch >> POLY_TESS_PATCH_ID_BITS)
++          << POLY_TESS_COORD_BITS;
++}
++
++static inline uint
++poly_tess_point_patch(uint2 point)
++{
++   uint2 id = point >> POLY_TESS_COORD_BITS;
++   return id.x | (id.y << POLY_TESS_PATCH_ID_BITS);
++}
++#endif
++
+ struct poly_tess_params {
+    /* Heap to allocate tessellator outputs in */
+    DEVICE(struct poly_heap) heap;
+@@ -100,6 +130,18 @@ struct poly_tess_params {
+     * dynamically in the TES.
+     */
+    uint32_t ccw;
++
++   /* Vertex count buffer. Zero selects the sparse vertex numbering with
++    * POLY_TES_PATCH_ID_STRIDE. If set, the vertex numbering is dense: # of
++    * domain points per patch written here, then prefix summed like counts.
++    */
++   DEVICE(uint32_t) vertex_counts;
++
++   /* Primitive ID of the first patch of each instance, for a draw that is done
++    * in parts. Only used with the dense numbering.
++    */
++   uint32_t first_patch;
++   uint32_t triangles;
+ } PACKED;
+-static_assert(sizeof(struct poly_tess_params) == 34 * 4,
+-              "struct poly_tess_params must be 34 words");
++static_assert(sizeof(struct poly_tess_params) == 38 * 4,
++              "struct poly_tess_params must be 38 words");

@@ -1,0 +1,335 @@
+Description: Support 16 viewports and 16 scissors in PanVK on Bifrost v7
+ Write one viewport descriptor for each viewport. Draws use the first.
+ Write an empty viewport for a draw that has none.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-25
+---
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -9,6 +9,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Use the viewport descriptors of the draw. */
+ /* Modified 2026-12-22: Use the dynamic strides and accept draws of shader objects. */
+ /* Modified 2026-12-22: Fix images in vertex shaders. */
+ /* Modified 2026-12-22: Draw tessellated patches and use the first layer by default. */
+@@ -734,19 +735,19 @@ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
+ }
+ 
+ static void
+-panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
++panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf, uint32_t index,
+                     struct mali_viewport_packed *vpd)
+ {
+-   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+-
+-   if (vp->viewport_count < 1)
+-      return;
+-
+-   const VkViewport *viewport = &vp->viewports[0];
+-   const VkRect2D *scissor = &vp->scissors[0];
++   const struct vk_dynamic_graphics_state *dyns =
++      &cmdbuf->vk.dynamic_graphics_state;
++   const struct vk_viewport_state *vp = &dyns->vp;
++   const struct panvk_viewport_transform transform =
++      panvk_per_arch(viewport_transform)(dyns, index);
++   const VkViewport *viewport = &vp->viewports[index];
++   const VkRect2D *scissor = &vp->scissors[index];
+    float minz, maxz;
+-   panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
+-                     &minz, &maxz);
++   panvk_viewport_depth_range(vp, transform.offset[2], transform.scale[2],
++                              &minz, &maxz);
+ 
+    /* The spec says "width must be greater than 0.0" */
+    assert(viewport->width >= 0);
+@@ -792,19 +793,31 @@ panvk_draw_prepare_viewport(struct panvk_cmd_buffer *cmdbuf,
+     * As a result, we define an empty one.
+     */
+    if (!cmdbuf->state.gfx.vpd || dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
++       dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
++       dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT) ||
+        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) ||
+        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE)) {
+-      struct pan_ptr vp = panvk_cmd_alloc_desc(cmdbuf, VIEWPORT);
++      const uint32_t count = cmdbuf->vk.dynamic_graphics_state.vp.viewport_count;
++      struct pan_ptr vp =
++         panvk_cmd_alloc_desc_array(cmdbuf, MAX2(count, 1), VIEWPORT);
+       if (!vp.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+-      panvk_emit_viewport(cmdbuf, vp.cpu);
++      struct mali_viewport_packed *descs = vp.cpu;
++
++      if (!count)
++         memset(descs, 0, sizeof(*descs));
++
++      for (uint32_t i = 0; i < count; i++)
++         panvk_emit_viewport(cmdbuf, i, &descs[i]);
++
+       cmdbuf->state.gfx.vpd = vp.gpu;
+    }
+ 
++   /* No shader can select another viewport than the first one */
+    draw->viewport = cmdbuf->state.gfx.vpd;
+    return VK_SUCCESS;
+ }
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Collabora Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Add the transform of each viewport. */
+ /* Modified 2026-12-22: Add tessellation state. */
+ 
+ #ifndef PANVK_CMD_DRAW_H
+@@ -297,10 +298,20 @@ struct panvk_device_draw_context {
+ };
+ #endif
+ 
++/* Scale and offset of the viewport transform */
++struct panvk_viewport_transform {
++   float scale[3];
++   float offset[3];
++};
++
++struct panvk_viewport_transform
++panvk_per_arch(viewport_transform)(
++   const struct vk_dynamic_graphics_state *dyns, uint32_t index);
++
+ static inline void
+-panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+-                  const struct vk_viewport_state *vp,
+-                  float *z_min, float *z_max)
++panvk_viewport_depth_range(const struct vk_viewport_state *vp,
++                           float offset_z, float scale_z, float *z_min,
++                           float *z_max)
+ {
+    if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
+       *z_min = vp->depth_clamp_range.minDepthClamp;
+@@ -308,14 +319,22 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
+       return;
+    }
+ 
+-   float a = vp->depth_clip_negative_one_to_one ?
+-      state->sysvals.viewport.offset.z - state->sysvals.viewport.scale.z :
+-      state->sysvals.viewport.offset.z;
+-   float b = state->sysvals.viewport.offset.z + state->sysvals.viewport.scale.z;
++   float a = vp->depth_clip_negative_one_to_one ? offset_z - scale_z : offset_z;
++   float b = offset_z + scale_z;
+    *z_min = MIN2(a, b);
+    *z_max = MAX2(a, b);
+ }
+ 
++/* Depth range of viewport 0 */
++static inline void
++panvk_depth_range(const struct panvk_cmd_graphics_state *state,
++                  const struct vk_viewport_state *vp,
++                  float *z_min, float *z_max)
++{
++   panvk_viewport_depth_range(vp, state->sysvals.viewport.offset.z,
++                              state->sysvals.viewport.scale.z, z_min, z_max);
++}
++
+ static inline uint32_t
+ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
+                                   const struct panvk_cmd_graphics_state *state,
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -3,6 +3,7 @@
+  * Copyright © 2024 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Write a descriptor for each viewport. */
+ /* Modified 2026-12-22: Fix the input attachment table. */
+ /* Modified 2026-12-22: Add tessellation state. */
+ 
+@@ -862,6 +863,72 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
+  */
+ #define MIN_DEPTH_CLIP_RANGE 37.7E-06f
+ 
++struct panvk_viewport_transform
++panvk_per_arch(viewport_transform)(
++   const struct vk_dynamic_graphics_state *dyns, uint32_t index)
++{
++   struct panvk_viewport_transform transform;
++   const struct vk_rasterization_state *rs = &dyns->rs;
++   const struct vk_viewport_state *vp = &dyns->vp;
++   const VkViewport *viewport = &vp->viewports[index];
++
++   /* Doing the viewport transform in the vertex shader and then depth
++    * clipping with the viewport depth range gets a similar result to
++    * clipping in clip-space, but loses precision when the viewport depth
++    * range is very small. When minDepth == maxDepth, this completely
++    * flattens the clip-space depth and results in never clipping.
++    *
++    * To work around this, set a lower limit on depth range when clipping is
++    * enabled. This results in slightly incorrect fragment depth values, and
++    * doesn't help with the precision loss, but at least clipping isn't
++    * completely broken.
++    */
++   float z_min = viewport->minDepth;
++   float z_max = viewport->maxDepth;
++   if (vk_rasterization_state_depth_clip_enable(rs) &&
++       fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
++      float z_sign = z_min <= z_max ? 1.0f : -1.0f;
++
++      float z_center = 0.5f * (z_max + z_min);
++      /* Bump offset off-center if necessary, to not go out of range */
++      z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
++                       1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
++
++      z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++      z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
++   }
++
++   /* Upload the viewport scale. Defined as (px/2, py/2, pz) at the start of
++    * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
++    * end of the section, the spec defines:
++    *
++    * px = width
++    * py = height
++    * pz = maxDepth - minDepth         if negativeOneToOne is false
++    * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
++    */
++   transform.scale[0] = 0.5f * viewport->width;
++   transform.scale[1] = 0.5f * viewport->height;
++   transform.scale[2] = vp->depth_clip_negative_one_to_one ?
++                     0.5f * (z_max - z_min) : z_max - z_min;
++
++   /* Upload the viewport offset. Defined as (ox, oy, oz) at the start of
++    * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
++    * end of the section, the spec defines:
++    *
++    * ox = x + width/2
++    * oy = y + height/2
++    * oz = minDepth                    if negativeOneToOne is false
++    * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
++    */
++   transform.offset[0] = (0.5f * viewport->width) + viewport->x;
++   transform.offset[1] = (0.5f * viewport->height) + viewport->y;
++   transform.offset[2] = vp->depth_clip_negative_one_to_one ?
++                     0.5f * (z_min + z_max) : z_min;
++
++   return transform;
++}
++
+ void
+ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+                                          const struct panvk_draw_info *info,
+@@ -900,72 +967,22 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
+        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE)) {
+-      const struct vk_rasterization_state *rs =
+-         &cmdbuf->vk.dynamic_graphics_state.rs;
+-      const struct vk_viewport_state *vp =
+-         &cmdbuf->vk.dynamic_graphics_state.vp;
+-      const VkViewport *viewport = &vp->viewports[0];
+-
+-      /* Doing the viewport transform in the vertex shader and then depth
+-       * clipping with the viewport depth range gets a similar result to
+-       * clipping in clip-space, but loses precision when the viewport depth
+-       * range is very small. When minDepth == maxDepth, this completely
+-       * flattens the clip-space depth and results in never clipping.
+-       *
+-       * To work around this, set a lower limit on depth range when clipping is
+-       * enabled. This results in slightly incorrect fragment depth values, and
+-       * doesn't help with the precision loss, but at least clipping isn't
+-       * completely broken.
+-       */
+-      float z_min = viewport->minDepth;
+-      float z_max = viewport->maxDepth;
+-      if (vk_rasterization_state_depth_clip_enable(rs) &&
+-          fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
+-         float z_sign = z_min <= z_max ? 1.0f : -1.0f;
+-
+-         float z_center = 0.5f * (z_max + z_min);
+-         /* Bump offset off-center if necessary, to not go out of range */
+-         z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
+-                          1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
+-
+-         z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-         z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
+-      }
++      const struct panvk_viewport_transform transform =
++         panvk_per_arch(viewport_transform)(&cmdbuf->vk.dynamic_graphics_state,
++                                            0);
+ 
+-      /* Upload the viewport scale. Defined as (px/2, py/2, pz) at the start of
+-       * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+-       * end of the section, the spec defines:
+-       *
+-       * px = width
+-       * py = height
+-       * pz = maxDepth - minDepth         if negativeOneToOne is false
+-       * pz = (maxDepth - minDepth) / 2   if negativeOneToOne is true
+-       */
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.x,
+-                     0.5f * viewport->width);
++                     transform.scale[0]);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.y,
+-                     0.5f * viewport->height);
++                     transform.scale[1]);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.scale.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_max - z_min) : z_max - z_min);
+-
+-      /* Upload the viewport offset. Defined as (ox, oy, oz) at the start of
+-       * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
+-       * end of the section, the spec defines:
+-       *
+-       * ox = x + width/2
+-       * oy = y + height/2
+-       * oz = minDepth                    if negativeOneToOne is false
+-       * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
+-       */
++                     transform.scale[2]);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x,
+-                     (0.5f * viewport->width) + viewport->x);
++                     transform.offset[0]);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
+-                     (0.5f * viewport->height) + viewport->y);
++                     transform.offset[1]);
+       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+-                     vp->depth_clip_negative_one_to_one ?
+-                        0.5f * (z_min + z_max) : z_min);
+-
++                     transform.offset[2]);
+    }
+ 
+    /* The table depends on the attachments too */
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -8,6 +8,7 @@
+  *
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-22: Advertise 16 viewports on Bifrost v7. */
+ /* Modified 2026-12-22: Advertise shader objects on Bifrost v7. */
+ /* Modified 2026-12-22: Advertise tessellation and optional vertex stores on Bifrost. */
+ /* Modified 2026-12-19: Hide the incremental present extension on PIE. */
+@@ -373,7 +374,7 @@ panvk_per_arch(get_physical_device_features)(
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = false,
+-      .multiViewport = false,
++      .multiViewport = PAN_ARCH == 7,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = has_texture_compression_etc2(device),
+       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
+@@ -1061,7 +1062,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : 1,
+       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
+       .maxSamplerAnisotropy = 16,
+-      .maxViewports = 1,
++      .maxViewports = PAN_ARCH == 7 ? MESA_VK_MAX_VIEWPORTS : 1,
+       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
+       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
+       .viewportSubPixelBits = 0,
