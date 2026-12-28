@@ -1,3 +1,20 @@
+mesa (26.3.2+ds2-3) blueberry-pie-os; urgency=medium
+
+  * Offer VK_PRESENT_MODE_MAILBOX_KHR on Wayland. A program that asks for it
+    draws as fast as it can. This uses more power. With its window hidden it
+    draws about ten times a second. MESA_VK_WSI_PRESENT_MODE=fifo holds it to
+    the display's rate.
+  * Ask for fewer frame callbacks while a FIFO window stays hidden, in the
+    end one a minute. The answers to one callback a second closed the
+    connection of a program that showed its window again after about nine
+    minutes.
+  * Present a frame about a millisecond earlier: a wait for a semaphore of
+    the submit thread wakes at once.
+  * Break libweston-16-0 before 16.0.1+ds2-7. It closes the connection of a
+    program that hides its window, draws on with MAILBOX and shows it again.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 05:02:06 +0000
+
 mesa (26.3.2+ds2-2) blueberry-pie-os; urgency=medium
 
   * Enable geometry shaders in PanVK on Mali Bifrost v7. Set

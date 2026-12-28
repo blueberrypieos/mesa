@@ -33,6 +33,11 @@
 #include "wsi_common_private.h"
 
 #define PIE_MAX_IMAGES 8U
+#define PIE_MAILBOX_IMAGES 4U
+#define PIE_HIDDEN_AFTER_NS 1000000000ULL
+#define PIE_HIDDEN_WAIT_NS 100000000ULL
+#define PIE_HIDDEN_ASK_NS 10000000000ULL
+#define PIE_HIDDEN_ASK_MAX_NS 60000000000ULL
 #define PIE_FORMAT_XRGB 1U
 #define PIE_FORMAT_ARGB 2U
 #define PIE_REGISTER_ID 0x77796e01
@@ -74,7 +79,7 @@ struct pie_image {
 
 struct pie_present {
    VkFence fence;
-   uint64_t id, point;
+   uint64_t id, point, callback;
    uint32_t index;
 };
 
@@ -83,7 +88,7 @@ struct pie_chain {
    struct pie_surface *surface;
    struct wl_list link;
    pthread_t thread;
-   pthread_cond_t work;
+   pthread_cond_t work, idle;
    struct pie_present presents[PIE_MAX_IMAGES];
    uint32_t head, count;
    VkResult status;
@@ -91,13 +96,14 @@ struct pie_chain {
    struct wl_surface *surface_wrapper;
    struct pie_iosurface_surface_v1 *sync_wrapper;
    struct wl_callback *frame;
+   uint64_t callback, frame_ready, ask_after;
    struct pie_image *images, *shown;
    VkSubresourceLayout plane;
    VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
    VkImageDrmFormatModifierListCreateInfoEXT modifiers;
    struct pie_wsi_pair pair;
    uint32_t next_image;
-   bool linear, tiled, retired;
+   bool linear, tiled, retired, presenting, hidden;
 };
 
 static uint32_t
@@ -668,6 +674,7 @@ frame_done(void *data, struct wl_callback *callback, uint32_t time)
    struct pie_chain *chain = data;
    wl_callback_destroy(callback);
    chain->frame = NULL;
+   chain->hidden = false;
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -820,6 +827,8 @@ static VkResult
 wait_for_frame(struct pie_chain *chain)
 {
    struct pie_surface *surface = chain->surface;
+   if (chain->base.present_mode != VK_PRESENT_MODE_FIFO_KHR)
+      return VK_SUCCESS;
    uint64_t start = os_time_get_nano();
    while (chain->frame) {
       pthread_mutex_lock(&surface->lock);
@@ -831,12 +840,20 @@ wait_for_frame(struct pie_chain *chain)
          return result;
 
       uint64_t elapsed = os_time_get_nano() - start;
-      if (elapsed >= 1000000000 || frame_dropped(chain)) {
+      if (frame_dropped(chain)) {
          wl_callback_destroy(chain->frame);
          chain->frame = NULL;
          break;
       }
-      struct timespec delay = { 0, MIN2(10000000, 1000000000 - elapsed) };
+      if (elapsed >= PIE_HIDDEN_AFTER_NS) {
+         if (!chain->hidden)
+            chain->ask_after = PIE_HIDDEN_ASK_NS;
+         if (!chain->frame_ready)
+            chain->frame_ready = start;
+         chain->hidden = true;
+         break;
+      }
+      struct timespec delay = { 0, MIN2(10000000, PIE_HIDDEN_AFTER_NS - elapsed) };
       int ret = wl_display_dispatch_queue_timeout(surface->base.display, chain->queue, &delay);
       if (ret < 0 && errno != EAGAIN && errno != EINTR)
          return VK_ERROR_SURFACE_LOST_KHR;
@@ -845,13 +862,61 @@ wait_for_frame(struct pie_chain *chain)
 }
 
 static VkResult
+wait_while_hidden(struct pie_chain *chain)
+{
+   struct pie_surface *surface = chain->surface;
+   struct wl_display *display = surface->base.display;
+   uint64_t end = 0;
+   for (;;) {
+      if (wl_display_dispatch_queue_pending(display, chain->queue) < 0)
+         return VK_ERROR_SURFACE_LOST_KHR;
+      if (!chain->frame)
+         return VK_SUCCESS;
+
+      const uint64_t now = os_time_get_nano();
+      pthread_mutex_lock(&surface->lock);
+      VkResult result = chain_status(chain);
+      if (!chain->hidden && chain->frame_ready && now >= chain->frame_ready + PIE_HIDDEN_AFTER_NS) {
+         chain->hidden = true;
+         chain->ask_after = PIE_HIDDEN_ASK_NS;
+      }
+      pthread_mutex_unlock(&surface->lock);
+      if (result != VK_SUCCESS || !chain->hidden)
+         return result;
+      if (!end)
+         end = now + PIE_HIDDEN_WAIT_NS;
+      if (now >= end)
+         return VK_SUCCESS;
+
+      struct timespec delay = { 0, MIN2(end - now, 10000000) };
+      int ret = wl_display_dispatch_queue_timeout(display, chain->queue, &delay);
+      if (ret < 0 && errno != EAGAIN && errno != EINTR)
+         return VK_ERROR_SURFACE_LOST_KHR;
+   }
+}
+
+static void
+replace_lost_callback(struct pie_chain *chain)
+{
+   if (!chain->frame || !chain->hidden || !chain->frame_ready ||
+       os_time_get_nano() < chain->frame_ready + chain->ask_after)
+      return;
+   wl_callback_destroy(chain->frame);
+   chain->frame = NULL;
+   chain->ask_after = MIN2(chain->ask_after * 2, PIE_HIDDEN_ASK_MAX_NS);
+}
+
+static VkResult
 commit_image(struct pie_chain *chain, struct pie_image *image, uint64_t point,
              const VkRect2D *damage)
 {
-   chain->frame = wl_surface_frame(chain->surface_wrapper);
-   if (!chain->frame)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   wl_callback_add_listener(chain->frame, &frame_listener, chain);
+   if (!chain->frame) {
+      chain->frame = wl_surface_frame(chain->surface_wrapper);
+      if (!chain->frame)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      wl_callback_add_listener(chain->frame, &frame_listener, chain);
+      chain->frame_ready = 0;
+   }
    pie_iosurface_surface_v1_set_acquire_point(chain->sync_wrapper, image->wl_acquire,
                                              point >> 32, point);
    pie_iosurface_surface_v1_set_release_point(chain->sync_wrapper, image->wl_release,
@@ -890,13 +955,16 @@ chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
         chain->count == base->image_count || base->fences[index] == VK_NULL_HANDLE))
       result = VK_ERROR_OUT_OF_DATE_KHR;
    if (result == VK_SUCCESS) {
+      chain->presenting = true;
       pthread_mutex_unlock(&surface->lock);
       result = wait_for_frame(chain);
       pthread_mutex_lock(&surface->lock);
       if (result == VK_SUCCESS)
          result = chain_status(chain);
       if (result == VK_SUCCESS) {
+         replace_lost_callback(chain);
          const uint64_t point = image->release_point + 1;
+         const bool asks = !chain->frame && base->present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
          const VkRect2D area = present_damage(damage);
          uint32_t tail = (chain->head + chain->count) % base->image_count;
          chain->presents[tail] = (struct pie_present) {
@@ -904,12 +972,21 @@ chain_present(struct wsi_swapchain *base, uint32_t index, uint64_t present_id,
             .id = present_id,
             .point = point,
             .index = index,
+            .callback = asks ? ++chain->callback : 0,
          };
          result = commit_image(chain, image, point, &area);
          image->queued = true;
          if (++chain->count == 1)
             pthread_cond_signal(&chain->work);
       }
+      if (result == VK_SUCCESS && base->present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+         pthread_mutex_unlock(&surface->lock);
+         result = wait_while_hidden(chain);
+         pthread_mutex_lock(&surface->lock);
+      }
+      chain->presenting = false;
+      if (chain->retired)
+         pthread_cond_signal(&chain->idle);
       if (result != VK_SUCCESS && chain->status == VK_SUCCESS) {
          chain->status = result;
          if (result == VK_ERROR_SURFACE_LOST_KHR)
@@ -969,6 +1046,8 @@ present_thread(void *data)
          result = vk_sync_signal(base->base.device, acquire, present->point);
       else
          pie_vk_sync_fail(acquire, present->point);
+      if (result == VK_SUCCESS && present->callback && present->callback == chain->callback)
+         chain->frame_ready = os_time_get_nano();
       if (result != VK_SUCCESS && !failed)
          failed = present->id;
       if (result != VK_SUCCESS && result != VK_TIMEOUT && chain->status == VK_SUCCESS)
@@ -994,6 +1073,7 @@ finish_present_queue(struct pie_chain *chain)
       wl_proxy_wrapper_destroy(chain->surface_wrapper);
    if (chain->queue)
       wl_event_queue_destroy(chain->queue);
+   pthread_cond_destroy(&chain->idle);
    pthread_cond_destroy(&chain->work);
 }
 
@@ -1003,6 +1083,10 @@ start_present_thread(struct pie_chain *chain)
    struct pie_surface *surface = chain->surface;
    if (pthread_cond_init(&chain->work, NULL))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (pthread_cond_init(&chain->idle, NULL)) {
+      pthread_cond_destroy(&chain->work);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    chain->queue = wl_display_create_queue(surface->base.display);
    if (!chain->queue)
       goto fail;
@@ -1022,16 +1106,41 @@ fail:
 }
 
 static void
-retire_chain(struct pie_chain *chain)
+take_callback(struct pie_chain *chain, struct pie_chain *old)
+{
+   if (!old->frame || !old->frame_ready ||
+       chain->base.present_mode != VK_PRESENT_MODE_MAILBOX_KHR)
+      return;
+   chain->frame = old->frame;
+   chain->frame_ready = old->frame_ready;
+   chain->ask_after = old->ask_after;
+   chain->hidden = old->hidden;
+   old->frame = NULL;
+   wl_callback_set_user_data(chain->frame, chain);
+   wl_proxy_set_queue((struct wl_proxy *)chain->frame, chain->queue);
+   wl_display_dispatch_queue_pending(chain->surface->base.display, old->queue);
+}
+
+static bool
+stop_chain(struct pie_chain *chain)
 {
    if (chain->retired)
-      return;
+      return false;
    chain->retired = true;
    pthread_cond_signal(&chain->work);
+   while (chain->presenting)
+      pthread_cond_wait(&chain->idle, &chain->surface->lock);
    pthread_mutex_unlock(&chain->surface->lock);
    pthread_join(chain->thread, NULL);
    pthread_mutex_lock(&chain->surface->lock);
-   finish_present_queue(chain);
+   return true;
+}
+
+static void
+retire_chain(struct pie_chain *chain)
+{
+   if (stop_chain(chain))
+      finish_present_queue(chain);
 }
 
 static VkResult
@@ -1140,8 +1249,11 @@ surface_modes(VkIcdSurfaceBase *base, struct wsi_device *wsi,
                  uint32_t *count, VkPresentModeKHR *modes)
 {
    VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, modes, count);
-   vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
-      *mode = VK_PRESENT_MODE_FIFO_KHR;
+   const VkPresentModeKHR choices[] = { VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR };
+   for (unsigned i = 0; i < ARRAY_SIZE(choices); i++) {
+      vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
+         *mode = choices[i];
+      }
    }
    return vk_outarray_status(&out);
 }
@@ -1216,15 +1328,19 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
         create->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
        create->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if (create->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+   const VkPresentModeKHR present_mode = wsi_swapchain_get_present_mode(wsi, create);
+   if ((present_mode != VK_PRESENT_MODE_FIFO_KHR &&
+        present_mode != VK_PRESENT_MODE_MAILBOX_KHR) ||
        create->minImageCount < 3 || create->minImageCount > PIE_MAX_IMAGES ||
        create->imageArrayLayers != 1 || create->flags ||
        !create->imageExtent.width || !create->imageExtent.height)
       return VK_ERROR_INITIALIZATION_FAILED;
+   struct pie_chain *old = NULL;
    pthread_mutex_lock(&surface->lock);
    if (create->oldSwapchain) {
-      VK_FROM_HANDLE(wsi_swapchain, old, create->oldSwapchain);
-      retire_chain((struct pie_chain *)old);
+      VK_FROM_HANDLE(wsi_swapchain, replaced, create->oldSwapchain);
+      if (stop_chain((struct pie_chain *)replaced))
+         old = (struct pie_chain *)replaced;
    }
    VkResult result = pie_drm_device_error() ? VK_ERROR_DEVICE_LOST : surface_prepare(surface);
    if (result != VK_SUCCESS)
@@ -1275,7 +1391,9 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
          goto done;
       }
       chain->base.image_count = create->minImageCount;
-      chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+      if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
+         chain->base.image_count = MAX2(chain->base.image_count, PIE_MAILBOX_IMAGES);
+      chain->base.present_mode = present_mode;
       chain->base.destroy = chain_destroy;
       chain->base.get_wsi_image = chain_image;
       chain->base.acquire_next_image = chain_acquire;
@@ -1299,15 +1417,18 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       if (result == VK_SUCCESS)
          result = start_present_thread(chain);
       if (result == VK_SUCCESS) {
+         if (old)
+            take_callback(chain, old);
          if (pair.scanout)
             pie_wsi_scanout_retry_reset(&surface->scanout_retry);
          wl_list_insert(&surface->chains, &chain->link);
          *out = &chain->base;
-         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s %s scanout=%u cached=%u images=%u FIFO",
+         mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s %s scanout=%u cached=%u images=%u %s",
             create->imageExtent.width, create->imageExtent.height,
             format == DRM_FORMAT_XRGB8888 ? "XRGB8888" : "ARGB8888",
             pair.modifier == DRM_FORMAT_MOD_LINEAR ? "linear" : "uif",
-            pair.scanout, !pair.scanout, chain->base.image_count);
+            pair.scanout, !pair.scanout, chain->base.image_count,
+            present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "FIFO");
          goto done;
       }
       bool registered = chain->images && chain->images[0].buffer;
@@ -1343,6 +1464,8 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       }
    }
 done:
+   if (old)
+      finish_present_queue(old);
    surface_release_sync(surface);
    pthread_mutex_unlock(&surface->lock);
    return result;

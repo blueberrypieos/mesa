@@ -25,7 +25,7 @@ Architecture: darwin-arm64
 Depends: libsystem (>= 1356-5), libsystem-m (>= 0.8.8-8), libcxx (>= 0-3),
  corefoundation (>= 1153.18+ds1-2), pieosurfaceframework (>= 4), piedisplay (>= 1),
  libwayland (>= 1.26.0+ds1-1)
-Breaks: piegpu-core (<< 7)
+Breaks: libweston-16-0 (<< 16.0.1+ds2-7~), piegpu-core (<< 7)
 Recommends: piegpu-v3d | piegpu-panfrost
 Suggests: libvulkan (>= 1.4.363.0+ds1-1)
 Description: native Vulkan drivers for PIE

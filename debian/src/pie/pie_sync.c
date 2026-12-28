@@ -16,6 +16,8 @@ struct syncobj {uint32_t handle;struct payload *payload;};
 struct pie_sync_pool {
    struct pie_gpu *gpu;
    pthread_mutex_t lock;
+   pthread_cond_t changed;
+   uint64_t changes;
    struct syncobj objects[MAX_SYNCS];
    uint32_t next;
    uint64_t observe_id;
@@ -38,6 +40,13 @@ static void release(struct payload *payload)
    for(unsigned i=0;i<payload->count;i++)CFRelease(payload->points[i].timeline);
    free(payload);
 }
+static void set_payload(struct pie_sync_pool *pool, struct syncobj *object, struct payload *payload)
+{
+   release(object->payload);
+   object->payload = payload;
+   pool->changes++;
+   pthread_cond_broadcast(&pool->changed);
+}
 static struct payload *point_payload(IOSurfaceTimelineRef timeline,uint64_t value,uint64_t job)
 {
    struct payload *payload = calloc(1, sizeof(*payload) + sizeof(struct pie_gpu_point));
@@ -48,12 +57,19 @@ int pie_sync_pool_create(struct pie_gpu *gpu,struct pie_sync_pool **out)
 {
    struct pie_sync_pool *pool=calloc(1,sizeof(*pool));if(!pool)return ENOMEM;
    int error=pthread_mutex_init(&pool->lock,NULL);if(error){free(pool);return error;}
+   error = pthread_cond_init(&pool->changed, NULL);
+   if (error) {
+      pthread_mutex_destroy(&pool->lock);
+      free(pool);
+      return error;
+   }
    pool->gpu=gpu;pool->observe_id=pie_sync_observe_id();*out=pool;return 0;
 }
 void pie_sync_pool_destroy(struct pie_sync_pool *pool)
 {
    if(!pool)return;
    for(unsigned i=0;i<MAX_SYNCS;i++)release(pool->objects[i].payload);
+   pthread_cond_destroy(&pool->changed);
    pthread_mutex_destroy(&pool->lock);free(pool);
 }
 int pie_sync_create(struct pie_sync_pool *pool,uint32_t flags,uint32_t *handle)
@@ -81,7 +97,7 @@ int pie_sync_set_point(struct pie_sync_pool *pool,uint32_t handle,IOSurfaceTimel
    struct payload *payload=point_payload(timeline,value,job);if(!payload)return ENOMEM;
    pthread_mutex_lock(&pool->lock);struct syncobj *object=lookup(pool,handle);
    if(!object){release(payload);pthread_mutex_unlock(&pool->lock);return ENOENT;}
-   release(object->payload);object->payload=payload;
+   set_payload(pool, object, payload);
    PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_SET,.context=pool->observe_id,.object=handle,
       .value=value,.extra=IOSurfaceTimelineGetID(timeline),.job=job);
    pthread_mutex_unlock(&pool->lock);return 0;
@@ -164,7 +180,7 @@ int pie_sync_merge(struct pie_sync_pool *pool,uint32_t destination,const uint32_
          merged->points[merged->count++]=(struct pie_gpu_point){(IOSurfaceTimelineRef)CFRetain(point.timeline),point.value,point.job};
       }
    }
-   release(dest->payload);dest->payload=merged;
+   set_payload(pool, dest, merged);
    if(pie_sync_observe_enabled())for(unsigned i=0;i<merged->count;i++){
       struct pie_gpu_point point=merged->points[i];
       PIE_SYNC_OBSERVE(PIE_OBSERVE_NATIVE_MERGE,.context=pool->observe_id,.object=destination,
@@ -202,6 +218,7 @@ int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t co
       bool all=true,any=false;
       uint64_t pending_job = 0;
       pthread_mutex_lock(&pool->lock);
+      const uint64_t changes = pool->changes;
       for(unsigned i=0;i<count;i++){
          struct syncobj *object=lookup(pool,handles[i]);if(!object){pthread_mutex_unlock(&pool->lock);OBSERVE_RETURN(ENOENT);}
          bool ready=object->payload!=NULL;
@@ -250,7 +267,11 @@ int pie_sync_wait(struct pie_sync_pool *pool,const uint32_t *handles,uint32_t co
          continue;
       }
       uint64_t delay=(uint64_t)deadline-now;if(delay>1000000)delay=1000000;
-      struct timespec sleep={0,(long)delay};while(nanosleep(&sleep,&sleep)&&errno==EINTR){}
+      pthread_mutex_lock(&pool->lock);
+      if (pool->changes == changes)
+         pthread_cond_timedwait_relative_np(&pool->changed, &pool->lock,
+                                            &(struct timespec){0, (long)delay});
+      pthread_mutex_unlock(&pool->lock);
    }
 #undef OBSERVE_RETURN
 #undef OBSERVE_BLOCK
