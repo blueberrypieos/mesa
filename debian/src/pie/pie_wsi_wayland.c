@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright 2026 The Blueberry Pie OS Authors */
+/* Modified 2026-12-30: Check the next scan-out choice and limit retries after a resize. */
 
 #include "pie_wsi.h"
 #include "pie_wsi_feedback.h"
@@ -102,8 +103,9 @@ struct pie_chain {
    VkImageDrmFormatModifierExplicitCreateInfoEXT layout;
    VkImageDrmFormatModifierListCreateInfoEXT modifiers;
    struct pie_wsi_pair pair;
+   uint64_t scanout_bytes, scanout_modifier, check_at, check_bytes;
    uint32_t next_image;
-   bool linear, tiled, retired, presenting, hidden;
+   bool linear, tiled, linear_fallback, retired, presenting, hidden, fits;
 };
 
 static uint32_t
@@ -142,12 +144,82 @@ surface_choose(struct pie_surface *surface, uint32_t format,
    };
 }
 
-static bool
-chain_differs(const struct pie_chain *chain, uint64_t now)
+static struct pie_wsi_pool
+scanout_pool(uint64_t now)
 {
-   bool scanout = pie_wsi_scanout_retry_allowed(&chain->surface->scanout_retry, now);
-   struct pie_wsi_pair pair = surface_choose(chain->surface, chain->pair.format,
-                                             scanout, chain->linear, chain->tiled);
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   static struct pie_wsi_pool pool;
+
+   pthread_mutex_lock(&lock);
+   if (now >= pool.next) {
+      pool.known = IOSurfacePIEGetDisplayMemory(&pool.free_bytes, &pool.largest);
+      pool.next = pie_wsi_scanout_deadline(os_time_get_nano(), PIE_WSI_SCANOUT_RETRY_NS);
+   }
+   struct pie_wsi_pool result = pool;
+   pthread_mutex_unlock(&lock);
+   return result;
+}
+
+static bool
+scanout_available(struct pie_wsi_scanout_retry *retry, uint64_t now)
+{
+   if (retry->failures <= PIE_WSI_SCANOUT_RETRIES)
+      return true;
+   if (now < retry->earliest)
+      return false;
+   if (!scanout_pool(now).known) {
+      retry->earliest = pie_wsi_scanout_deadline(os_time_get_nano(), PIE_WSI_SCANOUT_MAX_NS);
+      return false;
+   }
+   retry->pool_seen = true;
+   retry->failures = PIE_WSI_SCANOUT_RETRIES;
+   retry->retry_at = now;
+   return true;
+}
+
+static bool
+scanout_fits(struct pie_chain *chain, const struct pie_wsi_pair *pair, uint64_t now)
+{
+   struct pie_wsi_scanout_retry *retry = &chain->surface->scanout_retry;
+   if (!retry->failures && !retry->pool_seen)
+      return true;
+   if (now < retry->earliest || !scanout_available(retry, now))
+      return false;
+
+   uint64_t bytes = pair->modifier == chain->scanout_modifier ? chain->scanout_bytes : 0;
+   bool changed = retry->pair.format != pair->format || retry->pair.modifier != pair->modifier ||
+                  (bytes && retry->bytes != bytes) || retry->count != chain->base.image_count;
+   if (!pie_wsi_scanout_retry_allowed(retry, now) && !(changed && retry->pool_seen))
+      return false;
+   if (now < chain->check_at && bytes == chain->check_bytes)
+      return chain->fits;
+
+   const struct pie_wsi_pool pool = scanout_pool(now);
+   retry->pool_seen |= pool.known;
+   if (chain->pair.scanout && changed && retry->pool_seen)
+      retry->failures = 0;
+   chain->check_at = pool.next;
+   chain->check_bytes = bytes;
+   if (!bytes)
+      bytes = PIE_WSI_IMAGE_ALIGNMENT;
+   const uint64_t largest = pool.largest;
+   chain->fits = !pool.known || (largest >= bytes && largest <= pool.free_bytes &&
+      largest / bytes + (pool.free_bytes - largest) / bytes >= chain->base.image_count);
+   return chain->fits;
+}
+
+static bool
+chain_differs(struct pie_chain *chain, uint64_t now)
+{
+   const uint32_t format = chain->pair.format;
+   struct pie_wsi_pair pair = surface_choose(chain->surface, format, true,
+                                             chain->linear, chain->tiled);
+   if (!pair.scanout && chain->linear_fallback)
+      pair = surface_choose(chain->surface, format, true, true, false);
+   if (pair.scanout && !scanout_fits(chain, &pair, now))
+      pair = surface_choose(chain->surface, format, false, chain->linear, chain->tiled);
+   if (!pair.scanout && chain->linear_fallback)
+      pair.modifier = DRM_FORMAT_MOD_LINEAR;
    return pair.scanout != chain->pair.scanout || pair.modifier != chain->pair.modifier;
 }
 
@@ -259,7 +331,8 @@ feedback_done(void *data, struct pie_iosurface_feedback_v1 *feedback)
    struct pie_surface *surface = data;
    bool offered = pie_wsi_feedback_scanout(&surface->feedback_state);
    pie_wsi_feedback_done(&surface->feedback_state);
-   if (!offered && pie_wsi_feedback_scanout(&surface->feedback_state))
+   if (!offered && !surface->scanout_retry.pool_seen &&
+       pie_wsi_feedback_scanout(&surface->feedback_state))
       pie_wsi_scanout_retry_reset(&surface->scanout_retry);
 }
 
@@ -474,9 +547,15 @@ image_memory(const struct wsi_swapchain *base, const struct wsi_image_info *info
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    uint64_t bytes = MAX2(req.size, chain->plane.rowPitch * info->create.extent.height);
-   if (bytes > INT64_MAX - 16383)
+   if (bytes > INT64_MAX - (PIE_WSI_IMAGE_ALIGNMENT - 1))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   bytes = ALIGN_POT(bytes, 16384);
+   bytes = ALIGN_POT(bytes, PIE_WSI_IMAGE_ALIGNMENT);
+   if (chain->pair.scanout && !chain->scanout_bytes) {
+      chain->scanout_bytes = bytes;
+      chain->scanout_modifier = chain->pair.modifier;
+      if (!scanout_fits(chain, &chain->pair, os_time_get_nano()))
+         return VK_NOT_READY;
+   }
    const IOSurfacePIEFormat *format = IOSurfacePIEFormatForDRMFormat(chain->pair.format);
    if (!format)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1362,17 +1441,20 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       result = VK_ERROR_FORMAT_NOT_SUPPORTED;
       goto done;
    }
-   uint64_t now = os_time_get_nano();
    const struct pie_wsi_pair tiled_pair = {
       .format = format,
       .modifier = DRM_FORMAT_MOD_BROADCOM_UIF,
    };
-   bool tiled = pie_wsi_pairs_contain(&surface->pairs, surface->pairs.count, &tiled_pair) &&
-                modifier_supported(wsi, create, tiled_pair.modifier);
-   bool linear = !tiled || modifier_supported(wsi, create, DRM_FORMAT_MOD_LINEAR);
-   bool scanout = pie_wsi_scanout_retry_allowed(&surface->scanout_retry, now);
+   const bool tiled = pie_wsi_pairs_contain(&surface->pairs, surface->pairs.count, &tiled_pair) &&
+                      modifier_supported(wsi, create, tiled_pair.modifier);
+   const bool linear = !tiled || modifier_supported(wsi, create, DRM_FORMAT_MOD_LINEAR);
+   struct pie_wsi_scanout_retry *retry = &surface->scanout_retry;
+   bool scanout = scanout_available(retry, os_time_get_nano());
+   bool fallback = false;
+   uint64_t scanout_bytes = 0, scanout_modifier = 0;
    for (;;) {
-      const struct pie_wsi_pair pair = surface_choose(surface, format, scanout, linear, tiled);
+      const struct pie_wsi_pair pair = surface_choose(surface, format, scanout,
+                                                       linear || fallback, tiled && !fallback);
       struct pie_chain *chain = vk_zalloc(alloc, sizeof(*chain), 8,
                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!chain) {
@@ -1381,8 +1463,11 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       }
       chain->surface = surface;
       chain->pair = pair;
+      chain->scanout_bytes = scanout_bytes;
+      chain->scanout_modifier = scanout_modifier;
       chain->linear = linear;
       chain->tiled = tiled;
+      chain->linear_fallback = fallback;
       wl_list_init(&chain->link);
       const struct wsi_base_image_params params = { .image_type = WSI_IMAGE_TYPE_PIE };
       result = wsi_swapchain_init(wsi, &chain->base, device, create, &params, alloc);
@@ -1420,7 +1505,7 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
          if (old)
             take_callback(chain, old);
          if (pair.scanout)
-            pie_wsi_scanout_retry_reset(&surface->scanout_retry);
+            pie_wsi_scanout_retry_reset(retry);
          wl_list_insert(&surface->chains, &chain->link);
          *out = &chain->base;
          mesa_logi("PIE WSI: Wayland IOSurface %ux%u %s %s scanout=%u cached=%u images=%u %s",
@@ -1432,6 +1517,15 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
          goto done;
       }
       bool registered = chain->images && chain->images[0].buffer;
+      if (pair.scanout) {
+         scanout_bytes = chain->scanout_bytes;
+         scanout_modifier = pair.modifier;
+         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            retry->pair = pair;
+            retry->bytes = scanout_bytes;
+            retry->count = chain->base.image_count;
+         }
+      }
       if (chain->images) {
          for (uint32_t i = 0; i < chain->base.image_count; i++)
             image_finish(chain, &chain->images[i]);
@@ -1439,19 +1533,22 @@ surface_create_chain(VkIcdSurfaceBase *base, VkDevice device, struct wsi_device 
       vk_free(alloc, chain->images);
       wsi_swapchain_finish(&chain->base);
       vk_free(alloc, chain);
+      if (pair.scanout && result == VK_NOT_READY) {
+         scanout = false;
+         continue;
+      }
       if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
          goto done;
       if (pair.scanout) {
          scanout = false;
-         uint64_t retry = pie_wsi_scanout_retry_failed(&surface->scanout_retry, now);
-         if (retry)
-            mesa_logw("PIE WSI: scan-out allocation failed. Retry in %llu s",
-                      (unsigned long long)(retry / 1000000000ULL));
+         uint64_t delay = pie_wsi_scanout_retry_failed(retry, os_time_get_nano());
+         if (delay)
+            mesa_logw("PIE WSI: scan-out allocation failed. Check again in %llu s",
+                      (unsigned long long)(delay / PIE_WSI_SCANOUT_RETRY_NS));
          else
-            mesa_logw("PIE WSI: scan-out allocation failed. Wait for a new offer");
+            mesa_logw("PIE WSI: scan-out allocation failed. Check for the display pool in 16 s");
       } else if (pair.modifier == DRM_FORMAT_MOD_BROADCOM_UIF) {
-         tiled = false;
-         linear = true;
+         fallback = true;
          mesa_logw("PIE WSI: tiled allocation failed. Using linear IOSurfaces");
       } else {
          goto done;

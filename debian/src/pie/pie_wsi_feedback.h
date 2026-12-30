@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright 2026 The Blueberry Pie OS Authors */
+/* Modified 2026-12-30: Limit scan-out retries and check for a returning pool. */
 #ifndef PIE_WSI_FEEDBACK_H
 #define PIE_WSI_FEEDBACK_H
 
@@ -103,12 +104,22 @@ pie_wsi_pairs_choose(const struct pie_wsi_pairs *pairs, uint32_t format,
    return NULL;
 }
 
+#define PIE_WSI_IMAGE_ALIGNMENT 16384
 #define PIE_WSI_SCANOUT_RETRY_NS 1000000000ULL
 #define PIE_WSI_SCANOUT_RETRIES 5U
+#define PIE_WSI_SCANOUT_MAX_NS (PIE_WSI_SCANOUT_RETRY_NS << (PIE_WSI_SCANOUT_RETRIES - 1))
+
+struct pie_wsi_pool {
+   uint64_t next, free_bytes, largest;
+   bool known;
+};
 
 struct pie_wsi_scanout_retry {
-   uint64_t retry_at;
+   struct pie_wsi_pair pair;
+   uint64_t retry_at, earliest, bytes;
+   uint32_t count;
    unsigned failures;
+   bool pool_seen;
 };
 
 static inline bool
@@ -118,24 +129,32 @@ pie_wsi_scanout_retry_allowed(const struct pie_wsi_scanout_retry *retry, uint64_
 }
 
 static inline uint64_t
+pie_wsi_scanout_deadline(uint64_t now, uint64_t delay)
+{
+   return now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
+}
+
+static inline uint64_t
 pie_wsi_scanout_retry_failed(struct pie_wsi_scanout_retry *retry, uint64_t now)
 {
-   if (retry->failures < PIE_WSI_SCANOUT_RETRIES + 1)
+   if (retry->failures < PIE_WSI_SCANOUT_RETRIES) {
       retry->failures++;
-   if (retry->failures > PIE_WSI_SCANOUT_RETRIES) {
+   } else if (!retry->pool_seen) {
+      retry->failures = PIE_WSI_SCANOUT_RETRIES + 1;
+      retry->earliest = pie_wsi_scanout_deadline(now, PIE_WSI_SCANOUT_MAX_NS);
       retry->retry_at = UINT64_MAX;
       return 0;
    }
    uint64_t delay = PIE_WSI_SCANOUT_RETRY_NS << (retry->failures - 1);
-   retry->retry_at = now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
+   retry->earliest = pie_wsi_scanout_deadline(now, PIE_WSI_SCANOUT_RETRY_NS);
+   retry->retry_at = pie_wsi_scanout_deadline(now, delay);
    return delay;
 }
 
 static inline void
 pie_wsi_scanout_retry_reset(struct pie_wsi_scanout_retry *retry)
 {
-   retry->failures = 0;
-   retry->retry_at = 0;
+   *retry = (struct pie_wsi_scanout_retry) {0};
 }
 
 #endif

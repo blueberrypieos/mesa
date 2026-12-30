@@ -1,3 +1,10 @@
+mesa (26.3.2+ds2-4) blueberry-pie-os; urgency=medium
+
+  * Avoid repeated pauses in full-screen Wayland programs when there is
+    too little scan-out memory. Try again when the images fit.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 30 Dec 2026 01:54:15 +0000
+
 mesa (26.3.2+ds2-3) blueberry-pie-os; urgency=medium
 
   * Offer VK_PRESENT_MODE_MAILBOX_KHR on Wayland. A program that asks for it
