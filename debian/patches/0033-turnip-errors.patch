@@ -1,0 +1,95 @@
+Description: Handle Turnip allocation and submission failures
+ Refuse excess shared images before submission. Report loss of the session.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Bound the shared buffer list and handle session loss on PIE. */
+ /* Modified 2026-12-31: Skip unsupported kernel probes on PIE. */
+ /* Modified 2026-12-31: Use the PIE GPU service. */
+ 
+@@ -276,6 +277,9 @@
+       if (ret == -ETIMEDOUT) {
+          return VK_TIMEOUT;
+       } else {
++#ifdef HAVE_PIE_GPU
++         return vk_device_set_lost(&dev->vk, "GPU fence wait failed");
++#endif
+          mesa_loge("tu_wait_fence failed! %d (%s)", ret, strerror(errno));
+          return VK_ERROR_UNKNOWN;
+       }
+@@ -506,6 +510,11 @@
+                      uint32_t gem_handle, uint32_t flags, uint64_t iova,
+                      uint32_t *bo_list_idx)
+ {
++#ifdef HAVE_PIE_GPU
++   if ((flags & TU_BO_ALLOC_IMPLICIT_SYNC) &&
++       dev->implicit_sync_bo_count >= GPUD_GPU_MAX_BOS)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++#endif
+    uint32_t idx = dev->submit_bo_count++;
+ 
+    /* grow the bo list if needed */
+@@ -703,6 +712,10 @@
+    if (ret) {
+       if (!lazy_vma)
+          tu_free_iova(dev, iova, size);
++#ifdef HAVE_PIE_GPU
++      if (pie_drm_device_error())
++         return vk_device_set_lost(&dev->vk, "GPU session failed");
++#endif
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+ 
+@@ -834,8 +847,12 @@
+    uint32_t gem_handle;
+    uint64_t iova, size;
+    if (pie_drm_surface_import(dev->fd, surface, &gem_handle, &iova, &size)) {
+-      VkResult result = errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+-                                        : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      const int error = errno;
++      VkResult result = error == ENOMEM || error == E2BIG || error == ENOSPC
++                           ? VK_ERROR_OUT_OF_DEVICE_MEMORY
++                           : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (pie_drm_device_error())
++         result = vk_device_set_lost(&dev->vk, "GPU session failed");
+       u_rwlock_wrunlock(&dev->dma_bo_lock);
+       return vk_error(dev, result);
+    }
+@@ -1073,7 +1090,7 @@
+    /* Allocate without wait timeline semaphores */
+    in_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+       &queue->device->vk.alloc,
+-      (wait_count + extra_wait_count) * sizeof(*in_syncobjs), 8,
++      MAX2(1u, wait_count + extra_wait_count) * sizeof(*in_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+ 
+    if (in_syncobjs == NULL) {
+@@ -1084,7 +1101,7 @@
+    /* Allocate with signal timeline semaphores considered */
+    out_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+       &queue->device->vk.alloc,
+-      (signal_count + extra_signal_count) * sizeof(*out_syncobjs), 8,
++      MAX2(1u, signal_count + extra_signal_count) * sizeof(*out_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+ 
+    if (out_syncobjs == NULL) {
+@@ -1361,6 +1378,12 @@
+    }
+ 
+    if (ret) {
++#ifdef HAVE_PIE_GPU
++      if ((ret == -ENOMEM || ret == -ENOSPC || ret == -E2BIG) && !pie_drm_device_error()) {
++         result = vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         goto fail_submit;
++      }
++#endif
+       result = vk_device_set_lost(&queue->device->vk, "submit failed: %m");
+       goto fail_submit;
+    }

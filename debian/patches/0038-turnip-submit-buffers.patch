@@ -1,0 +1,109 @@
+Description: Release the Turnip buffer mutex before waiting for the GPU service
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Defer command buffer index lookup on PIE. */
+ 
+ #include "tu_knl_drm.h"
+ 
+@@ -145,7 +146,9 @@
+ 
+    for (unsigned i = 0; i < num_entries; i++) {
+       cmds[i].type = MSM_SUBMIT_CMD_BUF;
++#ifndef PIE_ADRENO
+       cmds[i].submit_idx = has_vm_bind ? 0 : entries[i].bo->submit_bo_list_idx;
++#endif
+       cmds[i].submit_offset = has_vm_bind ? 0 : entries[i].offset;
+       cmds[i].size = entries[i].size;
+       cmds[i].pad = 0;
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Hold shared buffers across unlocked submissions on PIE. */
+ /* Modified 2026-12-31: Bound the shared buffer list and handle session loss on PIE. */
+ /* Modified 2026-12-31: Skip unsupported kernel probes on PIE. */
+ /* Modified 2026-12-31: Use the PIE GPU service. */
+@@ -859,7 +860,7 @@
+ 
+    VkResult result = VK_SUCCESS;
+    struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
+-   if (bo->refcnt != 0) {
++   if (p_atomic_read(&bo->refcnt) != 0) {
+       p_atomic_inc(&bo->refcnt);
+       msm_common_gem_close(dev->fd, gem_handle);
+    } else {
+@@ -1057,6 +1058,45 @@
+    else
+       return 0;
+ }
++
++#ifdef PIE_ADRENO
++static int
++pie_submit(struct tu_device *dev, struct drm_msm_gem_submit *req)
++{
++   auto *bos = static_cast<struct drm_msm_gem_submit_bo *>(
++      vk_alloc(&dev->vk.alloc, req->nr_bos * sizeof(*dev->submit_bo_list), 8,
++               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
++   if (!bos) {
++      mtx_unlock(&dev->bo_mutex);
++      return -ENOMEM;
++   }
++
++   memcpy(bos, dev->submit_bo_list, req->nr_bos * sizeof(*bos));
++   for (uint32_t i = 0; i < req->nr_bos; i++) {
++      if (bos[i].flags & MSM_SUBMIT_BO_NO_IMPLICIT)
++         continue;
++      struct tu_bo *bo = tu_device_lookup_bo(dev, bos[i].handle);
++      int32_t refs;
++      do {
++         refs = p_atomic_read(&bo->refcnt);
++         if (!refs) {
++            bos[i].flags |= MSM_SUBMIT_BO_NO_IMPLICIT;
++            break;
++         }
++      } while (p_atomic_cmpxchg(&bo->refcnt, refs, refs + 1) != refs);
++   }
++   mtx_unlock(&dev->bo_mutex);
++
++   req->bos = reinterpret_cast<uintptr_t>(bos);
++   int ret = drmCommandWriteRead(dev->fd, DRM_MSM_GEM_SUBMIT, req, sizeof(*req));
++   for (uint32_t i = 0; i < req->nr_bos; i++) {
++      if (!(bos[i].flags & MSM_SUBMIT_BO_NO_IMPLICIT))
++         msm_bo_finish(dev, tu_device_lookup_bo(dev, bos[i].handle));
++   }
++   vk_free(&dev->vk.alloc, bos);
++   return ret;
++}
++#endif
+ 
+ static VkResult
+ msm_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1362,6 +1402,10 @@
+       }
+ #endif
+ 
++#ifdef PIE_ADRENO
++      assert(!has_vm_bind);
++      ret = pie_submit(queue->device, &req);
++#else
+       {
+          MESA_TRACE_SCOPE("DRM_MSM_GEM_SUBMIT");
+          ret = drmCommandWriteRead(queue->device->fd,
+@@ -1373,6 +1417,7 @@
+          u_rwlock_rdunlock(&queue->device->vm_bind_fence_lock);
+       else
+          mtx_unlock(&queue->device->bo_mutex);
++#endif
+ 
+       fence = req.fence;
+    }

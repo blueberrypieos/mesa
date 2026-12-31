@@ -229,6 +229,9 @@ panvk_per_arch(CmdBeginTransformFeedbackEXT)(
    struct panvk_cmd_feedback_state *state = &cmdbuf->state.gfx.feedback;
    uint64_t counters[PANVK_FEEDBACK_BUFFERS];
 
+   if (!cmdbuf->cur_batch)
+      return;
+
    /* New memory each time, so the draws before can still use theirs */
    state->offsets = panvk_cmd_alloc_dev_mem(
                        cmdbuf, desc,
@@ -258,6 +261,9 @@ panvk_per_arch(CmdEndTransformFeedbackEXT)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_cmd_feedback_state *state = &cmdbuf->state.gfx.feedback;
    uint64_t counters[PANVK_FEEDBACK_BUFFERS];
+
+   if (!cmdbuf->cur_batch)
+      return;
 
    get_counters(firstCounterBuffer, counterBufferCount, pCounterBuffers,
                 pCounterBufferOffsets, counters);

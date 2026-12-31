@@ -196,6 +196,8 @@ panvk_per_arch(cmd_alloc_pre_rast_heap)(struct panvk_cmd_buffer *cmdbuf,
        batch->vtc_jc.job_index + jobs >= UINT16_MAX) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+      if (!batch)
+         return 0;
    }
 
    const uint64_t addr = dev->pre_rast.heap->addr.dev + batch->pre_rast.heap_B;
@@ -466,8 +468,14 @@ panvk_per_arch(cmd_begin_pass_batch)(struct panvk_cmd_buffer *cmdbuf)
    struct panvk_batch *draw_batch = cmdbuf->cur_batch;
    const bool uses_poly_heap = cmdbuf->state.uses_poly_heap;
 
+   if (!draw_batch)
+      return false;
+
    cmdbuf->cur_batch = NULL;
-   panvk_per_arch(cmd_open_batch)(cmdbuf);
+   if (!panvk_per_arch(cmd_open_batch)(cmdbuf)) {
+      cmdbuf->cur_batch = draw_batch;
+      return false;
+   }
    cmdbuf->cur_batch->pre_rast.draw_uses_poly_heap = uses_poly_heap;
 
    if (panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true) != VK_SUCCESS) {

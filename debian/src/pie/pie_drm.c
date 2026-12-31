@@ -58,6 +58,10 @@ static void (*close_hook)(void);
 struct context {
    unsigned refs;
    uint64_t retired_jobs;
+#ifdef PIE_ADRENO
+   uint16_t first_closing;
+   uint32_t msm_fence, msm_queues;
+#endif
    struct bo_table bos;
    struct query_record queries[GPUD_GPU_MAX_QUERIES];
 };
@@ -65,6 +69,9 @@ static struct context device;
 static struct pie_gpu_point bo_jobs[GPUD_GPU_MAX_JOBS];
 static struct {
    unsigned count, timeline_refs;
+#ifdef PIE_ADRENO
+   uint32_t fence;
+#endif
    bool output_failed;
    uint16_t slots[GPUD_GPU_MAX_BOS + 4];
 } job_bos[GPUD_GPU_MAX_JOBS];
@@ -190,6 +197,9 @@ static void unlink_bo(enum bo_index index, uint16_t *link)
 static struct bo_record *find_bo(uint32_t handle)
 {
    uint16_t slot = *bo_link(BY_HANDLE, handle);
+#ifdef PIE_ADRENO
+   if (slot && !device.bos.records[slot].refs) return NULL;
+#endif
    return slot ? &device.bos.records[slot] : NULL;
 }
 static int reserve_bo(void)
@@ -234,6 +244,29 @@ static int release_queries(unsigned slot, uint64_t deadline_ns)
    }
    return 0;
 }
+#ifdef PIE_ADRENO
+static int retire_closing(unsigned slot, uint64_t deadline_ns)
+{
+   uint16_t *next = &device.first_closing;
+   while (*next) {
+      uint16_t id = *next;
+      struct bo_record *record = &device.bos.records[id];
+      record->pending_jobs &= ~(1ULL << slot);
+      if (record->pending_jobs) {
+         next = &record->next_free;
+         continue;
+      }
+      uint16_t *link = bo_link(BY_HANDLE, record->bo.handle);
+      int error = pie_gpu_bo_release_until(active_session->gpu, &record->bo, deadline_ns);
+      if (error) return pie_gpu_submit_result(active_session->gpu, error);
+      *next = record->next_free;
+      unlink_bo(BY_HANDLE, link);
+      *record = (struct bo_record){.next_free = device.bos.first_free};
+      device.bos.first_free = id;
+   }
+   return 0;
+}
+#endif
 static int retire_bo_jobs(uint64_t deadline_ns)
 {
    int error=pie_gpu_error(active_session->gpu);if(error)return error;
@@ -247,6 +280,10 @@ static int retire_bo_jobs(uint64_t deadline_ns)
          if (status == EAGAIN) continue;
          if (status) return status;
       }
+#ifdef PIE_ADRENO
+      error = retire_closing(i, deadline_ns);
+      if (error) return error;
+#endif
       error = release_queries(i, deadline_ns);
       if (error) return error;
       for (unsigned j = 0; j < job_bos[i].count; j++)
@@ -418,7 +455,11 @@ int pie_drm_close(int context)
    pthread_mutex_unlock(&gpu_lock);
    for (unsigned i = 1; i <= device.bos.capacity; i++) {
       struct bo_record *record = &device.bos.records[i];
+#ifdef PIE_ADRENO
+      if (!record->bo.handle) continue;
+#else
       if (!record->refs) continue;
+#endif
       if (record->locked) pie_gpu_bo_cpu_end(&record->bo);
       drop_bo_resources(&record->bo);
    }
@@ -471,10 +512,17 @@ static int create_bo(uint64_t size, uint32_t flags, bool panfrost,
 }
 static int release_bo(uint32_t handle)
 {
+#ifdef PIE_ADRENO
+   int status = retire_bo_jobs(0);
+   if (status) return status;
+#endif
    uint16_t *link = bo_link(BY_HANDLE, handle);
    uint16_t slot = *link;
    if (!slot) return ENOENT;
    struct bo_record *record = &device.bos.records[slot];
+#ifdef PIE_ADRENO
+   if (!record->refs) return ENOENT;
+#endif
    if (record->refs > 1) {
       record->refs--;
       return 0;
@@ -485,6 +533,16 @@ static int release_bo(uint32_t handle)
       if (error) return error;
       record->locked = false;
    }
+#ifdef PIE_ADRENO
+   for (unsigned i = 0; i < GPUD_GPU_MAX_JOBS; i++)
+      if (bo_jobs[i].timeline) record->pending_jobs |= 1ULL << i;
+   if (record->pending_jobs) {
+      record->refs = 0;
+      record->next_free = device.first_closing;
+      device.first_closing = slot;
+      return 0;
+   }
+#endif
    int error = pie_gpu_bo_release(active_session->gpu, &record->bo);
    if (error) return error;
    unlink_bo(BY_HANDLE, link);
@@ -496,11 +554,30 @@ int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uin
 {
    if(context!=context_token)return result(EBADF);
    if(!surface||!handle||!address||!size)return result(EINVAL);
+#ifdef PIE_ADRENO
+   pthread_mutex_lock(&lock);
+   struct pie_gpu_bo imported = {0};
+   int error = device.refs ? retire_bo_jobs(0) : EINVAL;
+   if (!error) error = pie_gpu_bo_import(active_session->gpu, surface, &imported);
+#else
    pthread_mutex_lock(&lock);
    struct pie_gpu_bo imported = {0};
    int error = device.refs ? pie_gpu_bo_import(active_session->gpu, surface, &imported) : EINVAL;
+#endif
    if(!error){
+#ifdef PIE_ADRENO
+      uint16_t slot = *bo_link(BY_HANDLE, imported.handle);
+      struct bo_record *record = slot ? &device.bos.records[slot] : NULL;
+      if (record && !record->refs) {
+         uint16_t *next = &device.first_closing;
+         while (*next != slot) next = &device.bos.records[*next].next_free;
+         *next = record->next_free;
+         record->next_free = 0;
+         record->pending_jobs = 0;
+      }
+#else
       struct bo_record *record=find_bo(imported.handle);
+#endif
       if(record){++record->refs;drop_bo_resources(&imported);}
       else if ((error = reserve_bo())) {
          if (pie_gpu_bo_release(active_session->gpu, &imported)) drop_bo_resources(&imported);
@@ -509,8 +586,25 @@ int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uin
       }
       if(!error){*handle=record->bo.handle;*address=record->bo.address;*size=record->bo.size;}
    }
+#ifdef PIE_ADRENO
+   if ((error == ENOMEM || error == ENOSPC) && device.first_closing) error = EAGAIN;
+#endif
    pthread_mutex_unlock(&lock);return result(error);
 }
+#ifdef PIE_ADRENO
+int pie_drm_wait_closing(int context)
+{
+   struct submit_wait wait = {.session = acquire_session(context)};
+   if (!wait.session) return result(EBADF);
+   pthread_mutex_lock(&lock);
+   uint64_t now;
+   int error = active_session == wait.session ? check_submit_wait(&wait, &now) : ENODEV;
+   if (!error && device.first_closing) error = wait_oldest_job(ENOMEM, &wait);
+   if (!wait.unlocked) pthread_mutex_unlock(&lock);
+   release_session(wait.session);
+   return result(error);
+}
+#endif
 void *pie_drm_map(int context,uint32_t handle,uint64_t length)
 {
    pthread_mutex_lock(&lock);
@@ -932,10 +1026,16 @@ static int panfrost_wait_bo(const struct drm_panfrost_wait_bo *wait, struct subm
    int error=wait_bo(wait->handle,timeout,session);
    return !timeout&&error==ETIMEDOUT?EBUSY:error;
 }
+#ifdef PIE_ADRENO
+#include "pie_msm.h"
+#endif
 static int ioctl_locked(unsigned long command, void *argument, struct submit_wait *wait)
 {
    if(command==DRM_IOCTL_GEM_CLOSE)return release_bo(((struct drm_gem_close *)argument)->handle);
    struct pie_gpu *gpu = wait->session->gpu;
+#ifdef PIE_ADRENO
+   return msm_ioctl(command, argument, wait);
+#endif
    bool pan = pie_gpu_backend(gpu)->driver == GPUD_GPU_DRIVER_PANFROST;
    if((!pan&&command==DRM_IOCTL_V3D_GET_PARAM)||(pan&&command==DRM_IOCTL_PANFROST_GET_PARAM)){
       struct gpud_gpu_call call={.opcode=pan?GPUD_GPU_PANFROST_GET_PARAM:GPUD_GPU_GET_PARAM};
@@ -1049,6 +1149,12 @@ drmVersionPtr drmGetVersion(int context)
       version->version_minor = 5;
       version->version_patchlevel = 0;
    }
+#ifdef PIE_ADRENO
+   version->version_major = 1;
+   version->version_minor = 12;
+   version->version_patchlevel = 0;
+   memcpy(backend.name, "msm", 4);
+#endif
    version->name=strdup((const char *)backend.name);version->desc=strdup("PIE Mach GPU service");version->date=strdup("");
    if(!version->name||!version->desc||!version->date){drmFreeVersion(version);return NULL;}
    version->name_len=(int)strlen(version->name);version->desc_len=(int)strlen(version->desc);return version;
@@ -1212,6 +1318,9 @@ struct gpud_gpu_memory_limits pie_drm_memory_limits(void)
    struct gpud_gpu_memory_limits limits={0};
    pthread_mutex_lock(&lock);
    if(device.refs){
+#ifdef PIE_ADRENO
+      if (device.first_closing) (void)retire_bo_jobs(0);
+#endif
       if(pie_gpu_get_memory_limits(active_session->gpu,&limits))limits=*pie_gpu_memory_limits(active_session->gpu);
    }
    pthread_mutex_unlock(&lock);return limits;

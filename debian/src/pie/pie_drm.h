@@ -9,6 +9,12 @@
 #include <IOSurface/IOSurfaceTimeline.h>
 #include <pie/gpud_gpu.h>
 #define PIE_DRM_JOB_POINTS 8
+#ifdef PIE_ADRENO
+#define PIE_MSM_JOB_END 1u
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
 int pie_drm_open(uint32_t driver);
 int pie_drm_current_context(void);
 int pie_drm_device_error(void);
@@ -23,6 +29,9 @@ int pie_drm_close(int context);
 void *pie_drm_map(int context,uint32_t handle,uint64_t length);
 int pie_drm_unmap(void *address,size_t length);
 int pie_drm_surface_import(int context,IOSurfaceRef surface,uint32_t *handle,uint64_t *address,uint64_t *size);
+#ifdef PIE_ADRENO
+int pie_drm_wait_closing(int context);
+#endif
 int pie_drm_sync_merge(int context,uint32_t destination,const uint32_t *sources,uint32_t count);
 int pie_drm_sync_set_point(int context,uint32_t handle,IOSurfaceTimelineRef timeline,uint64_t value);
 int pie_drm_sync_get_points(int context,uint32_t handle,IOSurfaceTimelineRef *timelines,uint64_t *values,uint64_t *jobs,uint32_t capacity,uint32_t *count);
@@ -35,4 +44,7 @@ void pie_drm_fail_current(void);
 void pie_drm_set_close_hook(void (*hook)(void));
 struct pie_drm_fork_hooks { void (*prepare)(void), (*parent)(void), (*child)(void); };
 void pie_drm_set_fork_hooks(const struct pie_drm_fork_hooks *hooks);
+#ifdef __cplusplus
+}
+#endif
 #endif

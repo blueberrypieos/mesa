@@ -1,0 +1,3 @@
+# The build names these files and does not read them.
+src/freedreno/common/fd6_pack.h
+src/freedreno/registers/rules-fd.xsd

@@ -914,6 +914,8 @@ panvk_per_arch(cmd_init_gs_draw)(struct panvk_cmd_buffer *cmdbuf,
       base->tiler_B = output.indices * 8 / 3 * layer_count;
 
    const uint64_t heap = panvk_per_arch(cmd_alloc_pre_rast_heap)(cmdbuf, base);
+   if (!heap)
+      goto oom;
 
    data->gs.vertex_out = heap + layout.vertex_out;
    data->gs.words = heap + layout.words;

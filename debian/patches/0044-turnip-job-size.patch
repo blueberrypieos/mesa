@@ -1,0 +1,110 @@
+Description: Check the size of Turnip jobs before a submission is accepted
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Refuse command buffers that do not fit into one job on PIE. */
+ /* Modified 2026-12-31: Release the submit mutex on early failures. */
+ /* Modified 2026-12-31: Mark independent command buffer boundaries on PIE. */
+ 
+@@ -23,7 +24,66 @@
+ #include "tu_knl.h"
+ #ifdef PIE_ADRENO
+ #include "pie_drm.h"
++#include "piegpu_adreno.h"
+ #include "tu_knl_drm.h"
++#include "vk_common_entrypoints.h"
++
++#define PIE_STITCH_ENTRIES 16
++
++static bool
++pie_job_ends(const struct tu_cmd_buffer *cmd, const struct tu_cmd_buffer *next)
++{
++   return cmd->cs.entry_count &&
++          (cmd->state.suspend_resume == SR_NONE ||
++           cmd->state.suspend_resume == SR_AFTER_PRE_CHAIN) &&
++          (!next || next->state.suspend_resume == SR_NONE ||
++           next->state.suspend_resume == SR_IN_CHAIN);
++}
++
++static void
++pie_mark_job_end(void *submit)
++{
++   auto *msm = static_cast<struct tu_msm_queue_submit *>(submit);
++   util_dynarray_top_ptr(&msm->commands, struct drm_msm_gem_submit_cmd)->pad =
++      PIE_MSM_JOB_END;
++}
++
++static bool
++pie_jobs_fit(struct tu_device *device, const VkSubmitInfo2 *info)
++{
++   const uint32_t extra = (device->perfcntrs_pass_cs_entries ? 1 : 0) +
++                          (u_trace_should_process(&device->trace_context) ? 1 : 0);
++   uint32_t entries = 0;
++   for (uint32_t i = 0; i < info->commandBufferInfoCount; i++) {
++      VK_FROM_HANDLE(tu_cmd_buffer, cmd, info->pCommandBufferInfos[i].commandBuffer);
++      struct tu_cmd_buffer *next = i + 1 < info->commandBufferInfoCount ?
++         tu_cmd_buffer_from_handle(info->pCommandBufferInfos[i + 1].commandBuffer) : NULL;
++      entries += cmd->cs.entry_count + extra;
++      if (cmd->state.suspend_resume == SR_AFTER_PRE_CHAIN ||
++          cmd->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN)
++         entries += PIE_STITCH_ENTRIES + extra;
++      if (entries > PIEGPU_ADRENO_MAX_COMMANDS)
++         return false;
++      if (pie_job_ends(cmd, next))
++         entries = 0;
++   }
++   return true;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
++                const VkSubmitInfo2 *pSubmits, VkFence fence)
++{
++   VK_FROM_HANDLE(tu_queue, queue, _queue);
++   if (!vk_device_is_lost_no_report(&queue->device->vk)) {
++      for (uint32_t i = 0; i < submitCount; i++) {
++         if (!pie_jobs_fit(queue->device, &pSubmits[i]))
++            return vk_errorf(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                             "A command buffer has too many parts");
++      }
++   }
++   return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
++}
+ #endif
+ 
+ static int
+@@ -294,6 +354,9 @@
+ 
+          struct tu_cs_entry entry = tu_cs_end_sub_stream(&cs, &sub_cs);
+          submit_add_entries(queue->device, submit, dump_cmds, &entry, 1);
++#ifdef PIE_ADRENO
++         pie_mark_job_end(submit);
++#endif
+       }
+ 
+       render_pass_idx += cmd_buffers[i]->state.tile_render_pass_count;
+@@ -510,15 +573,8 @@
+       }
+ 
+ #ifdef PIE_ADRENO
+-      if (i + 1 < cmdbuf_count && cs->entry_count &&
+-          (cmd_buffer->state.suspend_resume == SR_NONE ||
+-           cmd_buffer->state.suspend_resume == SR_AFTER_PRE_CHAIN) &&
+-          (cmd_buffers[i + 1]->state.suspend_resume == SR_NONE ||
+-           cmd_buffers[i + 1]->state.suspend_resume == SR_IN_CHAIN)) {
+-         auto *msm = static_cast<struct tu_msm_queue_submit *>(submit);
+-         util_dynarray_top_ptr(&msm->commands, struct drm_msm_gem_submit_cmd)->pad =
+-            PIE_MSM_JOB_END;
+-      }
++      if (pie_job_ends(cmd_buffer, i + 1 < cmdbuf_count ? cmd_buffers[i + 1] : NULL))
++         pie_mark_job_end(submit);
+ #endif
+    }
+ 

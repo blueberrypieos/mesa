@@ -1,0 +1,403 @@
+Description: Match Turnip features and limits to the PIE service
+ Report one queue priority and linear modifiers. Leave out unavailable handles and queries.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_buffer.cc
++++ b/src/freedreno/vulkan/tu_buffer.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Report no external buffer handles on PIE. */
+ /* Modified 2026-12-31: Refuse buffers on IOSurface memory. */
+ 
+ #include "tu_buffer.h"
+@@ -163,6 +164,7 @@
+    BITMASK_ENUM(VkExternalMemoryFeatureFlagBits) flags = 0;
+    VkExternalMemoryHandleTypeFlags export_flags = 0;
+    VkExternalMemoryHandleTypeFlags compat_flags = 0;
++#ifndef HAVE_PIE_GPU
+    switch (pExternalBufferInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+@@ -183,6 +185,7 @@
+    default:
+       break;
+    }
++#endif
+    pExternalBufferProperties->externalMemoryProperties =
+       (VkExternalMemoryProperties) {
+          .externalMemoryFeatures = flags,
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Limit Turnip features and memory handles to those supported on PIE. */
+ /* Modified 2026-12-31: Use the PIE GPU service and import IOSurfaces. */
+ 
+ #include "tu_device.h"
+@@ -173,8 +174,8 @@
+    .KHR_surface                         = true,
+ #ifndef HAVE_PIE_GPU
+    .KHR_surface_maintenance1            = true,
+-#endif
+    .KHR_surface_protected_capabilities  = true,
++#endif
+ #endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface                 = true,
+@@ -231,10 +232,14 @@
+     * kgsl returns false. If it does have a fuse, enable raytracing if the
+     * fuse is set and we have ray_intersection.
+     */
++#ifdef HAVE_PIE_GPU
++   const bool has_raytracing = false;
++#else
+    bool has_raytracing =
+       device->info->props.has_ray_intersection &&
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+ 
++#endif
+    *ext = (struct vk_device_extension_table) { .table = {
+ #ifdef HAVE_PIE_GPU
+       .PIE_iosurface = true,
+@@ -298,7 +303,9 @@
+       .KHR_maintenance9 = true,
+       .KHR_map_memory2 = true,
+       .KHR_multiview = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
++#endif
+       .KHR_pipeline_executable_properties = true,
+       .KHR_pipeline_library = true,
+ #ifdef TU_USE_WSI_PLATFORM
+@@ -650,11 +657,13 @@
+    /* Vulkan 1.4 */
+    features->pushDescriptor = true;
+ 
++#ifndef HAVE_PIE_GPU
+    /* VK_KHR_acceleration_structure */
+    features->accelerationStructure = true;
+    features->accelerationStructureCaptureReplay = pdevice->has_set_iova;
+    features->descriptorBindingAccelerationStructureUpdateAfterBind = true;
+ 
++#endif
+    /* VK_KHR_compute_shader_derivatives */
+    features->computeDerivativeGroupQuads = pdevice->info->chip >= 7;
+    features->computeDerivativeGroupLinear = true;
+@@ -697,7 +706,9 @@
+    features->maintenance9 = true;
+ 
+    /* VK_KHR_performance_query */
++#ifndef HAVE_PIE_GPU
+    features->performanceCounterQueryPools = true;
++#endif
+    features->performanceCounterMultipleQueryPools = false;
+ 
+    /* VK_KHR_pipeline_executable_properties */
+@@ -858,7 +869,7 @@
+    /* VK_EXT_image_compression_control */
+    features->imageCompressionControl = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(HAVE_PIE_GPU)
+    /* VK_EXT_image_compression_control_swapchain */
+    features->imageCompressionControlSwapchain = true;
+ #endif
+@@ -916,12 +927,14 @@
+    features->rasterizationOrderDepthAttachmentAccess = true;
+    features->rasterizationOrderStencilAttachmentAccess = true;
+ 
++#ifndef HAVE_PIE_GPU
+    /* VK_KHR_ray_query */
+    features->rayQuery = true;
+ 
+    /* VK_KHR_ray_tracing_maintenance1 */
+    features->rayTracingMaintenance1 = true;
+ 
++#endif
+    /* VK_KHR_robustness2 */
+    features->robustBufferAccess2 = true;
+    features->robustImageAccess2 = true;
+@@ -1019,7 +1032,9 @@
+ #endif
+ 
+    /* VALVE_buffer_device_address_allocation_alignment */
++#ifndef HAVE_PIE_GPU
+    features->bufferDeviceAddressAllocationAlignment = true;
++#endif
+ }
+ 
+ static void
+@@ -1084,6 +1099,7 @@
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++#ifndef HAVE_PIE_GPU
+    p->conformanceVersion = (VkConformanceVersion) {
+       .major = 1,
+       .minor = 4,
+@@ -1091,6 +1107,7 @@
+       .patch = 1,
+    };
+ 
++#endif
+    p->denormBehaviorIndependence =
+       VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+    p->roundingModeIndependence =
+@@ -1114,7 +1131,9 @@
+     * get people confused, but vkd3d-proton cannot emulate it itself so we
+     * have to allow it to use our emulation.
+     */
++#ifndef HAVE_PIE_GPU
+    p->shaderDenormPreserveFloat32 = pdevice->instance->drirc.misc.enable_softfloat32;
++#endif
+ 
+    p->shaderRoundingModeRTEFloat32           = true;
+    p->shaderRoundingModeRTZFloat32           = false;
+@@ -1399,12 +1418,14 @@
+    props->dynamicRenderingLocalReadDepthStencilAttachments = true;
+    props->dynamicRenderingLocalReadMultisampledAttachments = true;
+ 
++#ifndef HAVE_PIE_GPU
+    /* sparse properties */
+    props->sparseResidencyStandard2DBlockShape = true;
+    props->sparseResidencyStandard2DMultisampleBlockShape = true;
+    props->sparseResidencyStandard3DBlockShape = false;
+    props->sparseResidencyAlignedMipSize = false;
+    props->sparseResidencyNonResidentStrict = true;
++#endif
+ 
+    snprintf(props->deviceName, sizeof(props->deviceName), "%s",
+             (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) ?
+@@ -1563,7 +1584,9 @@
+       COND(pdevice->info->props.storage_8bit, 1));
+    props->robustStorageBufferDescriptorSize =
+       props->storageBufferDescriptorSize;
++#ifndef HAVE_PIE_GPU
+    props->accelerationStructureDescriptorSize = 4 * FDL6_TEX_CONST_DWORDS;
++#endif
+    props->inputAttachmentDescriptorSize = FDL6_TEX_CONST_DWORDS * 4;
+    props->maxSamplerDescriptorBufferRange = ~0ull;
+    props->maxResourceDescriptorBufferRange = ~0ull;
+@@ -1681,6 +1704,7 @@
+       memcpy(props->optimalTilingLayoutUUID, blake3, VK_UUID_SIZE);
+    }
+ 
++#ifndef HAVE_PIE_GPU
+    /* VK_KHR_acceleration_structure */
+    props->maxGeometryCount = (1 << 24) - 1;
+    props->maxInstanceCount = (1 << 24) - 1;
+@@ -1691,6 +1715,7 @@
+    props->maxDescriptorSetUpdateAfterBindAccelerationStructures = max_descriptor_set_size;
+    props->minAccelerationStructureScratchOffsetAlignment = 128;
+ 
++#endif
+    /* VK_EXT_conservative_rasterization */
+    props->primitiveOverestimationSize = 0.5 + 1 / 256.;
+    props->maxExtraPrimitiveOverestimationSize = 0.5;
+@@ -1732,7 +1757,9 @@
+    /* The limit is determined by kgsl, but there's not much point in exposing
+     * larger alignments anyway.
+     */
++#ifndef HAVE_PIE_GPU
+    props->maxBufferDeviceAddressAllocationAlignment = 1 << 20;
++#endif
+ }
+ 
+ static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
+@@ -2884,6 +2911,7 @@
+    return VK_SUCCESS;
+ }
+ 
++#ifndef HAVE_PIE_GPU
+ static VkResult
+ tu_device_get_timestamp(struct vk_device *vk_device, uint64_t *timestamp)
+ {
+@@ -2892,6 +2920,7 @@
+    return ret == 0 ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+ }
+ 
++#endif
+ static void
+ tu_device_destroy_mutexes(struct tu_device *device)
+ {
+@@ -3014,7 +3043,9 @@
+    device->vk.command_buffer_ops = &tu_cmd_buffer_ops;
+    device->vk.as_build_ops = &tu_as_build_ops;
+    device->vk.check_status = tu_device_check_status;
++#ifndef HAVE_PIE_GPU
+    device->vk.get_timestamp = tu_device_get_timestamp;
++#endif
+ 
+    mtx_init(&device->bo_mutex, mtx_plain);
+    mtx_init(&device->pipeline_mutex, mtx_plain);
+@@ -3838,6 +3869,12 @@
+ #ifdef HAVE_PIE_GPU
+    const VkImportMemoryIOSurfaceInfoPIE *pie_info =
+       pie_find_import_memory(pAllocateInfo->pNext);
++   const VkExportMemoryAllocateInfo *export_types =
++      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
++   if ((export_types && export_types->handleTypes) ||
++       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR) ||
++       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    if (pie_info &&
+        (pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS ||
+         IOSurfacePIEGetDRMModifier(pie_info->ioSurface) != DRM_FORMAT_MOD_LINEAR))
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -3,12 +3,15 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Offer only linear image sharing and the PIE allocation limit. */
+ 
+ #include "tu_formats.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ 
++#ifndef HAVE_PIE_GPU
+ #include "vk_acceleration_structure.h"
++#endif
+ #include "vk_android.h"
+ #include "vk_enum_defines.h"
+ #include "vk_util.h"
+@@ -375,8 +378,10 @@
+    if (vk_format == VK_FORMAT_R8_UINT)
+       optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+ 
++#ifndef HAVE_PIE_GPU
+    if (vk_acceleration_struct_vtx_format_supported(vk_format))
+       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
++#endif
+ 
+ end:
+    out_properties->linearTilingFeatures = linear;
+@@ -429,6 +434,7 @@
+          }
+       }
+ 
++#ifndef HAVE_PIE_GPU
+       /* note: ubwc_possible() argument values to be ignored except for format */
+       if (pFormatProperties->formatProperties.optimalTilingFeatures &&
+           tiling_possible(format) &&
+@@ -442,6 +448,7 @@
+                pFormatProperties->formatProperties.optimalTilingFeatures;
+          }
+       }
++#endif
+    }
+ 
+    VkDrmFormatModifierPropertiesList2EXT *list2 =
+@@ -460,6 +467,7 @@
+          }
+       }
+ 
++#ifndef HAVE_PIE_GPU
+       /* note: ubwc_possible() argument values to be ignored except for format */
+       if (props3->optimalTilingFeatures &&
+           tiling_possible(format) &&
+@@ -473,6 +481,7 @@
+                props3->optimalTilingFeatures;
+          }
+       }
++#endif
+    }
+ }
+ 
+@@ -527,6 +536,7 @@
+          return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+       switch (drm_info->drmFormatModifier) {
++#ifndef HAVE_PIE_GPU
+       case DRM_FORMAT_MOD_QCOM_COMPRESSED: {
+          /* falling back to linear/non-UBWC isn't possible with explicit modifier */
+ 
+@@ -564,6 +574,7 @@
+          format_feature_flags = format_props.optimalTilingFeatures;
+          break;
+       }
++#endif
+       case DRM_FORMAT_MOD_LINEAR:
+          format_feature_flags = format_props.linearTilingFeatures;
+          break;
+@@ -725,7 +736,11 @@
+       /* FINISHME: Accurately calculate
+        * VkImageFormatProperties::maxResourceSize.
+        */
++#ifdef HAVE_PIE_GPU
++      .maxResourceSize = physical_device->vk.properties.maxMemoryAllocationSize,
++#else
+       .maxResourceSize = UINT32_MAX,
++#endif
+    };
+ 
+    if (p_feature_flags)
+@@ -814,6 +829,13 @@
+    VkImageCompressionPropertiesEXT *compression_props = NULL;
+    VkResult result;
+ 
++#ifdef HAVE_PIE_GPU
++   if (base_info->flags & (VK_IMAGE_CREATE_PROTECTED_BIT |
++                           VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                           VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
++                           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
++      return tu_image_unsupported_format(&base_props->imageFormatProperties);
++#endif
+    result = tu_get_image_format_properties(physical_device,
+       base_info, &base_props->imageFormatProperties, &format_feature_flags);
+    if (result != VK_SUCCESS)
+@@ -876,6 +898,9 @@
+     *    present and VkExternalImageFormatProperties will be ignored.
+     */
+    if (external_info && external_info->handleType != 0) {
++#ifdef HAVE_PIE_GPU
++      return tu_image_unsupported_format(&base_props->imageFormatProperties);
++#endif
+       if (external_info->handleType ==
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+          result = vk_android_get_ahb_image_properties(physicalDevice,
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Skip unsupported kernel probes on PIE. */
+ /* Modified 2026-12-31: Use the PIE GPU service. */
+ 
+ #include "drm-uapi/msm_drm.h"
+@@ -1449,8 +1450,10 @@
+    device->instance = instance;
+    device->local_fd = fd;
+ 
++#ifndef HAVE_PIE_GPU
+    device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;
+    device->has_sparse = device->has_vm_bind;
++#endif
+ 
+    uint64_t val;
+ 
+@@ -1488,6 +1491,9 @@
+    }
+    device->gmem_base = val;
+ 
++#ifdef HAVE_PIE_GPU
++   device->submitqueue_priority_count = 1;
++#else
+    device->has_set_iova = !msm_common_get_va_prop(device->local_fd, MSM_PIPE_3D0, &device->va_start, &device->va_size);
+    device->has_iova_align = device->has_set_iova;
+    device->has_lazy_bos = device->has_set_iova;
+@@ -1507,6 +1513,7 @@
+    device->submitqueue_priority_count = tu_drm_get_param_or(fd, MSM_PARAM_PRIORITIES, &val, 1);
+    assert(device->submitqueue_priority_count >= 1);
+ 
++#endif
+    device->ubwc_config.highest_bank_bit = tu_drm_get_param_or(fd, MSM_PARAM_HIGHEST_BANK_BIT, &val, 0);
+    device->ubwc_config.bank_swizzle_levels = tu_drm_get_param_or(fd, MSM_PARAM_UBWC_SWIZZLE, &val, ~0);
+    device->ubwc_config.macrotile_mode =

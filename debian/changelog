@@ -1,3 +1,20 @@
+mesa (26.3.2+ds2-6) blueberry-pie-os; urgency=medium
+
+  * Add Turnip for the Adreno 650 on the SM8250.
+  * List the chips each driver supports so Vulkan can skip other drivers.
+  * Share linear IOSurfaces with Wayland. Keep compression for private
+    images.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 06:56:04 +0000
+
+mesa (26.3.2+ds2-5) blueberry-pie-os; urgency=medium
+
+  * Enable PanVK on the Mali-G57 in the MT8189.
+  * Support one viewport on Mali-G57. Tessellation, geometry shaders,
+    transform feedback and shader objects are unavailable on this GPU.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 02:23:44 +0000
+
 mesa (26.3.2+ds2-4) blueberry-pie-os; urgency=medium
 
   * Avoid repeated pauses in full-screen Wayland programs when there is

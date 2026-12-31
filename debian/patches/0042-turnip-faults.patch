@@ -1,0 +1,47 @@
+Description: Use only the Turnip session status to detect GPU faults on PIE
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Check the current GPU session for faults on PIE. */
+ /* Modified 2026-12-31: Require working sync objects on PIE. */
+ /* Modified 2026-12-31: Distinguish a failed session from an allocation refusal on PIE. */
+ /* Modified 2026-12-31: Hold shared buffers across unlocked submissions on PIE. */
+@@ -116,6 +117,7 @@
+ 
+    tu_drm_set_debuginfo(fd);
+ 
++#ifndef PIE_ADRENO
+    ret = tu_drm_get_param(fd, MSM_PARAM_FAULTS, &dev->fault_count);
+    if (ret != 0) {
+       pie_drm_close(fd);
+@@ -123,6 +125,7 @@
+                                VK_ERROR_INITIALIZATION_FAILED,
+                                "Failed to get initial fault count: %d", ret);
+    }
++#endif
+ 
+    dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+    dev->fd = fd;
+@@ -157,6 +160,7 @@
+       return vk_device_set_lost(&device->vk, "GPU session failed");
+ #endif
+ 
++#ifndef PIE_ADRENO
+    uint64_t last_fault_count = device->fault_count;
+    int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &device->fault_count);
+    if (ret != 0)
+@@ -164,6 +168,7 @@
+ 
+    if (last_fault_count != device->fault_count)
+       return vk_device_set_lost(&device->vk, "GPU faulted or hung");
++#endif
+ 
+    return VK_SUCCESS;
+ }

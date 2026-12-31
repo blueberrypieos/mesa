@@ -324,6 +324,8 @@ panvk_per_arch(cmd_init_tess_draw)(struct panvk_cmd_buffer *cmdbuf,
    if (small) {
       base->index_buffer =
          panvk_per_arch(cmd_alloc_pre_rast_heap)(cmdbuf, base);
+      if (!base->index_buffer)
+         goto oom;
       data->heap = (struct poly_heap){
          .base = base->index_buffer,
          .size = base->heap_B,

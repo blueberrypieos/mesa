@@ -1,0 +1,95 @@
+Description: Use linear IOSurface layouts and check the texture pitch before use
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Validate linear pitches at creation and layout queries on PIE. */
+ /* Modified 2026-12-31: Reject unsupported linear image shapes on PIE. */
+ /* Modified 2026-12-31: Retain image layout modifiers and validate explicit layouts on PIE. */
+ 
+@@ -548,6 +549,9 @@
+ 
+    /* use linear tiling if requested */
+    if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
++#ifdef PIE_ADRENO
++      modifier = DRM_FORMAT_MOD_LINEAR;
++#endif
+       force_linear_tile = true;
+    }
+ 
+@@ -952,6 +956,7 @@
+ 
+       if (!rows || layout->offset > UINT32_MAX || (layout->offset & 63) ||
+           layout->rowPitch < util_format_get_stride(format, width) ||
++          layout->rowPitch >= (1ull << 22) ||
+           layout->rowPitch > (UINT32_MAX - layout->offset) / rows / image->vk.array_layers)
+          return false;
+    }
+@@ -1476,6 +1481,31 @@
+                                            pSparseMemoryRequirements);
+ }
+ 
++#ifdef PIE_ADRENO
++static bool
++tu_query_image_layout(struct tu_device *device, struct tu_image *image,
++                      const VkImageCreateInfo *info)
++{
++   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++   const VkSubresourceLayout *planes = NULL;
++   if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      if (info->imageType != VK_IMAGE_TYPE_2D || info->mipLevels != 1 ||
++          info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT)
++         return false;
++      modifier = DRM_FORMAT_MOD_LINEAR;
++      const VkImageDrmFormatModifierExplicitCreateInfoEXT *layout =
++         vk_find_struct_const(info->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++      if (layout) {
++         if (layout->drmFormatModifier != modifier || !tu_explicit_layout_valid(image, layout))
++            return false;
++         planes = layout->pPlaneLayouts;
++      }
++   }
++   return TU_CALLX(device, tu_image_init)(device, image, info, modifier,
++                                          planes, TU_IMAGE_ID_NONE) == VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_GetDeviceImageMemoryRequirements(
+    VkDevice _device,
+@@ -1487,7 +1517,14 @@
+    struct tu_image image = {0};
+ 
+    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
++#ifdef PIE_ADRENO
++   if (!tu_query_image_layout(device, &image, pInfo->pCreateInfo)) {
++      pMemoryRequirements->memoryRequirements = {};
++      return;
++   }
++#else
+    TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
++#endif
+ 
+    tu_get_image_memory_requirements(device, &image, pMemoryRequirements);
+ }
+@@ -1595,7 +1632,14 @@
+    struct tu_image image = {0};
+ 
+    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
++#ifdef PIE_ADRENO
++   if (!tu_query_image_layout(device, &image, pInfo->pCreateInfo)) {
++      pLayout->subresourceLayout = {};
++      return;
++   }
++#else
+    TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
++#endif
+ 
+    tu_get_image_subresource_layout(&image, pInfo->pSubresource, pLayout);
+ }

@@ -1,0 +1,610 @@
+Description: Build the PIE Turnip driver without ray tracing
+ Use the MSM interface. Skip software float shaders, tools and compressed dumps.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/meson.build
++++ b/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017-2020 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Omit ray tracing shaders on PIE.
+ # Modified 2026-12-22: Build libpoly for PanVK.
+ # Modified 2026-12-15: Build the PIE transport from debian/src.
+ # Modified 2026-12-13: Select the host helpers or the native drivers for PIE, and the PIE header search order.
+@@ -750,7 +751,7 @@
+   pre_args += '-DHAVE_GALLIUM_D3D12_VIDEO'
+ endif
+ 
+-with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or with_freedreno_vk
++with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or (with_freedreno_vk and not with_pie_gpu)
+ _glslang_preamble_version = '12.2'
+ 
+ # GLSL has interesting version output and Meson doesn't parse it correctly as of
+--- a/src/freedreno/common/freedreno_rd_output.c
++++ b/src/freedreno/common/freedreno_rd_output.c
+@@ -2,6 +2,7 @@
+  * Copyright © 2024 Igalia S.L.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Write plain dumps on PIE. */
+ 
+ #include "freedreno_rd_output.h"
+ 
+@@ -178,7 +179,11 @@
+       output->combine = true;
+ 
+       char file_path[PATH_MAX];
+-      snprintf(file_path, sizeof(file_path), "%s/%s_combined.rd.gz",
++      snprintf(file_path, sizeof(file_path), "%s/%s_combined.rd"
++#ifndef HAVE_PIE_GPU
++               ".gz"
++#endif
++               ,
+                fd_rd_dump_env.output_path, output->name);
+       output->file = gzopen(file_path, "w");
+    }
+--- a/src/freedreno/common/freedreno_rd_output.h
++++ b/src/freedreno/common/freedreno_rd_output.h
+@@ -2,13 +2,25 @@
+  * Copyright © 2024 Igalia S.L.
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Write plain dumps on PIE. */
+ 
+ #ifndef __FREEDRENO_RD_OUTPUT_H__
+ #define __FREEDRENO_RD_OUTPUT_H__
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#ifdef HAVE_PIE_GPU
++
++#include <stdio.h>
++typedef FILE *gzFile;
++#define gzopen fopen
++#define gzclose fclose
++#define gzflush(file, flush) fflush(file)
++#define gzwrite(file, data, size) ((int)fwrite(data, 1, size, file))
++#define gzerror(file, code) strerror(errno)
++#else
+ #include <zlib.h>
++#endif
+ 
+ #include "redump.h"
+ #include "util/u_dynarray.h"
+--- a/src/freedreno/fdl/meson.build
++++ b/src/freedreno/fdl/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2018 Rob Clark
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Skip host tests on PIE.
+ 
+ libfreedreno_layout = static_library(
+   'freedreno_layout',
+@@ -20,6 +21,10 @@
+   build_by_default : false,
+ )
+ 
++if with_pie_gpu
++  subdir_done()
++endif
++
+ foreach major : ['5', '6']
+   test(
+     'fd' + major + '_layout',
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2018 Rob Clark
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Skip host tests on PIE.
+ 
+ ir3_nir_trig_c = custom_target(
+   'ir3_nir_trig.c',
+@@ -151,6 +152,10 @@
+   build_by_default : false,
+ )
+ 
++if with_pie_gpu
++  subdir_done()
++endif
++
+ test('ir3_disasm',
+   executable(
+     'ir3_disasm',
+--- a/src/freedreno/isa/meson.build
++++ b/src/freedreno/isa/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2020 Google, Inc
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Skip the disassembler on PIE.
+ 
+ isa_depend_files = [
+   'ir3-common.xml',
+@@ -53,16 +54,18 @@
+   sources : [ir3_isa],
+ )
+ 
+-ir3disasm = executable(
+-  'ir3-disasm',
+-  ['ir3-disasm.c'],
+-  dependencies: [idep_libir3decode, idep_libfreedreno_common],
+-  build_by_default: with_tools.contains('freedreno'),
+-  include_directories: [
+-    inc_src,
+-  ],
+-  install: false,
+-)
++if not with_pie_gpu
++  ir3disasm = executable(
++    'ir3-disasm',
++    ['ir3-disasm.c'],
++    dependencies: [idep_libir3decode, idep_libfreedreno_common],
++    build_by_default: with_tools.contains('freedreno'),
++    include_directories: [
++      inc_src,
++    ],
++    install: false,
++  )
++endif
+ 
+ encode_h = custom_target(
+   'encode.h',
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -1,15 +1,18 @@
+ # Copyright © 2018 Rob Clark
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Select only Vulkan dependencies on PIE.
+ 
+ inc_freedreno = include_directories(['.', './registers', './registers/adreno', './common'])
+-inc_freedreno_rnn = include_directories('rnn')
++if not with_pie_gpu
++  inc_freedreno_rnn = include_directories('rnn')
++endif
+ 
+ rnn_src_path = dir_source_root + '/src/freedreno/registers'
+ rnn_install_path = get_option('datadir') + '/freedreno/registers'
+ rnn_path = rnn_src_path + ':' + get_option('prefix') + '/' + rnn_install_path
+ 
+-dep_libarchive = dependency('libarchive', allow_fallback: true, required: false, disabler : true)
+-dep_libxml2 = dependency('libxml-2.0', allow_fallback: true, required: false)
++dep_libarchive = dependency('libarchive', allow_fallback: not with_pie_gpu, required: false, disabler : true)
++dep_libxml2 = dependency('libxml-2.0', allow_fallback: not with_pie_gpu, required: false)
+ prog_gzip = find_program('gzip', required: false)
+ 
+ install_fd_decode_tools = dep_libxml2.found() and prog_gzip.found() and \
+@@ -18,17 +21,19 @@
+ subdir('registers')
+ subdir('common')
+ subdir('isa')
+-subdir('ir2')
++if not with_pie_gpu
++  subdir('ir2')
++endif
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm and not with_pie_gpu
+   subdir('drm')
+ endif
+ 
+ subdir('perfcntrs')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm and not with_pie_gpu
+   subdir('computerator')
+ endif
+ 
+@@ -53,6 +58,10 @@
+   subdir('vulkan')
+ endif
+ 
++if with_pie_gpu
++  subdir_done()
++endif
++
+ # 77 is a convention used by Meson and other build systems to skip tests.
+ SKIP_RETURN_CODE = 77
+ 
+--- a/src/freedreno/perfcntrs/meson.build
++++ b/src/freedreno/perfcntrs/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2018 Rob Clark
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Skip the counter tool on PIE.
+ 
+ libfreedreno_perfcntrs_files = files(
+   'fd2_perfcntr.c',
+@@ -28,6 +29,10 @@
+   build_by_default : false,
+ )
+ 
++if with_pie_gpu
++  subdir_done()
++endif
++
+ dep_libconfig = dependency('libconfig', required : false)
+ dep_curses = dependency('curses', required : false)
+ 
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
++# Modified 2026-12-31: Build the PIE transport without ray tracing or software float libraries.
+ 
+ tu_entrypoints = custom_target(
+   'tu_entrypoints',
+@@ -31,9 +32,7 @@
+ )
+ 
+ libtu_files = files(
+-  'bvh/tu_bvh_defines.h',
+   'layers/tu_rmv_layer.cc',
+-  'tu_acceleration_structure.cc',
+   'tu_autotune.cc',
+   'tu_buffer.cc',
+   'tu_buffer_view.cc',
+@@ -51,7 +50,6 @@
+   'tu_lrz.cc',
+   'tu_nir_lower_demote_samples.cc',
+   'tu_nir_lower_multiview.cc',
+-  'tu_nir_lower_ray_query.cc',
+   'tu_pass.cc',
+   'tu_pipeline.cc',
+   'tu_sampler.cc',
+@@ -65,33 +63,39 @@
+   'tu_util.cc',
+ )
+ 
+-libtu_files += custom_target(
+-  'float32_spv.h',
+-  input : float32_glsl_file,
+-  output : 'float32_spv.h',
+-  command : [
+-    prog_glslang, '--no-link', '-V', '-S', 'comp', '-x', '-o', '@OUTPUT@', '@INPUT@',
+-    glslang_quiet, glslang_depfile,
+-  ],
+-  depfile : 'float32_spv.h.d',
+-)
+-
+-libtu_files += custom_target(
+-  'float64_spv.h',
+-  input : [glsl2spirv, float64_glsl_file],
+-  output : 'float64_spv.h',
+-  command : [
+-    prog_python, '@INPUT@', '@OUTPUT@',
+-    prog_glslang,
+-    '--vn', 'float64_spv_source',
+-    '--glsl-version', '450',
+-    '-Olib',
+-    glslang_depfile,
+-  ],
+-  depfile : 'float64_spv.h.d',
+-)
++if with_pie_gpu
++  libtu_files += files('../../../debian/src/pie/pie_gpu.c', '../../../debian/src/pie/pie_drm.c')
++  bvh_spv = []
++else
++  libtu_files += files('bvh/tu_bvh_defines.h', 'tu_acceleration_structure.cc', 'tu_nir_lower_ray_query.cc')
++  libtu_files += custom_target(
++    'float32_spv.h',
++    input : float32_glsl_file,
++    output : 'float32_spv.h',
++    command : [
++      prog_glslang, '--no-link', '-V', '-S', 'comp', '-x', '-o', '@OUTPUT@', '@INPUT@',
++      glslang_quiet, glslang_depfile,
++    ],
++    depfile : 'float32_spv.h.d',
++  )
++
++  libtu_files += custom_target(
++    'float64_spv.h',
++    input : [glsl2spirv, float64_glsl_file],
++    output : 'float64_spv.h',
++    command : [
++      prog_python, '@INPUT@', '@OUTPUT@',
++      prog_glslang,
++      '--vn', 'float64_spv_source',
++      '--glsl-version', '450',
++      '-Olib',
++      glslang_depfile,
++    ],
++    depfile : 'float64_spv.h.d',
++  )
+ 
+-subdir('bvh')
++  subdir('bvh')
++endif
+ 
+ libtu_includes = [
+     inc_include,
+@@ -102,6 +106,9 @@
+ tu_link_with = []
+ tu_deps = []
+ tu_flags = [sse2_args]
++if with_pie_gpu
++  tu_flags += '-DPIE_ADRENO'
++endif
+ 
+ tu_wsi = false
+ 
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Omit acceleration structure descriptors on PIE. */
+ 
+ /**
+  * @file
+@@ -21,11 +22,15 @@
+ 
+ #include "util/mesa-blake3.h"
+ #include "util/format/u_format.h"
++#ifndef HAVE_PIE_GPU
+ #include "vk_acceleration_structure.h"
++#endif
+ #include "vk_descriptors.h"
+ #include "vk_util.h"
+ 
++#ifndef HAVE_PIE_GPU
+ #include "bvh/tu_bvh_defines.h"
++#endif
+ #include "tu_buffer.h"
+ #include "tu_buffer_view.h"
+ #include "tu_device.h"
+@@ -1309,6 +1314,7 @@
+       dst[i] = 0;
+ }
+ 
++#ifndef HAVE_PIE_GPU
+ template <chip CHIP>
+ static void
+ write_accel_struct(uint32_t *dst, uint64_t va, uint32_t max_texel_elements)
+@@ -1323,6 +1329,7 @@
+                                max_texel_elements, AS_RECORD_SIZE / 4);
+ }
+ 
++#endif
+ /* note: this is used with immutable samplers in push descriptors */
+ static void
+ write_sampler_push(uint32_t *dst, const struct tu_sampler *sampler)
+@@ -1383,6 +1390,7 @@
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+       write_sampler_descriptor(dest, *pDescriptorInfo->data.pSampler);
+       break;
++#ifndef HAVE_PIE_GPU
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+       uint32_t max_texel_elements = device->physical_device->info->props.max_texel_buffer_range_elements;
+       if (pDescriptorInfo->data.accelerationStructure == 0) {
+@@ -1392,6 +1400,7 @@
+       }
+       break;
+    }
++#endif
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+       write_image_descriptor(dest, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                              pDescriptorInfo->data.pInputAttachmentImage);
+@@ -1427,7 +1436,9 @@
+          ptr += binding_layout->offset / 4;
+       }
+ 
++#ifndef HAVE_PIE_GPU
+       const VkWriteDescriptorSetAccelerationStructureKHR *accel_structs = NULL;
++#endif
+ 
+       /* for immutable samplers with push descriptors: */
+       const bool copy_immutable_samplers =
+@@ -1473,9 +1484,11 @@
+          } while (remaining > 0);
+ 
+          continue;
++#ifndef HAVE_PIE_GPU
+       } else if (writeset->descriptorType ==
+                  VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+          accel_structs = vk_find_struct_const(writeset->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++#endif
+       }
+ 
+       ptr += binding_layout->size / 4 * writeset->dstArrayElement;
+@@ -1520,6 +1533,7 @@
+             else if (copy_immutable_samplers)
+                write_sampler_push(ptr, &samplers[writeset->dstArrayElement + j]);
+             break;
++#ifndef HAVE_PIE_GPU
+          case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+             VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, accel_structs->pAccelerationStructures[j]);
+             uint32_t max_texel_elements = device->physical_device->info->props.max_texel_buffer_range_elements;
+@@ -1531,6 +1545,7 @@
+             }
+             break;
+          }
++#endif
+          default:
+             UNREACHABLE("unimplemented descriptor type");
+             break;
+@@ -1897,6 +1912,7 @@
+             else if (templ->entry[i].copy_immutable_samplers)
+                write_sampler_push(ptr, &samplers[j]);
+             break;
++#ifndef HAVE_PIE_GPU
+          case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+             VK_FROM_HANDLE(vk_acceleration_structure, accel_struct,
+                            *static_cast<const VkAccelerationStructureKHR *>(src));
+@@ -1909,6 +1925,7 @@
+             }
+             break;
+          }
++#endif
+          default:
+             UNREACHABLE("unimplemented descriptor type");
+             break;
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Omit acceleration structures and software float libraries on PIE. */
+ /* Modified 2026-12-31: Limit Turnip features and memory handles to those supported on PIE. */
+ /* Modified 2026-12-31: Use the PIE GPU service and import IOSurfaces. */
+ 
+@@ -41,7 +42,9 @@
+ 
+ #include "common/freedreno_uuid.h"
+ #include "fdl/freedreno_layout.h"
++#ifndef HAVE_PIE_GPU
+ #include "tu_acceleration_structure.h"
++#endif
+ #include "tu_clear_blit.h"
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+@@ -3041,7 +3044,9 @@
+    }
+ 
+    device->vk.command_buffer_ops = &tu_cmd_buffer_ops;
++#ifndef HAVE_PIE_GPU
+    device->vk.as_build_ops = &tu_as_build_ops;
++#endif
+    device->vk.check_status = tu_device_check_status;
+ #ifndef HAVE_PIE_GPU
+    device->vk.get_timestamp = tu_device_get_timestamp;
+@@ -3235,6 +3240,7 @@
+    device->global_bo_map = global;
+    tu_init_clear_blit_shaders(device);
+ 
++#ifndef HAVE_PIE_GPU
+    if (device->vk.enabled_features.accelerationStructure &&
+        device->vk.enabled_features.nullDescriptor) {
+       result = tu_init_null_accel_struct(device);
+@@ -3244,6 +3250,7 @@
+       }
+    }
+ 
++#endif
+    result = tu_init_empty_shaders(device);
+    if (result != VK_SUCCESS) {
+       vk_startup_errorf(device->instance, result, "empty shaders");
+@@ -3458,7 +3465,9 @@
+ fail_empty_shaders:
+    if (device->null_accel_struct_bo)
+       tu_bo_finish(device, device->null_accel_struct_bo);
++#ifndef HAVE_PIE_GPU
+ fail_null_accel_struct:
++#endif
+    tu_destroy_clear_blit_shaders(device);
+ fail_global_bo_map:
+    TU_RMV(resource_destroy, device, device->global_bo);
+@@ -3528,7 +3537,9 @@
+ 
+    vk_meta_device_finish(&device->vk, &device->meta);
+ 
++#ifndef HAVE_PIE_GPU
+    tu_destroy_softfloat(device);
++#endif
+ 
+    ir3_compiler_destroy(device->compiler);
+ 
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -5,6 +5,7 @@
+  * Based on anv:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Omit acceleration structure queries on PIE. */
+ 
+ #include "tu_query_pool.h"
+ #include "perfcntrs/freedreno_perfcntr.h"
+@@ -14,10 +15,14 @@
+ #include "nir/nir_builder.h"
+ #include "util/os_time.h"
+ #include "util/ralloc.h"
++#ifndef HAVE_PIE_GPU
+ #include "vk_acceleration_structure.h"
++#endif
+ #include "vk_util.h"
+ 
++#ifndef HAVE_PIE_GPU
+ #include "bvh/tu_bvh_defines.h"
++#endif
+ #include "common/freedreno_gpu_event.h"
+ #include "tu_buffer.h"
+ #include "tu_cmd_buffer.h"
+@@ -2174,6 +2179,7 @@
+ }
+ TU_GENX(tu_CmdWriteTimestamp2);
+ 
++#ifndef HAVE_PIE_GPU
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer,
+                                                uint32_t accelerationStructureCount,
+@@ -2224,6 +2230,7 @@
+    }
+ }
+ 
++#endif
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(
+     VkPhysicalDevice                            physicalDevice,
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2,6 +2,7 @@
+  * Copyright © 2019 Google LLC
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Omit ray queries and software float libraries on PIE. */
+ 
+ #include "tu_shader.h"
+ 
+@@ -61,6 +62,7 @@
+    .min_ssbo_alignment = 4,
+ };
+ 
++#ifndef HAVE_PIE_GPU
+ static nir_shader *
+ tu_spirv_to_nir_library(struct tu_device *dev,
+                         const uint32_t *words,
+@@ -194,6 +196,7 @@
+    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
+ }
+ 
++#endif
+ nir_shader *
+ tu_spirv_to_nir(struct tu_device *dev,
+                 void *mem_ctx,
+@@ -263,12 +266,14 @@
+ 
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++#ifndef HAVE_PIE_GPU
+    if (nir->info.ray_queries > 0) {
+       NIR_PASS(_, nir, nir_opt_ray_queries);
+       NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+       NIR_PASS(_, nir, tu_nir_lower_ray_queries);
+    }
+ 
++#endif
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+ 
+@@ -292,6 +297,7 @@
+    };
+    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+ 
++#ifndef HAVE_PIE_GPU
+    if (nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {
+       tu_nir_lower_softfloat32(dev, nir);
+    }
+@@ -300,6 +306,7 @@
+       tu_nir_lower_softfloat64(dev, nir);
+    }
+ 
++#endif
+    return nir;
+ }
+ 

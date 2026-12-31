@@ -1,0 +1,1028 @@
+Description: Use pie-gpud for the Adreno 650
+ Use linear IOSurfaces for shared images. Keep a map for each import.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_buffer.cc
++++ b/src/freedreno/vulkan/tu_buffer.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Refuse buffers on IOSurface memory. */
+ 
+ #include "tu_buffer.h"
+ 
+@@ -198,6 +199,14 @@
+    VK_FROM_HANDLE(tu_device, dev, device);
+    struct tu_instance *instance = dev->physical_device->instance;
+ 
++#ifdef HAVE_PIE_GPU
++   for (uint32_t i = 0; i < bindInfoCount; i++) {
++      VK_FROM_HANDLE(tu_device_memory, mem, pBindInfos[i].memory);
++      if (mem && mem->is_iosurface)
++         return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++#endif
++
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+       VK_FROM_HANDLE(tu_device_memory, mem, pBindInfos[i].memory);
+       VK_FROM_HANDLE(tu_buffer, buffer, pBindInfos[i].buffer);
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Use the PIE GPU service and import IOSurfaces. */
+ 
+ #include "tu_device.h"
+ 
+@@ -53,6 +54,14 @@
+ #include "tu_tracepoints.h"
+ #include "tu_wsi.h"
+ 
++#ifdef HAVE_PIE_GPU
++#include <sys/mman.h>
++#include "pie_drm.h"
++#include "pie_iosurface.h"
++#else
++#define pie_drm_close close
++#endif
++
+ #ifdef TU_WSI_PLATFORM
+ #include "wsi_common.h"
+ #endif
+@@ -162,7 +171,9 @@
+ #ifdef TU_USE_WSI_PLATFORM
+    .KHR_get_surface_capabilities2       = true,
+    .KHR_surface                         = true,
++#ifndef HAVE_PIE_GPU
+    .KHR_surface_maintenance1            = true,
++#endif
+    .KHR_surface_protected_capabilities  = true,
+ #endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+@@ -190,8 +201,10 @@
+    .EXT_headless_surface                = true,
+ #endif
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+    .EXT_surface_maintenance1            = true,
+    .EXT_swapchain_colorspace            = true,
++#endif
+ #endif
+ } };
+ 
+@@ -223,12 +236,17 @@
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+ 
+    *ext = (struct vk_device_extension_table) { .table = {
++#ifdef HAVE_PIE_GPU
++      .PIE_iosurface = true,
++#endif
+       .KHR_8bit_storage = device->info->props.storage_8bit,
+       .KHR_16bit_storage = device->info->props.storage_16bit,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_calibrated_timestamps = device->info->props.has_persistent_counter,
++#endif
+       .KHR_compute_shader_derivatives = true,
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+@@ -243,11 +261,17 @@
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_external_fence_fd = true,
++#endif
+       .KHR_external_memory = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_external_memory_fd = true,
++#endif
+       .KHR_external_semaphore = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_external_semaphore_fd = true,
++#endif
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
+       .KHR_get_memory_requirements2 = true,
+@@ -255,7 +279,9 @@
+       .KHR_image_format_list = true,
+       .KHR_imageless_framebuffer = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .KHR_incremental_present = true,
++#endif
+ #endif
+       .KHR_index_type_uint8 = true,
+       .KHR_internally_synchronized_queues = true,
+@@ -276,10 +302,12 @@
+       .KHR_pipeline_executable_properties = true,
+       .KHR_pipeline_library = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .KHR_present_id = true,
+       .KHR_present_id2 = true,
+       .KHR_present_wait = true,
+       .KHR_present_wait2 = true,
++#endif
+ #endif
+       .KHR_push_descriptor = true,
+       .KHR_ray_query = has_raytracing,
+@@ -309,8 +337,10 @@
+       .KHR_storage_buffer_storage_class = true,
+ #ifdef TU_USE_WSI_PLATFORM
+       .KHR_swapchain = true,
++#ifndef HAVE_PIE_GPU
+       .KHR_swapchain_maintenance1 = true,
+       .KHR_swapchain_mutable_format = true,
++#endif
+ #endif
+       .KHR_synchronization2 = true,
+       .KHR_timeline_semaphore = true,
+@@ -326,7 +356,9 @@
+       .EXT_attachment_feedback_loop_dynamic_state = true,
+       .EXT_attachment_feedback_loop_layout = true,
+       .EXT_border_color_swizzle = true,
++#ifndef HAVE_PIE_GPU
+       .EXT_calibrated_timestamps = device->info->props.has_persistent_counter,
++#endif
+       .EXT_color_write_enable = true,
+       .EXT_conditional_rendering = true,
+       .EXT_conservative_rasterization = device->info->chip >= 7,
+@@ -348,20 +380,26 @@
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
++#ifndef HAVE_PIE_GPU
+       .EXT_external_memory_dma_buf = true,
++#endif
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
++#ifndef HAVE_PIE_GPU
+       .EXT_hdr_metadata = true,
++#endif
+       .EXT_host_image_copy = true,
+       .EXT_host_query_reset = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_compression_control = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .EXT_image_compression_control_swapchain = true,
++#endif
+ #endif
+       .EXT_image_drm_format_modifier = true,
+       .EXT_image_robustness = true,
+@@ -372,18 +410,24 @@
+       .EXT_legacy_vertex_attributes = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
++#ifndef HAVE_PIE_GPU
+       .EXT_map_memory_placed = true,
++#endif
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_multisampled_render_to_single_sampled = true,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
++#ifndef HAVE_PIE_GPU
+       .EXT_physical_device_drm = !is_kgsl(device->instance),
++#endif
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .EXT_present_timing = device->info->props.has_persistent_counter,
++#endif
+ #endif
+       .EXT_primitive_restart_index = true,
+       .EXT_primitive_topology_list_restart = true,
+@@ -410,7 +454,9 @@
+       .EXT_shader_viewport_index_layer = device->info->props.has_hw_multiview,
+       .EXT_subgroup_size_control = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .EXT_swapchain_maintenance1 = true,
++#endif
+ #endif
+       .EXT_texel_buffer_alignment = true,
+       .EXT_texture_compression_astc_hdr = device->info->props.has_astc_hdr,
+@@ -427,7 +473,9 @@
+       .ARM_rasterization_order_attachment_access = true,
+       .GOOGLE_decorate_string = true,
+ #ifdef TU_USE_WSI_PLATFORM
++#ifndef HAVE_PIE_GPU
+       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk, &device->instance->drirc.options),
++#endif
+ #endif
+       .GOOGLE_hlsl_functionality1 = true,
+       .GOOGLE_user_type = true,
+@@ -655,7 +703,7 @@
+    /* VK_KHR_pipeline_executable_properties */
+    features->pipelineExecutableInfo = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(HAVE_PIE_GPU)
+    /* VK_KHR_present_id */
+    features->presentId = true;
+ 
+@@ -825,9 +873,11 @@
+    features->legacyDithering = true;
+ 
+    /* VK_EXT_map_memory_placed */
++#ifndef HAVE_PIE_GPU
+    features->memoryMapPlaced = true;
+    features->memoryMapRangePlaced = false;
+    features->memoryUnmapReserve = true;
++#endif
+ 
+    /* VK_EXT_multi_draw */
+    features->multiDraw = true;
+@@ -900,7 +950,7 @@
+    /* VK_EXT_shader_uniform_buffer_unsized_array */
+    features->shaderUniformBufferUnsizedArray = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(HAVE_PIE_GPU)
+    /* VK_KHR_swapchain_maintenance1 */
+    features->swapchainMaintenance1 = true;
+ 
+@@ -961,7 +1011,7 @@
+    /* QCOM_multiview_per_view_render_areas */
+    features->multiviewPerViewRenderAreas = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(HAVE_PIE_GPU)
+    /* VK_EXT_present_timing */
+    features->presentTiming = true;
+    features->presentAtRelativeTime = true;
+@@ -1008,7 +1058,11 @@
+     */
+    p->maxPerSetDescriptors = MAX_SET_SIZE / (2 * FDL6_TEX_CONST_DWORDS * 4);
+    /* Our buffer size fields allow only this much */
++#ifdef HAVE_PIE_GPU
++   p->maxMemoryAllocationSize = MIN2(0xFFFFFFFFull, pie_drm_allocation_limit(16384));
++#else
+    p->maxMemoryAllocationSize = 0xFFFFFFFFull;
++#endif
+ 
+ }
+ 
+@@ -1185,7 +1239,11 @@
+     * GetBufferDeviceRequirements won't fall over if someone actually creates
+     * a 4GB buffer.
+     */
++#ifdef HAVE_PIE_GPU
++   p->maxBufferSize = MIN2(1ull << 32, pie_drm_allocation_limit(16384));
++#else
+    p->maxBufferSize = 1ull << 32;
++#endif
+ }
+ 
+ /* CP_ALWAYS_ON_COUNTER is fixed 19.2 MHz */
+@@ -1210,7 +1268,12 @@
+          ? TU_D3D12_MAX_STORAGE_BUFFER_RANGE_BYTES
+          : pdevice->info->props.max_storage_buffer_range_bytes;
+    props->maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE;
++#ifdef HAVE_PIE_GPU
++   props->maxMemoryAllocationCount =
++      pie_drm_allocation_count(pie_drm_memory_limits().max_bos);
++#else
+    props->maxMemoryAllocationCount = UINT32_MAX;
++#endif
+    props->maxSamplerAllocationCount = 64 * 1024;
+    props->bufferImageGranularity = 64;          /* A cache line */
+    props->sparseAddressSpaceSize = pdevice->va_size;
+@@ -1783,8 +1846,12 @@
+    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
+ 
+    device->level1_dcache_size = util_cache_granularity();
++#ifdef HAVE_PIE_GPU
++   device->has_cached_non_coherent_memory = false;
++#else
+    device->has_cached_non_coherent_memory =
+       device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
++#endif
+    device->preferred_uncached_as_cached_index = -1;
+ 
+    device->memory.type_count = 1;
+@@ -1944,7 +2011,7 @@
+    tu_wsi_finish(device);
+ #endif
+ 
+-   close(device->local_fd);
++   pie_drm_close(device->local_fd);
+    if (device->master_fd != -1)
+       close(device->master_fd);
+ 
+@@ -2024,8 +2091,10 @@
+       return vk_error(NULL, result);
+    }
+ 
++#ifndef HAVE_PIE_GPU
+    instance->vk.physical_devices.try_create_for_drm =
+       tu_physical_device_try_create;
++#endif
+    instance->vk.physical_devices.enumerate = tu_enumerate_devices;
+    instance->vk.physical_devices.destroy = tu_destroy_physical_device;
+ 
+@@ -2165,6 +2234,7 @@
+    return available_ram;
+ }
+ 
++#ifndef HAVE_PIE_GPU
+ static inline VkDeviceSize
+ tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_used)
+ {
+@@ -2180,6 +2250,7 @@
+                                                      percent, heap_size,
+                                                      heap_used);
+ }
++#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
+@@ -2206,8 +2277,15 @@
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
+          VkPhysicalDeviceMemoryBudgetPropertiesEXT *memory_budget_props =
+             static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT *>(ext);
++#ifdef HAVE_PIE_GPU
++         pie_drm_memory_budget(&memory_budget_props->heapUsage[0],
++                               &memory_budget_props->heapBudget[0]);
++         memory_budget_props->heapBudget[0] =
++            MIN2(memory_budget_props->heapBudget[0], physical_device->heap.size);
++#else
+          memory_budget_props->heapUsage[0] = vk_memory_budget_used(physical_device->memory_budget, 0);
+          memory_budget_props->heapBudget[0] = tu_get_budget_memory(physical_device, memory_budget_props->heapUsage[0]);
++#endif
+ 
+          /* The heapBudget and heapUsage values must be zero for array elements
+           * greater than or equal to VkPhysicalDeviceMemoryProperties::memoryHeapCount
+@@ -3176,6 +3254,18 @@
+ 
+    tu_cs_init(&device->sub_cs, device, TU_CS_MODE_SUB_STREAM, 1024, "device sub cs");
+ 
++#ifdef HAVE_PIE_GPU
++   {
++      struct tu_cs nop;
++      result = tu_cs_begin_sub_stream(&device->sub_cs, 2, &nop);
++      if (result != VK_SUCCESS)
++         goto fail_perfcntrs_pass_entries_alloc;
++      tu_cs_emit_pkt7(&nop, CP_NOP, 1);
++      tu_cs_emit(&nop, 0);
++      device->pie_nop = tu_cs_end_sub_stream(&device->sub_cs, &nop);
++   }
++#endif
++
+    if (device->vk.enabled_features.performanceCounterQueryPools) {
+       /* Prepare command streams setting pass index to the PERF_CNTRS_REG
+        * from 0 to 31. One of these will be picked up at cmd submit time
+@@ -3210,7 +3300,11 @@
+ 
+    device->perfcntrs = fd_perfcntr_state_alloc(
+       &physical_device->dev_id,
++#ifdef HAVE_PIE_GPU
++      -1);
++#else
+       is_kgsl(physical_device->instance) ? -1 : device->fd);
++#endif
+    if (!device->perfcntrs) {
+       result = vk_startup_errorf(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY, "failed to allocate perfcounter state");
+       goto fail_autotune;
+@@ -3243,6 +3337,7 @@
+                                  "pthread condattr init");
+       goto fail_timeline_cond;
+    }
++#ifndef HAVE_PIE_GPU
+    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3250,6 +3345,7 @@
+                                  "pthread condattr clock setup");
+       goto fail_timeline_cond;
+    }
++#endif
+    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3665,6 +3761,10 @@
+                   struct tu_device_memory *mem)
+ {
+    if (mem->bo) {
++#ifdef HAVE_PIE_GPU
++      if (mem->iosurface_map)
++         pie_drm_unmap(mem->iosurface_map, mem->bo->size);
++#endif
+       vk_memory_budget_sub(device->physical_device->memory_budget, 0,
+                            mem->bo->size);
+       tu_bo_finish(device, mem->bo);
+@@ -3717,7 +3817,8 @@
+    const VkDeviceSize size = mem->lazy ? mem->vk.size : mem->bo->size;
+ 
+    vk_device_memory_report_emit(
+-      &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
++      &device->vk, result, is_alloc,
++      mem->vk.import_handle_type != 0 || mem->is_iosurface,
+       mem_obj_id, size, VK_OBJECT_TYPE_DEVICE_MEMORY,
+       reinterpret_cast<uintptr_t>(mem), 0 /* heap_index */);
+ }
+@@ -3733,6 +3834,15 @@
+    VkResult result;
+ 
+    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
++
++#ifdef HAVE_PIE_GPU
++   const VkImportMemoryIOSurfaceInfoPIE *pie_info =
++      pie_find_import_memory(pAllocateInfo->pNext);
++   if (pie_info &&
++       (pie_validate_import(&device->vk, pAllocateInfo, pie_info) != VK_SUCCESS ||
++        IOSurfacePIEGetDRMModifier(pie_info->ioSurface) != DRM_FORMAT_MOD_LINEAR))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++#endif
+ 
+    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
+    uint64_t mem_heap_used =
+@@ -3773,6 +3883,12 @@
+                            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
+    uint64_t alignment = align_info ? align_info->alignment : 0;
+ 
++#ifdef HAVE_PIE_GPU
++   if (pie_info) {
++      result = tu_bo_init_iosurface(device, &mem->bo, pie_info->ioSurface);
++      mem->is_iosurface = true;
++   } else
++#endif
+    if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -3985,6 +4101,16 @@
+       placed_addr = placed_info->pPlacedAddress;
+    }
+ 
++#ifdef HAVE_PIE_GPU
++   if (mem->is_iosurface) {
++      void *map = pie_drm_map(device->fd, mem->bo->gem_handle, mem->bo->size);
++      if (map == MAP_FAILED)
++         return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
++      mem->iosurface_map = map;
++      *ppData = static_cast<char *>(map) + pMemoryMapInfo->offset;
++      return VK_SUCCESS;
++   }
++#endif
+    result = tu_bo_map(device, mem->bo, placed_addr);
+    if (result != VK_SUCCESS)
+       return result;
+@@ -4002,6 +4128,13 @@
+    if (mem == NULL)
+       return VK_SUCCESS;
+ 
++#ifdef HAVE_PIE_GPU
++   if (mem->iosurface_map) {
++      int ret = pie_drm_unmap(mem->iosurface_map, mem->bo->size);
++      mem->iosurface_map = NULL;
++      return ret ? vk_error(device, VK_ERROR_MEMORY_MAP_FAILED) : VK_SUCCESS;
++   }
++#endif
+    return tu_bo_unmap(device, mem->bo, pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
+ }
+ static VkResult
+@@ -4013,8 +4146,10 @@
+    VK_FROM_HANDLE(tu_device, device, _device);
+ 
+    if (!device->physical_device->has_cached_non_coherent_memory) {
++#ifndef HAVE_PIE_GPU
+       tu_finishme(
+          "data cache clean and invalidation are unsupported on this arch!");
++#endif
+       return VK_SUCCESS;
+    }
+ 
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Mark memory that is an imported IOSurface. */
+ 
+ #ifndef TU_DEVICE_H
+ #define TU_DEVICE_H
+@@ -429,6 +430,9 @@
+    struct u_vector zombie_vmas;
+ 
+    struct tu_cs sub_cs;
++#ifdef HAVE_PIE_GPU
++   struct tu_cs_entry pie_nop;
++#endif
+ 
+    /* Command streams to set pass index to a scratch reg */
+    struct tu_cs_entry *perfcntrs_pass_cs_entries;
+@@ -537,6 +541,9 @@
+ 
+    /* for dedicated allocations */
+    struct tu_image *image;
++
++   bool is_iosurface;
++   void *iosurface_map;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_device_memory, vk.base, VkDeviceMemory,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY)
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Retain image layout modifiers and validate explicit layouts on PIE. */
+ 
+ #include "tu_image.h"
+ 
+@@ -701,7 +702,7 @@
+ 
+    /* Layout computation begins here */
+    enum a6xx_tile_mode tile_mode = TILE6_3;
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_PIE_GPU)
+    image->vk.drm_format_mod = modifier;
+ #endif
+ 
+@@ -930,6 +931,34 @@
+ }
+ #endif /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
++#ifdef HAVE_PIE_GPU
++static bool
++tu_explicit_layout_valid(const struct tu_image *image,
++                         const VkImageDrmFormatModifierExplicitCreateInfoEXT *info)
++{
++   const uint32_t planes = tu6_plane_count(image->vk.format);
++   if (!info->pPlaneLayouts || info->drmFormatModifierPlaneCount != planes)
++      return false;
++
++   for (uint32_t i = 0; i < planes; i++) {
++      const VkSubresourceLayout *layout = &info->pPlaneLayouts[i];
++      const enum pipe_format format = tu6_plane_format(image->vk.format, i);
++      const uint32_t width =
++         vk_format_get_plane_width(image->vk.format, i, image->vk.extent.width);
++      const uint32_t height =
++         vk_format_get_plane_height(image->vk.format, i, image->vk.extent.height);
++      const uint64_t rows = align(util_format_get_nblocksy(format, height), 32);
++
++      if (!rows || layout->offset > UINT32_MAX || (layout->offset & 63) ||
++          layout->rowPitch < util_format_get_stride(format, width) ||
++          layout->rowPitch > (UINT32_MAX - layout->offset) / rows / image->vk.array_layers)
++         return false;
++   }
++
++   return true;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateImage(VkDevice _device,
+                const VkImageCreateInfo *pCreateInfo,
+@@ -981,6 +1010,16 @@
+        * tiling with an explicit modifier, the QCOM_COMPRESSED modifier must
+        * never be selected while compression is disabled.
+        */
++#ifdef HAVE_PIE_GPU
++      if (mod_info) {
++         for (uint32_t i = 0; i < mod_info->drmFormatModifierCount; i++)
++            if (mod_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
++               modifier = DRM_FORMAT_MOD_LINEAR;
++         if (modifier != DRM_FORMAT_MOD_LINEAR) {
++            result = vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
++            goto fail;
++         }
++#else
+       bool compression_disabled =
+          image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT;
+ 
+@@ -991,13 +1030,23 @@
+                 !compression_disabled)
+                modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+          }
++#endif
+       } else {
+          modifier = drm_explicit_info->drmFormatModifier;
++#ifndef HAVE_PIE_GPU
+          assert(modifier == DRM_FORMAT_MOD_LINEAR ||
+                 modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED);
+          assert(modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED ||
+                 !compression_disabled);
++#endif
+          plane_layouts = drm_explicit_info->pPlaneLayouts;
++#ifdef HAVE_PIE_GPU
++         if (modifier != DRM_FORMAT_MOD_LINEAR ||
++             !tu_explicit_layout_valid(image, drm_explicit_info)) {
++            result = vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
++            goto fail;
++         }
++#endif
+       }
+    } else {
+       const struct wsi_image_create_info *wsi_info =
+@@ -1118,6 +1167,10 @@
+    uint64_t offset = bind_info->memoryOffset;
+    VkResult result;
+ 
++#ifdef HAVE_PIE_GPU
++   if (mem && mem->is_iosurface && (mem->image != image || offset))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++#endif
+    if (!mem) {
+       VkDeviceMemory mem_handle;
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Use the PIE GPU service. */
+ 
+ #include <fcntl.h>
+ 
+@@ -26,6 +27,12 @@
+ #include "tu_knl.h"
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
++
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#else
++#define pie_drm_unmap munmap
++#endif
+ 
+ VkResult
+ tu_bo_init_new_explicit_iova(struct tu_device *dev,
+@@ -154,13 +161,17 @@
+    TU_RMV(bo_unmap, dev, bo);
+ 
+    if (reserve) {
++#ifdef HAVE_PIE_GPU
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
++                       "Reserved memory unmapping is unavailable on PIE");
++#endif
+       void *map = mmap(bo->map, bo->size, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+       if (map == MAP_FAILED)
+          return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                           "Failed to replace mapping with reserved memory");
+    } else {
+-      munmap(bo->map, bo->size);
++      pie_drm_unmap(bo->map, bo->size);
+    }
+ 
+    bo->map = NULL;
+@@ -332,6 +343,46 @@
+                                                      u_trace_submission_data);
+ }
+ 
++#ifdef HAVE_PIE_GPU
++VkResult
++tu_enumerate_devices(struct vk_instance *vk_instance)
++{
++   struct tu_instance *instance =
++      container_of(vk_instance, struct tu_instance, vk);
++   struct tu_physical_device *device = NULL;
++
++   int fd = pie_drm_open(GPUD_GPU_DRIVER_VENDOR);
++   if (fd < 0)
++      return VK_SUCCESS;
++
++   if (pie_drm_device_error()) {
++      pie_drm_close(fd);
++      return VK_SUCCESS;
++   }
++
++   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
++   drmVersionPtr version = drmGetVersion(fd);
++   if (version && strcmp(version->name, "msm") == 0)
++      result = tu_knl_drm_msm_load(instance, fd, version, &device);
++   drmFreeVersion(version);
++
++   if (result == VK_SUCCESS) {
++      device->master_fd = -1;
++      device->kgsl_dma_fd = -1;
++      snprintf(device->fd_path, ARRAY_SIZE(device->fd_path), "PIE GPU service");
++      result = tu_physical_device_init(device, instance);
++   }
++
++   if (result != VK_SUCCESS) {
++      pie_drm_close(fd);
++      vk_free(&instance->vk.alloc, device);
++      return result == VK_ERROR_INCOMPATIBLE_DRIVER ? VK_SUCCESS : result;
++   }
++
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
++#else
+ /**
+  * Enumeration entrypoint specific to non-drm devices (ie. kgsl)
+  */
+@@ -493,3 +544,4 @@
+ 
+    return result;
+ }
++#endif
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Use the PIE GPU service. */
+ 
+ #ifndef TU_DRM_H
+ #define TU_DRM_H
+@@ -15,6 +16,10 @@
+ 
+ #include "util/u_atomic.h"
+ #include "vulkan/vulkan_core.h"
++
++#ifdef HAVE_PIE_GPU
++#include <IOSurface/IOSurfaceRef.h>
++#endif
+ 
+ struct tu_u_trace_syncobj;
+ struct tu_queue;
+@@ -224,6 +229,12 @@
+                   enum tu_bo_alloc_flags flags,
+                   int fd);
+ 
++#ifdef HAVE_PIE_GPU
++VkResult
++tu_bo_init_iosurface(struct tu_device *dev, struct tu_bo **out_bo,
++                     IOSurfaceRef surface);
++#endif
++
+ int
+ tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+ 
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Use the PIE GPU service. */
+ 
+ #include "drm-uapi/msm_drm.h"
+ 
+@@ -27,6 +28,14 @@
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
+ 
++#ifdef HAVE_PIE_GPU
++#include "pie_drm.h"
++#include "vk_debug_utils.h"
++#else
++#define pie_drm_close close
++#define pie_drm_unmap munmap
++#endif
++
+ static int
+ tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
+ {
+@@ -64,7 +73,11 @@
+ static VkResult
+ msm_device_init(struct tu_device *dev)
+ {
++#ifdef HAVE_PIE_GPU
++   int fd = pie_drm_open(GPUD_GPU_DRIVER_VENDOR);
++#else
+    int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       return vk_startup_errorf(
+             dev->physical_device->instance, VK_ERROR_INITIALIZATION_FAILED,
+@@ -75,7 +88,7 @@
+    if (dev->physical_device->has_vm_bind) {
+       ret = tu_try_enable_vm_bind(fd);
+       if (ret != 0) {
+-         close(fd);
++         pie_drm_close(fd);
+          return vk_startup_errorf(dev->physical_device->instance, VK_ERROR_INITIALIZATION_FAILED,
+                                   "Failed to enable VM_BIND mode: %d", ret);
+       }
+@@ -87,7 +100,7 @@
+       ret = drmCommandWriteRead(fd, DRM_MSM_SUBMITQUEUE_NEW, &submit_req,
+                                 sizeof(submit_req));
+       if (ret != 0) {
+-         close(fd);
++         pie_drm_close(fd);
+          return vk_startup_errorf(dev->physical_device->instance,
+                                   VK_ERROR_INITIALIZATION_FAILED,
+                                   "Failed to create VM_BIND queue: %d", ret);
+@@ -100,7 +113,7 @@
+ 
+    ret = tu_drm_get_param(fd, MSM_PARAM_FAULTS, &dev->fault_count);
+    if (ret != 0) {
+-      close(fd);
++      pie_drm_close(fd);
+       return vk_startup_errorf(dev->physical_device->instance,
+                                VK_ERROR_INITIALIZATION_FAILED,
+                                "Failed to get initial fault count: %d", ret);
+@@ -115,7 +128,7 @@
+ static void
+ msm_device_finish(struct tu_device *dev)
+ {
+-   close(dev->fd);
++   pie_drm_close(dev->fd);
+ }
+ 
+ static int
+@@ -134,6 +147,11 @@
+ static VkResult
+ msm_device_check_status(struct tu_device *device)
+ {
++#ifdef HAVE_PIE_GPU
++   if (pie_drm_device_error())
++      return vk_device_set_lost(&device->vk, "GPU session failed");
++#endif
++
+    uint64_t last_fault_count = device->fault_count;
+    int ret = tu_drm_get_param(device->fd, MSM_PARAM_FAULTS, &device->fault_count);
+    if (ret != 0)
+@@ -651,7 +669,7 @@
+ {
+    MESA_TRACE_FUNC();
+    VkResult result = VK_SUCCESS;
+-   uint64_t iova;
++   uint64_t iova = 0;
+ 
+    if (lazy_vma)
+       iova = lazy_vma->msm.iova;
+@@ -805,9 +823,58 @@
+    return result;
+ }
+ 
++#ifdef HAVE_PIE_GPU
++VkResult
++tu_bo_init_iosurface(struct tu_device *dev, struct tu_bo **out_bo,
++                     IOSurfaceRef surface)
++{
++   u_rwlock_wrlock(&dev->dma_bo_lock);
++
++   uint32_t gem_handle;
++   uint64_t iova, size;
++   if (pie_drm_surface_import(dev->fd, surface, &gem_handle, &iova, &size)) {
++      VkResult result = errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
++                                        : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      return vk_error(dev, result);
++   }
++
++   VkResult result = VK_SUCCESS;
++   struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
++   if (bo->refcnt != 0) {
++      p_atomic_inc(&bo->refcnt);
++      msm_common_gem_close(dev->fd, gem_handle);
++   } else {
++      const uint32_t flags = TU_BO_ALLOC_DMABUF | TU_BO_ALLOC_IMPLICIT_SYNC;
++      result = tu_bo_init(dev, NULL, bo, gem_handle, size, iova,
++                          static_cast<enum tu_bo_alloc_flags>(flags),
++                          "IOSurface");
++      if (result == VK_SUCCESS)
++         bo->unique_id = gem_handle;
++      else
++         memset(bo, 0, sizeof(*bo));
++   }
++
++   if (result == VK_SUCCESS) {
++      *out_bo = bo;
++      vk_address_binding_report(&dev->instance->vk, &dev->vk.base, bo->iova, bo->size,
++                                VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
++   }
++   u_rwlock_wrunlock(&dev->dma_bo_lock);
++   return result;
++}
++#endif
++
+ static VkResult
+ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
++#ifdef HAVE_PIE_GPU
++   if (placed_addr)
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
++                       "Placed memory mapping is unavailable on PIE");
++
++   void *map = pie_drm_map(dev->fd, bo->gem_handle, bo->size);
++#else
+    uint64_t offset = tu_gem_info(dev, bo->gem_handle, MSM_INFO_GET_OFFSET);
+    if (!offset)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+@@ -816,6 +883,7 @@
+    void *map = mmap(placed_addr, bo->size, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | (placed_addr != NULL ? MAP_FIXED : 0),
+                     dev->fd, offset);
++#endif
+    if (map == MAP_FAILED)
+       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+ 
+@@ -883,7 +951,7 @@
+ 
+    if (bo->map) {
+       TU_RMV(bo_unmap, dev, bo);
+-      munmap(bo->map, bo->size);
++      pie_drm_unmap(bo->map, bo->size);
+    }
+ 
+    TU_RMV(bo_destroy, dev, bo);
+@@ -1261,6 +1329,20 @@
+          .nr_out_syncobjs = signal_count + extra_signal_count,
+          .syncobj_stride = sizeof(struct drm_msm_syncobj),
+       };
++
++#ifdef HAVE_PIE_GPU
++      struct drm_msm_gem_submit_cmd nop = {};
++      if (!entry_count) {
++         const struct tu_cs_entry &entry = queue->device->pie_nop;
++         nop.type = MSM_SUBMIT_CMD_BUF;
++         nop.submit_idx = entry.bo->submit_bo_list_idx;
++         nop.submit_offset = entry.offset;
++         nop.size = entry.size;
++         req.nr_bos = queue->device->submit_bo_count;
++         req.nr_cmds = 1;
++         req.cmds = reinterpret_cast<uintptr_t>(&nop);
++      }
++#endif
+ 
+       {
+          MESA_TRACE_SCOPE("DRM_MSM_GEM_SUBMIT");
+@@ -1385,6 +1467,14 @@
+       goto fail;
+    }
+ 
++#ifdef HAVE_PIE_GPU
++   if (device->dev_id.gpu_id != 650 ||
++       (uint32_t(device->dev_id.chip_id) >> 8) != 0x060500) {
++      result = VK_ERROR_INCOMPATIBLE_DRIVER;
++      goto fail;
++   }
++#endif
++
+    if (tu_drm_get_param(fd, MSM_PARAM_GMEM_SIZE, &val)) {
+       result = vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "could not get GMEM size");
+       goto fail;
+@@ -1437,7 +1527,11 @@
+    device->sync_types[1] = &device->timeline_type.sync;
+    device->sync_types[2] = NULL;
+ 
++#ifdef HAVE_PIE_GPU
++   device->heap.size = pie_drm_memory_limits().session_bytes;
++#else
+    device->heap.size = tu_get_system_heap_size(device);
++#endif
+    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+ 
+    instance->knl = &msm_knl_funcs;
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -5,6 +5,7 @@
+  * based on intel anv code:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Leave device selection to the PIE window system code. */
+ 
+ #include "tu_wsi.h"
+ 
+@@ -22,6 +23,7 @@
+    return vk_instance_get_proc_addr_unchecked(&pdevice->instance->vk, pName);
+ }
+ 
++#ifndef HAVE_PIE_GPU
+ static bool
+ tu_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+ {
+@@ -32,6 +34,7 @@
+    return true;
+ #endif
+ }
++#endif
+ 
+ VkResult
+ tu_wsi_init(struct tu_physical_device *physical_device)
+@@ -50,8 +53,10 @@
+       return result;
+ 
+    physical_device->wsi_device.supports_modifiers = true;
++#ifndef HAVE_PIE_GPU
+    physical_device->wsi_device.can_present_on_device =
+       tu_wsi_can_present_on_device;
++#endif
+ 
+    physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 

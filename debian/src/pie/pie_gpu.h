@@ -41,6 +41,9 @@ int pie_gpu_bo_create(struct pie_gpu *gpu, uint64_t size, struct pie_gpu_bo *bo)
 int pie_gpu_bo_import(struct pie_gpu *gpu, IOSurfaceRef surface, struct pie_gpu_bo *bo);
 int pie_gpu_bo_create_heap(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *bo);
 int pie_gpu_bo_release(struct pie_gpu *gpu, struct pie_gpu_bo *bo);
+#ifdef PIE_ADRENO
+int pie_gpu_bo_release_until(struct pie_gpu *gpu, struct pie_gpu_bo *bo, uint64_t deadline_ns);
+#endif
 void *pie_gpu_bo_map(struct pie_gpu_bo *bo);
 void pie_gpu_cpu_barrier(void);
 int pie_gpu_bo_cpu_begin(struct pie_gpu_bo *bo);

@@ -1,0 +1,33 @@
+Description: Skip Turnip devices without usable binary sync objects
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Require working sync objects on PIE. */
+ /* Modified 2026-12-31: Distinguish a failed session from an allocation refusal on PIE. */
+ /* Modified 2026-12-31: Hold shared buffers across unlocked submissions on PIE. */
+ /* Modified 2026-12-31: Bound the shared buffer list and handle session loss on PIE. */
+@@ -1596,6 +1597,17 @@
+    device->uche_trap_base = tu_drm_get_param_or(fd, MSM_PARAM_UCHE_TRAP_BASE, &val, UINT64_C(0x1fffffffff000));
+ 
+    device->syncobj_type = vk_drm_syncobj_get_type(fd);
++#ifdef PIE_ADRENO
++   {
++      const unsigned required = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_WAIT |
++                                VK_SYNC_FEATURE_GPU_MULTI_WAIT | VK_SYNC_FEATURE_CPU_WAIT |
++                                VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_WAIT_PENDING;
++      if ((device->syncobj_type.features & required) != required) {
++         result = VK_ERROR_INCOMPATIBLE_DRIVER;
++         goto fail;
++      }
++   }
++#endif
+ 
+    /* msm didn't expose DRM_CAP_SYNCOBJ_TIMELINE until kernel 6.15, so emulate timeline
+     * semaphores if necessary.

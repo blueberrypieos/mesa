@@ -1,0 +1,26 @@
+Description: Report a failed Turnip session at a buffer address query
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Distinguish a failed session from an allocation refusal on PIE. */
+ /* Modified 2026-12-31: Hold shared buffers across unlocked submissions on PIE. */
+ /* Modified 2026-12-31: Bound the shared buffer list and handle session loss on PIE. */
+ /* Modified 2026-12-31: Skip unsupported kernel probes on PIE. */
+@@ -435,6 +436,10 @@
+              uint64_t *iova)
+ {
+    *iova = tu_gem_info(dev, gem_handle, MSM_INFO_GET_IOVA);
++#ifdef PIE_ADRENO
++   if (!*iova && pie_drm_device_error())
++      return vk_device_set_lost(&dev->vk, "GPU session failed");
++#endif
+    if (!*iova)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 

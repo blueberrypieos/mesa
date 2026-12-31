@@ -360,7 +360,11 @@ static int allocation_size(struct pie_gpu *gpu,uint64_t size,uint64_t *rounded)
 }
 int pie_gpu_open(uint32_t driver, struct pie_gpu **out)
 {
+#ifdef PIE_ADRENO
+   if (!out || driver != GPUD_GPU_DRIVER_VENDOR) return EINVAL;
+#else
    if (!out || (driver!=GPUD_GPU_DRIVER_V3D && driver!=GPUD_GPU_DRIVER_PANFROST)) return EINVAL;
+#endif
    *out=NULL;
    struct pie_gpu *gpu=calloc(1,sizeof(*gpu)); if (!gpu) return ENOMEM;
    atomic_init(&gpu->stopping,false);atomic_init(&gpu->server_dead,false);atomic_init(&gpu->closing,false);atomic_init(&gpu->error,0);
@@ -381,9 +385,24 @@ int pie_gpu_open(uint32_t driver, struct pie_gpu **out)
       kr=mach_port_set_attributes(mach_task_self(),gpu->events,MACH_PORT_LIMITS_INFO,(mach_port_info_t)&limits,MACH_PORT_LIMITS_INFO_COUNT);
    }
    if(kr){error=ENODEV;goto fail;}
+#ifdef PIE_ADRENO
+   struct gpud_gpu_call call = {.opcode = GPUD_GPU_GET_BACKEND};
+   struct gpud_gpu_result_data reply = {0};
+   error = rpc(gpu, &call, 0, NULL, NULL, &reply);
+   if (error) goto fail;
+   gpu->backend = reply.args.backend;
+   static const char name[] = "piegpu-adreno";
+   if (!(reply.capabilities & GPUD_GPU_CAP_AVAILABLE) ||
+       gpu->backend.driver != driver || memcmp(gpu->backend.name, name, sizeof(name))) {
+      error = ENODEV;
+      goto fail;
+   }
+   uint64_t wanted = 0;
+#else
    struct gpud_gpu_call call={.opcode=GPUD_GPU_HELLO};struct gpud_gpu_result_data reply={0};
    error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
    uint64_t wanted=driver==GPUD_GPU_DRIVER_V3D?GPUD_GPU_CAP_V3D:GPUD_GPU_CAP_PANFROST;
+#endif
    gpu->capabilities=reply.capabilities;
    if(!(gpu->capabilities&GPUD_GPU_CAP_MEMORY_LIMITS)){
       fprintf(stderr,"Mesa PIE: GPU memory limits capability missing\n");error=ENOTSUP;goto fail;
@@ -396,11 +415,16 @@ int pie_gpu_open(uint32_t driver, struct pie_gpu **out)
    error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
    gpu->session=reply.session;if((error=PIE_PROTOCOL_CHECK(gpu->session,!=,0)))goto fail;
    error=client_watch_no_senders(gpu->events);if(error){error=EIO;goto fail;}
+#ifdef PIE_ADRENO
+   if (gpu->memory_limits.max_jobs > 8)
+      gpu->memory_limits.max_jobs = 8;
+#else
    call=(struct gpud_gpu_call){.opcode=GPUD_GPU_GET_BACKEND};
    error=rpc(gpu,&call,0,NULL,NULL,&reply);if(error)goto fail;
    gpu->backend=reply.args.backend;
    if(PIE_PROTOCOL_CHECK(gpu->backend.driver,==,driver)||
       PIE_PROTOCOL_CHECK(memchr(gpu->backend.name,0,sizeof(gpu->backend.name))!=NULL,==,true)){error=EPROTO;goto fail;}
+#endif
    error=client_watch_dead(gpu->server,gpu->events);if(error){error=EIO;goto fail;}
    gpu->death_watched=true;
    error=pthread_create(&gpu->receiver,NULL,receive_events,gpu);if(error)goto fail;
@@ -576,11 +600,23 @@ int pie_gpu_bo_create_heap(struct pie_gpu *gpu,uint64_t size,struct pie_gpu_bo *
       PIE_PROTOCOL_CHECK(reply.address,<=,UINT64_MAX-reply.length))return EPROTO;
    *bo=(struct pie_gpu_bo){.handle=reply.handle,.address=reply.address,.size=reply.length};return 0;
 }
+#ifdef PIE_ADRENO
+int pie_gpu_bo_release(struct pie_gpu *gpu, struct pie_gpu_bo *bo)
+{
+   return pie_gpu_bo_release_until(gpu, bo, 0);
+}
+int pie_gpu_bo_release_until(struct pie_gpu *gpu, struct pie_gpu_bo *bo, uint64_t deadline_ns)
+#else
 int pie_gpu_bo_release(struct pie_gpu *gpu,struct pie_gpu_bo *bo)
+#endif
 {
    if(!bo||!bo->handle)return EINVAL;
    struct gpud_gpu_call call={.opcode=GPUD_GPU_RELEASE_BO};call.args.wait.handle=bo->handle;
+#ifdef PIE_ADRENO
+   int error = pie_gpu_call_until(gpu, &call, NULL, deadline_ns);
+#else
    int error=pie_gpu_call(gpu,&call,NULL);
+#endif
    if(error)return error;
    if(bo->port)mach_port_deallocate(mach_task_self(),bo->port);if(bo->surface)CFRelease(bo->surface);memset(bo,0,sizeof(*bo));return 0;
 }

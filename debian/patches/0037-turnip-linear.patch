@@ -1,0 +1,61 @@
+Description: Limit linear shared images to one layer, level and sample
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Limit linear image queries on PIE. */
+ /* Modified 2026-12-31: Offer only linear image sharing and the PIE allocation limit. */
+ 
+ #include "tu_formats.h"
+@@ -726,6 +727,18 @@
+          return tu_image_unsupported_format(pImageFormatProperties);
+       }
+    }
++
++#ifdef PIE_ADRENO
++   if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++       info->tiling == VK_IMAGE_TILING_LINEAR) {
++      maxArraySize = 1;
++      maxMipLevels = 1;
++      sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++      if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          info->type != VK_IMAGE_TYPE_2D)
++         return tu_image_unsupported_format(pImageFormatProperties);
++   }
++#endif
+ 
+    *pImageFormatProperties = (VkImageFormatProperties) {
+       .maxExtent = maxExtent,
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Reject unsupported linear image shapes on PIE. */
+ /* Modified 2026-12-31: Retain image layout modifiers and validate explicit layouts on PIE. */
+ 
+ #include "tu_image.h"
+@@ -970,6 +971,16 @@
+    VkResult result;
+ 
+    VK_FROM_HANDLE(tu_device, device, _device);
++
++#ifdef PIE_ADRENO
++   if ((pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++        pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) &&
++       (pCreateInfo->arrayLayers != 1 || pCreateInfo->mipLevels != 1 ||
++        pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
++        (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++         pCreateInfo->imageType != VK_IMAGE_TYPE_2D)))
++      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
++#endif
+ 
+    if (wsi_common_is_swapchain_image(pCreateInfo)) {
+       return wsi_common_create_swapchain_image(device->physical_device->vk.wsi_device,

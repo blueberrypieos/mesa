@@ -6,6 +6,7 @@ Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
  meson:native (>= 1.5.0), ninja-build:native, cmake:native, pkgconf:native,
  python3:native (>= 3.10), python3-mako:native (>= 0.8.0),
  python3-yaml:native, python3-packaging:native,
+ bison:native, flex:native,
  llvm-21-dev:native, libclang-21-dev:native, libclang-cpp21-dev:native,
  libllvmspirvlib-21-dev:native, spirv-tools-dev:native (>= 2024.1),
  libdrm-dev:native, libwayland-bin:native,
@@ -26,10 +27,10 @@ Depends: libsystem (>= 1356-5), libsystem-m (>= 0.8.8-8), libcxx (>= 0-3),
  corefoundation (>= 1153.18+ds1-2), pieosurfaceframework (>= 4), piedisplay (>= 1),
  libwayland (>= 1.26.0+ds1-1)
 Breaks: libweston-16-0 (<< 16.0.1+ds2-7~), piegpu-core (<< 7)
-Recommends: piegpu-v3d | piegpu-panfrost
+Recommends: piegpu-v3d | piegpu-panfrost | piegpu-adreno
 Suggests: libvulkan (>= 1.4.363.0+ds1-1)
 Description: native Vulkan drivers for PIE
- Broadcom V3DV and PanVK Vulkan drivers using the native GPU service.
+ Broadcom V3DV, PanVK and Turnip use the native GPU service.
  CPU-visible buffers use IOSurface. Panfrost private heaps keep their
  upstream virtual sizes and allocate resident backing on demand.
  Wayland swapchains share linear or tiled IOSurfaces and timeline points.

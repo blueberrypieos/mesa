@@ -38,7 +38,7 @@ COMMON := --prefix=/usr --libdir=lib --buildtype=release --wrap-mode=nodownload 
 	-Dallow-fallback-for=[] -Dvulkan-manifest-per-architecture=true
 
 HELPERS := src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/panfrost/clc/panfrost_compile
-DRIVERS := broadcom panfrost
+DRIVERS := broadcom panfrost freedreno
 ICDS := $(foreach d,$(DRIVERS),src/$(d)/vulkan/libvulkan_$(d).dylib src/$(d)/vulkan/$(d)_icd.aarch64.json)
 
 define HOST_INI
@@ -77,7 +77,7 @@ $(OBJ)/helpers.ini: $(OBJ)/host/build.ninja
 
 $(OBJ)/target/build.ninja: $(OBJ)/helpers.ini $(MESON_CROSS) | $(OBJ)/target/include
 	meson setup $(OBJ)/target $(SRCROOT) --cross-file $(MESON_CROSS) --native-file $< $(COMMON) \
-		-Dpie-native=true -Dplatforms=wayland -Dvulkan-drivers=broadcom,panfrost \
+		-Dpie-native=true -Dplatforms=wayland -Dvulkan-drivers=broadcom,panfrost,freedreno -Dfreedreno-kmds=msm \
 		-Dtools=[] -Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled -Dspirv-tools=disabled
 
 $(OBJ)/iosurface-test: debian/src/tests/iosurface.c debian/src/pie/vulkan/vulkan_pie.h | $(OBJ)
@@ -90,7 +90,17 @@ install: $(OBJ)/target/build.ninja $(OBJ)/iosurface-test
 		dir=$(OBJ)/target/src/$$driver/vulkan; \
 		lib=libvulkan_$$driver.dylib; \
 		json=$${driver}_icd.aarch64.json; \
-		python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["ICD"]["library_path"] != sys.argv[2])' $$dir/$$json /usr/lib/$$lib; \
+		case $$driver in \
+			broadcom) chips="BCM2711 BCM2712" ;; \
+			panfrost) chips="RK3566 H700 MT8189" ;; \
+			freedreno) chips="SM8250" ;; \
+			*) echo "No chips listed for $$driver" >&2; exit 1 ;; \
+		esac; \
+		python3 -c 'import json, sys; m = json.load(sys.stdin); \
+			m["ICD"]["library_path"] == sys.argv[1] or sys.exit("Unexpected driver path"); \
+			m["ICD"]["pie_chips"] = sys.argv[2:]; print(json.dumps(m, indent=4))' \
+			/usr/lib/$$lib $$chips < $$dir/$$json > $$dir/$$json.new; \
+		mv $$dir/$$json.new $$dir/$$json; \
 		install -Dm755 $$dir/$$lib $(ROOT)/usr/lib/$$lib; \
 		install_name_tool -delete_rpath '@loader_path/../../../../../sysroot/usr/lib' $(ROOT)/usr/lib/$$lib; \
 		otool -l $(ROOT)/usr/lib/$$lib > $$dir/$$lib.commands; \

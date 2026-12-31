@@ -17,6 +17,7 @@ LIBRARIES = {
 }
 ENTRY_POINT = re.compile(r'_(v3dv|ver42|ver71|panvk|panvk_v[0-9]+|vk_common|vk_cmd_enqueue|'
                          r'vk_cmd_enqueue_unless_primary|wsi)_[A-Z][A-Za-z0-9]*')
+TURNIP_ENTRY_POINT = re.compile(r'__Z[0-9]+tu_(rmv_)?[A-Z][A-Za-z0-9]*(IL4chip[678]EE\w+|P\w+)')
 
 
 def check(commands, imports):
@@ -28,7 +29,7 @@ def check(commands, imports):
         bad = True
     for line in imports.splitlines():
         entry = re.fullmatch(r' *\(undefined\) weak external (\S+) \(dynamically looked up\)', line)
-        if entry and ENTRY_POINT.fullmatch(entry[1]):
+        if entry and (ENTRY_POINT.fullmatch(entry[1]) or TURNIP_ENTRY_POINT.fullmatch(entry[1])):
             continue
         match = re.fullmatch(r' *\(undefined\) (?:weak )?external \S+ \(from (\S+)\)', line)
         if not match or match[1] not in allowed:

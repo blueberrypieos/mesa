@@ -1,0 +1,45 @@
+Description: Release the Turnip import lock before waiting for closing buffers
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -3,6 +3,7 @@
+  * Copyright © 2015 Intel Corporation
+  * SPDX-License-Identifier: MIT
+  */
++/* Modified 2026-12-31: Release the import lock while closing buffers end on PIE. */
+ /* Modified 2026-12-31: Check the current GPU session for faults on PIE. */
+ /* Modified 2026-12-31: Require working sync objects on PIE. */
+ /* Modified 2026-12-31: Distinguish a failed session from an allocation refusal on PIE. */
+@@ -854,18 +855,24 @@
+ tu_bo_init_iosurface(struct tu_device *dev, struct tu_bo **out_bo,
+                      IOSurfaceRef surface)
+ {
+-   u_rwlock_wrlock(&dev->dma_bo_lock);
+-
+    uint32_t gem_handle;
+    uint64_t iova, size;
+-   if (pie_drm_surface_import(dev->fd, surface, &gem_handle, &iova, &size)) {
+-      const int error = errno;
++   for (;;) {
++      u_rwlock_wrlock(&dev->dma_bo_lock);
++      if (!pie_drm_surface_import(dev->fd, surface, &gem_handle, &iova, &size))
++         break;
++      int error = errno;
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      if (error == EAGAIN) {
++         if (!pie_drm_wait_closing(dev->fd))
++            continue;
++         error = errno;
++      }
+       VkResult result = error == ENOMEM || error == E2BIG || error == ENOSPC
+                            ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                            : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       if (pie_drm_device_error())
+          result = vk_device_set_lost(&dev->vk, "GPU session failed");
+-      u_rwlock_wrunlock(&dev->dma_bo_lock);
+       return vk_error(dev, result);
+    }
+ 

@@ -1,0 +1,45 @@
+Description: Split Turnip submissions at independent primary command buffers
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-31
+---
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -6,6 +6,7 @@
+  * based in part on anv driver which is:
+  * Copyright © 2015 Intel Corporation
+  */
++/* Modified 2026-12-31: Mark independent command buffer boundaries on PIE. */
+ 
+ #include "tu_queue.h"
+ 
+@@ -19,6 +20,10 @@
+ #include "tu_dynamic_rendering.h"
+ #include "tu_image.h"
+ #include "tu_knl.h"
++#ifdef PIE_ADRENO
++#include "pie_drm.h"
++#include "tu_knl_drm.h"
++#endif
+ 
+ static int
+ tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
+@@ -496,6 +501,18 @@
+          submit_add_entries(device, submit, &dump_cmds, cs->entries,
+                             cs->entry_count);
+       }
++
++#ifdef PIE_ADRENO
++      if (i + 1 < cmdbuf_count && cs->entry_count &&
++          (cmd_buffer->state.suspend_resume == SR_NONE ||
++           cmd_buffer->state.suspend_resume == SR_AFTER_PRE_CHAIN) &&
++          (cmd_buffers[i + 1]->state.suspend_resume == SR_NONE ||
++           cmd_buffers[i + 1]->state.suspend_resume == SR_IN_CHAIN)) {
++         auto *msm = static_cast<struct tu_msm_queue_submit *>(submit);
++         util_dynarray_top_ptr(&msm->commands, struct drm_msm_gem_submit_cmd)->pad =
++            PIE_MSM_JOB_END;
++      }
++#endif
+    }
+ 
+    autotune_cs = device->autotune->on_submit(cmd_buffers, cmdbuf_count);

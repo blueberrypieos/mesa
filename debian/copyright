@@ -20,6 +20,7 @@ Files-Included:
  include/drm-uapi/drm.h
  include/drm-uapi/drm_fourcc.h
  include/drm-uapi/drm_mode.h
+ include/drm-uapi/msm_drm.h
  include/drm-uapi/panfrost_drm.h
  include/drm-uapi/panthor_drm.h
  include/drm-uapi/v3d_drm.h
@@ -120,6 +121,14 @@ Files-Included:
  src/compiler/glsl/ir_expression_operation.py
  src/compiler/glsl_types.c
  src/compiler/glsl_types.h
+ src/compiler/isaspec/decode.py
+ src/compiler/isaspec/encode.py
+ src/compiler/isaspec/isa.py
+ src/compiler/isaspec/isaspec.c
+ src/compiler/isaspec/isaspec.h
+ src/compiler/isaspec/isaspec_decode_decl.h
+ src/compiler/isaspec/isaspec_decode_impl.c
+ src/compiler/isaspec/meson.build
  src/compiler/libcl/assert.h
  src/compiler/libcl/float.h
  src/compiler/libcl/libcl.h
@@ -442,6 +451,239 @@ Files-Included:
  src/compiler/spirv/vtn_structured_cfg.c
  src/compiler/spirv/vtn_subgroup.c
  src/compiler/spirv/vtn_variables.c
+ src/freedreno/common/disasm.h
+ src/freedreno/common/fd2_hw.h
+ src/freedreno/common/fd5_hw.h
+ src/freedreno/common/fd6_gmem_cache.h
+ src/freedreno/common/fd6_hw.h
+ src/freedreno/common/fd6_pack.h
+ src/freedreno/common/fd_hw_common.h
+ src/freedreno/common/freedreno_common.h
+ src/freedreno/common/freedreno_dev_info.c
+ src/freedreno/common/freedreno_dev_info.h
+ src/freedreno/common/freedreno_dev_info.py
+ src/freedreno/common/freedreno_devices.py
+ src/freedreno/common/freedreno_gpu_event.h
+ src/freedreno/common/freedreno_guardband.h
+ src/freedreno/common/freedreno_lrz.h
+ src/freedreno/common/freedreno_pm4.h
+ src/freedreno/common/freedreno_rd_output.c
+ src/freedreno/common/freedreno_rd_output.h
+ src/freedreno/common/freedreno_stompable_regs.h
+ src/freedreno/common/freedreno_ubwc.h
+ src/freedreno/common/freedreno_uuid.c
+ src/freedreno/common/freedreno_uuid.h
+ src/freedreno/common/freedreno_vrs.h
+ src/freedreno/common/meson.build
+ src/freedreno/common/redump.h
+ src/freedreno/drm/freedreno_drmif.h
+ src/freedreno/drm/msm/msm_common.h
+ src/freedreno/fdl/fd5_layout.c
+ src/freedreno/fdl/fd6_format_table.c
+ src/freedreno/fdl/fd6_format_table.h
+ src/freedreno/fdl/fd6_layout.c
+ src/freedreno/fdl/fd6_tiled_memcpy.cc
+ src/freedreno/fdl/fd6_view.cc
+ src/freedreno/fdl/freedreno_layout.c
+ src/freedreno/fdl/freedreno_layout.h
+ src/freedreno/fdl/freedreno_lrz_layout.c
+ src/freedreno/fdl/freedreno_lrz_layout.h
+ src/freedreno/fdl/meson.build
+ src/freedreno/ir3/disasm-a3xx.c
+ src/freedreno/ir3/instr-a3xx.h
+ src/freedreno/ir3/ir3.c
+ src/freedreno/ir3/ir3.h
+ src/freedreno/ir3/ir3_a4xx.c
+ src/freedreno/ir3/ir3_a6xx.c
+ src/freedreno/ir3/ir3_alias.c
+ src/freedreno/ir3/ir3_array_to_ssa.c
+ src/freedreno/ir3/ir3_assembler.c
+ src/freedreno/ir3/ir3_assembler.h
+ src/freedreno/ir3/ir3_cf.c
+ src/freedreno/ir3/ir3_compiler.c
+ src/freedreno/ir3/ir3_compiler.h
+ src/freedreno/ir3/ir3_compiler_nir.c
+ src/freedreno/ir3/ir3_context.c
+ src/freedreno/ir3/ir3_context.h
+ src/freedreno/ir3/ir3_cp.c
+ src/freedreno/ir3/ir3_cse.c
+ src/freedreno/ir3/ir3_dce.c
+ src/freedreno/ir3/ir3_delay.c
+ src/freedreno/ir3/ir3_disk_cache.cpp
+ src/freedreno/ir3/ir3_dominance.c
+ src/freedreno/ir3/ir3_image.c
+ src/freedreno/ir3/ir3_image.h
+ src/freedreno/ir3/ir3_legalize.c
+ src/freedreno/ir3/ir3_legalize_relative.c
+ src/freedreno/ir3/ir3_lexer.l
+ src/freedreno/ir3/ir3_liveness.c
+ src/freedreno/ir3/ir3_lower_copies_validate.c
+ src/freedreno/ir3/ir3_lower_parallelcopy.c
+ src/freedreno/ir3/ir3_lower_shared_phi.c
+ src/freedreno/ir3/ir3_lower_spill.c
+ src/freedreno/ir3/ir3_lower_subgroups.c
+ src/freedreno/ir3/ir3_merge_regs.c
+ src/freedreno/ir3/ir3_nir.c
+ src/freedreno/ir3/ir3_nir.h
+ src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+ src/freedreno/ir3/ir3_nir_branch_and_or_not.py
+ src/freedreno/ir3/ir3_nir_imul.py
+ src/freedreno/ir3/ir3_nir_lower_64b.c
+ src/freedreno/ir3/ir3_nir_lower_driver_params_to_ubo.c
+ src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+ src/freedreno/ir3/ir3_nir_lower_layer_id.c
+ src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c
+ src/freedreno/ir3/ir3_nir_lower_load_sample_pos.c
+ src/freedreno/ir3/ir3_nir_lower_push_consts_to_preamble.c
+ src/freedreno/ir3/ir3_nir_lower_shading_rate.c
+ src/freedreno/ir3/ir3_nir_lower_tess.c
+ src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c
+ src/freedreno/ir3/ir3_nir_opt_preamble.c
+ src/freedreno/ir3/ir3_nir_trig.py
+ src/freedreno/ir3/ir3_nir_triop_bitwise.py
+ src/freedreno/ir3/ir3_opt_predicates.c
+ src/freedreno/ir3/ir3_parser.y
+ src/freedreno/ir3/ir3_parser_support.c
+ src/freedreno/ir3/ir3_postsched.c
+ src/freedreno/ir3/ir3_preamble.c
+ src/freedreno/ir3/ir3_print.c
+ src/freedreno/ir3/ir3_ra.c
+ src/freedreno/ir3/ir3_ra.h
+ src/freedreno/ir3/ir3_ra_predicates.c
+ src/freedreno/ir3/ir3_ra_validate.c
+ src/freedreno/ir3/ir3_reconvergence.c
+ src/freedreno/ir3/ir3_remove_unreachable.c
+ src/freedreno/ir3/ir3_rpt.c
+ src/freedreno/ir3/ir3_sched.c
+ src/freedreno/ir3/ir3_shader.c
+ src/freedreno/ir3/ir3_shader.h
+ src/freedreno/ir3/ir3_shader_bisect.c
+ src/freedreno/ir3/ir3_shared_folding.c
+ src/freedreno/ir3/ir3_shared_ra.c
+ src/freedreno/ir3/ir3_spill.c
+ src/freedreno/ir3/ir3_validate.c
+ src/freedreno/ir3/meson.build
+ src/freedreno/isa/encode.c
+ src/freedreno/isa/ir3-cat0.xml
+ src/freedreno/isa/ir3-cat1.xml
+ src/freedreno/isa/ir3-cat2.xml
+ src/freedreno/isa/ir3-cat3.xml
+ src/freedreno/isa/ir3-cat4.xml
+ src/freedreno/isa/ir3-cat5.xml
+ src/freedreno/isa/ir3-cat6.xml
+ src/freedreno/isa/ir3-cat7.xml
+ src/freedreno/isa/ir3-common.xml
+ src/freedreno/isa/ir3.xml
+ src/freedreno/isa/isa.h
+ src/freedreno/isa/meson.build
+ src/freedreno/meson.build
+ src/freedreno/perfcntrs/fd2_perfcntr.c
+ src/freedreno/perfcntrs/fd5_perfcntr.c
+ src/freedreno/perfcntrs/fd6_perfcntr.c
+ src/freedreno/perfcntrs/fd7_perfcntr.c
+ src/freedreno/perfcntrs/fd8_perfcntr.c
+ src/freedreno/perfcntrs/freedreno_dt.c
+ src/freedreno/perfcntrs/freedreno_dt.h
+ src/freedreno/perfcntrs/freedreno_perfcntr.c
+ src/freedreno/perfcntrs/freedreno_perfcntr.h
+ src/freedreno/perfcntrs/meson.build
+ src/freedreno/registers/adreno.xml
+ src/freedreno/registers/adreno/a2xx.xml
+ src/freedreno/registers/adreno/a2xx_perfcntrs.json
+ src/freedreno/registers/adreno/a3xx.xml
+ src/freedreno/registers/adreno/a4xx.xml
+ src/freedreno/registers/adreno/a5xx.xml
+ src/freedreno/registers/adreno/a5xx_perfcntrs.json
+ src/freedreno/registers/adreno/a6xx.xml
+ src/freedreno/registers/adreno/a6xx_descriptors.xml
+ src/freedreno/registers/adreno/a6xx_enums.xml
+ src/freedreno/registers/adreno/a6xx_gmu.xml
+ src/freedreno/registers/adreno/a6xx_perfcntrs.json
+ src/freedreno/registers/adreno/a6xx_perfcntrs.xml
+ src/freedreno/registers/adreno/a7xx_enums.xml
+ src/freedreno/registers/adreno/a7xx_perfcntrs.json
+ src/freedreno/registers/adreno/a7xx_perfcntrs.xml
+ src/freedreno/registers/adreno/a8xx_descriptors.xml
+ src/freedreno/registers/adreno/a8xx_enums.xml
+ src/freedreno/registers/adreno/a8xx_perfcntrs.json
+ src/freedreno/registers/adreno/a8xx_perfcntrs.xml
+ src/freedreno/registers/adreno/adreno_common.xml
+ src/freedreno/registers/adreno/adreno_control_regs.xml
+ src/freedreno/registers/adreno/adreno_pipe_regs.xml
+ src/freedreno/registers/adreno/adreno_pm4.xml
+ src/freedreno/registers/adreno/meson.build
+ src/freedreno/registers/adreno/ocmem.xml
+ src/freedreno/registers/freedreno_copyright.xml
+ src/freedreno/registers/gen_header.py
+ src/freedreno/registers/meson.build
+ src/freedreno/registers/rules-fd.xsd
+ src/freedreno/vulkan/00-turnip-defaults.conf
+ src/freedreno/vulkan/layers/tu_rmv_layer.cc
+ src/freedreno/vulkan/meson.build
+ src/freedreno/vulkan/tu_autotune.cc
+ src/freedreno/vulkan/tu_autotune.h
+ src/freedreno/vulkan/tu_buffer.cc
+ src/freedreno/vulkan/tu_buffer.h
+ src/freedreno/vulkan/tu_buffer_view.cc
+ src/freedreno/vulkan/tu_buffer_view.h
+ src/freedreno/vulkan/tu_clear_blit.cc
+ src/freedreno/vulkan/tu_clear_blit.h
+ src/freedreno/vulkan/tu_cmd_buffer.cc
+ src/freedreno/vulkan/tu_cmd_buffer.h
+ src/freedreno/vulkan/tu_common.h
+ src/freedreno/vulkan/tu_cs.cc
+ src/freedreno/vulkan/tu_cs.h
+ src/freedreno/vulkan/tu_cs_breadcrumbs.cc
+ src/freedreno/vulkan/tu_descriptor_set.cc
+ src/freedreno/vulkan/tu_descriptor_set.h
+ src/freedreno/vulkan/tu_device.cc
+ src/freedreno/vulkan/tu_device.h
+ src/freedreno/vulkan/tu_drirc_gen.py
+ src/freedreno/vulkan/tu_dynamic_rendering.cc
+ src/freedreno/vulkan/tu_dynamic_rendering.h
+ src/freedreno/vulkan/tu_event.cc
+ src/freedreno/vulkan/tu_event.h
+ src/freedreno/vulkan/tu_formats.cc
+ src/freedreno/vulkan/tu_formats.h
+ src/freedreno/vulkan/tu_image.cc
+ src/freedreno/vulkan/tu_image.h
+ src/freedreno/vulkan/tu_knl.cc
+ src/freedreno/vulkan/tu_knl.h
+ src/freedreno/vulkan/tu_knl_drm.cc
+ src/freedreno/vulkan/tu_knl_drm.h
+ src/freedreno/vulkan/tu_knl_drm_msm.cc
+ src/freedreno/vulkan/tu_lrz.cc
+ src/freedreno/vulkan/tu_lrz.h
+ src/freedreno/vulkan/tu_nir_lower_demote_samples.cc
+ src/freedreno/vulkan/tu_nir_lower_multiview.cc
+ src/freedreno/vulkan/tu_pass.cc
+ src/freedreno/vulkan/tu_pass.h
+ src/freedreno/vulkan/tu_perfetto.h
+ src/freedreno/vulkan/tu_pipeline.cc
+ src/freedreno/vulkan/tu_pipeline.h
+ src/freedreno/vulkan/tu_query_pool.cc
+ src/freedreno/vulkan/tu_query_pool.h
+ src/freedreno/vulkan/tu_queue.cc
+ src/freedreno/vulkan/tu_queue.h
+ src/freedreno/vulkan/tu_rmv.cc
+ src/freedreno/vulkan/tu_rmv.h
+ src/freedreno/vulkan/tu_sampler.cc
+ src/freedreno/vulkan/tu_sampler.h
+ src/freedreno/vulkan/tu_scratch_ram.h
+ src/freedreno/vulkan/tu_shader.cc
+ src/freedreno/vulkan/tu_shader.h
+ src/freedreno/vulkan/tu_suballoc.cc
+ src/freedreno/vulkan/tu_suballoc.h
+ src/freedreno/vulkan/tu_subsampled_image.cc
+ src/freedreno/vulkan/tu_subsampled_image.h
+ src/freedreno/vulkan/tu_tile_config.cc
+ src/freedreno/vulkan/tu_tile_config.h
+ src/freedreno/vulkan/tu_trace_bin_layout.h
+ src/freedreno/vulkan/tu_tracepoints.py
+ src/freedreno/vulkan/tu_util.cc
+ src/freedreno/vulkan/tu_util.h
+ src/freedreno/vulkan/tu_wsi.cc
+ src/freedreno/vulkan/tu_wsi.h
  src/gallium/auxiliary/util/u_helpers.h
  src/gallium/include/pipe/p_defines.h
  src/gallium/include/pipe/p_state.h
@@ -1418,6 +1660,7 @@ Files: src/compiler/spirv/nir_spirv.h
  src/compiler/spirv/vtn_glsl450.c
  src/compiler/spirv/vtn_private.h
  src/compiler/spirv/vtn_variables.c
+ src/freedreno/vulkan/tu_util.cc
  src/util/strndup.h
 Copyright: 2015 Intel Corporation
 License: MIT
@@ -1549,6 +1792,7 @@ License: MIT
 
 Files: src/compiler/spirv/vtn_alu.c
  src/compiler/spirv/vtn_subgroup.c
+ src/freedreno/ir3/ir3_nir_trig.py
 Copyright: 2016 Intel Corporation
 License: MIT
 
@@ -1591,6 +1835,7 @@ Files: include/meson.build
  src/compiler/spirv/meson.build
  src/compiler/spirv/spirv_info_gen.py
  src/compiler/spirv/vtn_gather_types_c.py
+ src/freedreno/vulkan/meson.build
  src/meson.build
  src/util/gen_zipped_xml_file.py
  src/util/meson.build
@@ -1835,7 +2080,10 @@ Copyright: 2019 Connor Abbott <cwabbott0@gmail.com>
  2020 Collabora Ltd.
 License: MIT
 
-Files: src/util/format/meson.build
+Files: src/freedreno/vulkan/tu_cs.cc
+ src/freedreno/vulkan/tu_cs.h
+ src/freedreno/vulkan/tu_shader.cc
+ src/util/format/meson.build
 Copyright: 2019 Google LLC
 License: MIT
 
@@ -1918,6 +2166,12 @@ Copyright: 2020 Collabora, Ltd.
 License: MIT
 
 Files: src/compiler/nir/nir_lower_wrmasks.c
+ src/freedreno/ir3/ir3_assembler.c
+ src/freedreno/ir3/ir3_assembler.h
+ src/freedreno/ir3/ir3_disk_cache.cpp
+ src/freedreno/ir3/ir3_validate.c
+ src/freedreno/isa/encode.c
+ src/freedreno/isa/isa.h
 Copyright: 2020 Google, Inc.
 License: MIT
 
@@ -1952,6 +2206,12 @@ Copyright: 2020 Serge Martin
 License: MIT
 
 Files: src/compiler/spirv/vtn_generator_ids_h.py
+ src/freedreno/common/freedreno_dev_info.c
+ src/freedreno/common/freedreno_dev_info.h
+ src/freedreno/common/freedreno_guardband.h
+ src/freedreno/vulkan/tu_nir_lower_multiview.cc
+ src/freedreno/vulkan/tu_trace_bin_layout.h
+ src/freedreno/vulkan/tu_util.h
 Copyright: 2020 Valve Corporation
 License: MIT
 
@@ -2087,6 +2347,17 @@ Copyright: 2021 Snap Inc.
 License: MIT
 
 Files: src/compiler/nir/nir_normalize_sin_cos.c
+ src/freedreno/ir3/ir3_array_to_ssa.c
+ src/freedreno/ir3/ir3_liveness.c
+ src/freedreno/ir3/ir3_lower_parallelcopy.c
+ src/freedreno/ir3/ir3_lower_spill.c
+ src/freedreno/ir3/ir3_lower_subgroups.c
+ src/freedreno/ir3/ir3_merge_regs.c
+ src/freedreno/ir3/ir3_nir_opt_preamble.c
+ src/freedreno/ir3/ir3_ra.h
+ src/freedreno/ir3/ir3_ra_validate.c
+ src/freedreno/ir3/ir3_remove_unreachable.c
+ src/freedreno/ir3/ir3_spill.c
 Copyright: 2021 Valve Corporation
 License: MIT
 
@@ -2142,7 +2413,9 @@ Files: src/panfrost/lib/pan_earlyzs.c
 Copyright: 2022 Collabora, Ltd.
 License: MIT
 
-Files: src/util/perf/cpu_trace.h
+Files: src/freedreno/ir3/ir3_legalize_relative.c
+ src/freedreno/vulkan/tu_suballoc.cc
+ src/util/perf/cpu_trace.h
 Copyright: 2022 Google LLC
 License: MIT
 
@@ -2242,6 +2515,7 @@ Files: src/compiler/nir/nir_lower_image_atomics_to_global.c
  src/compiler/nir/nir_opt_loop.c
  src/compiler/nir/nir_opt_mqsad.c
  src/compiler/nir/nir_trivialize_registers.c
+ src/freedreno/ir3/ir3_reconvergence.c
  src/panfrost/compiler/midgard/midgard_nir_type_csel.c
  src/panfrost/compiler/midgard/midgard_opt_prop.c
  src/poly/nir/poly_nir_lower_sysvals.c
@@ -2305,7 +2579,12 @@ Files: src/vulkan/runtime/vk_texcompress_etc2.c
 Copyright: 2023 Google LLC
 License: MIT
 
-Files: src/vulkan/util/vk_struct_type_cast_gen.py
+Files: src/freedreno/common/freedreno_gpu_event.h
+ src/freedreno/common/freedreno_stompable_regs.h
+ src/freedreno/ir3/ir3_nir_lower_driver_params_to_ubo.c
+ src/freedreno/ir3/ir3_nir_lower_layer_id.c
+ src/freedreno/ir3/ir3_nir_lower_push_consts_to_preamble.c
+ src/vulkan/util/vk_struct_type_cast_gen.py
 Copyright: 2023 Igalia S.L.
 License: MIT
 
@@ -2485,6 +2764,9 @@ Copyright: 2025 Google LLC.
 License: MIT
 
 Files: src/compiler/nir/nir_opt_uub.c
+ src/freedreno/fdl/freedreno_lrz_layout.c
+ src/freedreno/fdl/freedreno_lrz_layout.h
+ src/freedreno/ir3/ir3_preamble.c
  src/util/os_file_notify.c
  src/util/os_file_notify.h
  src/util/perf/u_sysprof.h
@@ -2514,6 +2796,8 @@ Files: src/compiler/nir/nir_dominance_lca.c
  src/compiler/nir/nir_opt_phi_to_bool.c
  src/compiler/nir/nir_opt_reassociate.c
  src/compiler/spirv/spirv_internal_exts.h
+ src/freedreno/common/freedreno_vrs.h
+ src/freedreno/vulkan/tu_nir_lower_demote_samples.cc
  src/util/float8.c
  src/util/float8.h
  src/util/process_shader_stats.py
@@ -2588,10 +2872,15 @@ Copyright: 2026 Igalia S.L.
 License: MIT
 
 Files: bin/drm-shim.py
+ src/freedreno/vulkan/tu_drirc_gen.py
 Copyright: 2026 Intel Corporation
 License: MIT
 
 Files: src/compiler/nir/nir_opt_fp_math_ctrl.c
+ src/freedreno/common/fd2_hw.h
+ src/freedreno/common/fd5_hw.h
+ src/freedreno/common/fd_hw_common.h
+ src/freedreno/ir3/ir3_lower_copies_validate.c
  src/util/drirc_gen.py
  src/vulkan/runtime/vk_frame_pacer.c
  src/vulkan/runtime/vk_frame_pacer.h
@@ -3362,7 +3651,24 @@ Files: src/compiler/nir/nir_lower_ubo_vec4.c
 Copyright: 2020 Google LLC
 License: MIT-Next-Paragraph
 
-Files: src/util/perf/u_trace.c
+Files: src/compiler/isaspec/decode.py
+ src/compiler/isaspec/encode.py
+ src/compiler/isaspec/isa.py
+ src/compiler/isaspec/isaspec.c
+ src/compiler/isaspec/isaspec.h
+ src/compiler/isaspec/isaspec_decode_decl.h
+ src/compiler/isaspec/isaspec_decode_impl.c
+ src/freedreno/isa/ir3-cat0.xml
+ src/freedreno/isa/ir3-cat1.xml
+ src/freedreno/isa/ir3-cat2.xml
+ src/freedreno/isa/ir3-cat3.xml
+ src/freedreno/isa/ir3-cat4.xml
+ src/freedreno/isa/ir3-cat5.xml
+ src/freedreno/isa/ir3-cat6.xml
+ src/freedreno/isa/ir3-cat7.xml
+ src/freedreno/isa/ir3-common.xml
+ src/freedreno/isa/ir3.xml
+ src/util/perf/u_trace.c
  src/util/perf/u_trace.h
  src/util/perf/u_trace.py
  src/util/perf/u_trace_priv.h
@@ -3652,7 +3958,8 @@ Files: src/broadcom/common/v3d_csd.h
 Copyright: 2023 Raspberry Pi Ltd
 License: MIT-Next-Paragraph
 
-Files: src/util/hex.h
+Files: src/freedreno/fdl/fd6_tiled_memcpy.cc
+ src/util/hex.h
  src/util/mesa-blake3.c
  src/util/mesa-blake3.h
 Copyright: 2023 Valve Corporation
@@ -3850,6 +4157,7 @@ Copyright: 2015 VMware, Inc.
 License: MIT-VMware
 
 Files: debian/build/obj/target/src/broadcom/vulkan/broadcom_icd.aarch64.json
+ debian/build/obj/target/src/freedreno/vulkan/freedreno_icd.aarch64.json
  debian/build/obj/target/src/panfrost/vulkan/panfrost_icd.aarch64.json
  src/vulkan/util/vk_extensions_gen.py
  src/vulkan/util/vk_icd_gen.py
@@ -3955,6 +4263,351 @@ Copyright: 2022 Collabora Ltd
  2026 Arm Ltd
 License: MIT-Next-Paragraph
 
+Files: src/freedreno/common/disasm.h
+ src/freedreno/common/redump.h
+Copyright: 2012 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/ir3/ir3.c
+Copyright: 2012 Rob Clark <robdclark@gmail.com>
+License: MIT
+
+Files: src/freedreno/common/freedreno_pm4.h
+ src/freedreno/drm/freedreno_drmif.h
+Copyright: 2012-2018 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/drm/msm/msm_common.h
+Copyright: 2012-2018 Rob Clark <robclark@freedesktop.org>
+ 2026 Valve Corporation
+License: MIT
+
+Files: src/freedreno/ir3/ir3_compiler.h
+Copyright: 2013 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/ir3/disasm-a3xx.c
+ src/freedreno/ir3/instr-a3xx.h
+ src/freedreno/ir3/ir3.h
+Copyright: 2013 Rob Clark <robdclark@gmail.com>
+License: MIT
+
+Files: src/freedreno/ir3/ir3_dominance.c
+Copyright: 2014 Intel Corporation
+ 2021 Valve Corporation
+License: MIT
+
+Files: src/freedreno/ir3/ir3_cp.c
+ src/freedreno/ir3/ir3_dce.c
+ src/freedreno/ir3/ir3_legalize.c
+ src/freedreno/ir3/ir3_print.c
+ src/freedreno/ir3/ir3_sched.c
+ src/freedreno/ir3/ir3_shader.c
+ src/freedreno/ir3/ir3_shader.h
+Copyright: 2014 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/ir3/ir3_ra.c
+ src/freedreno/ir3/ir3_shared_ra.c
+Copyright: 2014 Rob Clark <robclark@freedesktop.org>
+ 2021 Valve Corporation
+License: MIT
+
+Files: src/freedreno/vulkan/tu_sampler.h
+Copyright: 2014 Valentine Burley
+License: MIT
+
+Files: src/freedreno/ir3/ir3_cse.c
+Copyright: 2014 Valve Corporation
+License: MIT
+
+Files: src/freedreno/vulkan/tu_query_pool.cc
+Copyright: 2015 Intel Corporation
+ 2016 Red Hat Inc.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_buffer.cc
+ src/freedreno/vulkan/tu_buffer.h
+ src/freedreno/vulkan/tu_clear_blit.h
+ src/freedreno/vulkan/tu_cmd_buffer.cc
+ src/freedreno/vulkan/tu_cmd_buffer.h
+ src/freedreno/vulkan/tu_common.h
+ src/freedreno/vulkan/tu_device.cc
+ src/freedreno/vulkan/tu_device.h
+ src/freedreno/vulkan/tu_dynamic_rendering.h
+ src/freedreno/vulkan/tu_event.cc
+ src/freedreno/vulkan/tu_event.h
+ src/freedreno/vulkan/tu_formats.h
+ src/freedreno/vulkan/tu_image.cc
+ src/freedreno/vulkan/tu_image.h
+ src/freedreno/vulkan/tu_knl.cc
+ src/freedreno/vulkan/tu_knl.h
+ src/freedreno/vulkan/tu_lrz.h
+ src/freedreno/vulkan/tu_pass.cc
+ src/freedreno/vulkan/tu_pass.h
+ src/freedreno/vulkan/tu_pipeline.cc
+ src/freedreno/vulkan/tu_pipeline.h
+ src/freedreno/vulkan/tu_query_pool.h
+ src/freedreno/vulkan/tu_queue.cc
+ src/freedreno/vulkan/tu_queue.h
+ src/freedreno/vulkan/tu_sampler.cc
+ src/freedreno/vulkan/tu_shader.h
+ src/freedreno/vulkan/tu_suballoc.h
+ src/freedreno/vulkan/tu_wsi.h
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_tile_config.cc
+ src/freedreno/vulkan/tu_tile_config.h
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2026 Valve Corporation.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_wsi.cc
+Copyright: 2015 Intel Corporation
+ 2016 Red Hat
+License: MIT
+
+Files: src/freedreno/vulkan/tu_knl_drm.cc
+ src/freedreno/vulkan/tu_knl_drm.h
+ src/freedreno/vulkan/tu_knl_drm_msm.cc
+Copyright: 2015 Intel Corporation
+ 2018 Google, Inc.
+License: MIT
+
+Files: src/freedreno/ir3/ir3_compiler.c
+ src/freedreno/ir3/ir3_compiler_nir.c
+ src/freedreno/ir3/ir3_nir.c
+ src/freedreno/ir3/ir3_nir.h
+Copyright: 2015 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/ir3/ir3_context.c
+ src/freedreno/ir3/ir3_context.h
+Copyright: 2015-2018 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/vulkan/tu_descriptor_set.h
+Copyright: 2016 Bas Nieuwenhuizen
+License: MIT
+
+Files: src/freedreno/vulkan/tu_descriptor_set.cc
+ src/freedreno/vulkan/tu_formats.cc
+Copyright: 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+License: MIT
+
+Files: src/freedreno/fdl/fd6_view.cc
+Copyright: 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2021 Valve Corporation
+License: MIT
+
+Files: src/freedreno/fdl/fd6_format_table.c
+ src/freedreno/fdl/fd6_format_table.h
+Copyright: 2016 Rob Clark <robclark@freedesktop.org>
+ 2018 Google, Inc.
+License: MIT
+
+Files: src/freedreno/ir3/ir3_a4xx.c
+ src/freedreno/ir3/ir3_a6xx.c
+ src/freedreno/ir3/ir3_image.c
+ src/freedreno/ir3/ir3_image.h
+Copyright: 2017-2018 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/fdl/freedreno_layout.c
+Copyright: 2018 Google, Inc.
+ 2018 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/perfcntrs/fd2_perfcntr.c
+Copyright: 2018 Jonathan Marek <jonathan@marek.ca>
+License: MIT
+
+Files: src/freedreno/fdl/meson.build
+ src/freedreno/ir3/meson.build
+ src/freedreno/meson.build
+ src/freedreno/perfcntrs/meson.build
+Copyright: 2018 Rob Clark
+License: MIT
+
+Files: src/freedreno/perfcntrs/fd5_perfcntr.c
+ src/freedreno/perfcntrs/freedreno_perfcntr.h
+Copyright: 2018 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/fdl/fd5_layout.c
+ src/freedreno/fdl/fd6_layout.c
+Copyright: 2018 Rob Clark <robclark@freedesktop.org>
+ 2018-2019 Google, Inc.
+License: MIT
+
+Files: src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+Copyright: 2018-2019 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/registers/adreno/meson.build
+ src/freedreno/registers/meson.build
+Copyright: 2019 Google, Inc
+License: MIT
+
+Files: src/freedreno/common/fd6_pack.h
+ src/freedreno/fdl/freedreno_layout.h
+ src/freedreno/ir3/ir3_delay.c
+ src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+ src/freedreno/ir3/ir3_nir_lower_load_barycentric_at_offset.c
+ src/freedreno/ir3/ir3_nir_lower_load_sample_pos.c
+ src/freedreno/ir3/ir3_nir_lower_tess.c
+ src/freedreno/ir3/ir3_postsched.c
+Copyright: 2019 Google, Inc.
+License: MIT
+
+Files: src/freedreno/ir3/ir3_cf.c
+Copyright: 2019 Google.
+License: MIT
+
+Files: src/freedreno/ir3/ir3_nir_imul.py
+ src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c
+Copyright: 2019 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/perfcntrs/fd6_perfcntr.c
+ src/freedreno/perfcntrs/freedreno_perfcntr.c
+Copyright: 2019 Rob Clark <robclark@freedesktop.org>
+License: MIT
+
+Files: src/freedreno/vulkan/tu_clear_blit.cc
+Copyright: 2019-2020 Valve Corporation
+License: MIT
+
+Files: src/freedreno/registers/gen_header.py
+Copyright: 2019-2024 Google, Inc.
+License: MIT
+
+Files: src/compiler/isaspec/meson.build
+ src/freedreno/isa/meson.build
+Copyright: 2020 Google, Inc
+License: MIT
+
+Files: src/freedreno/common/meson.build
+Copyright: 2020 Igalia S.L
+License: MIT
+
+Files: src/freedreno/common/freedreno_uuid.c
+ src/freedreno/common/freedreno_uuid.h
+Copyright: 2020 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/common/freedreno_dev_info.py
+ src/freedreno/common/freedreno_devices.py
+ src/freedreno/ir3/ir3_nir_lower_64b.c
+ src/freedreno/perfcntrs/freedreno_dt.c
+ src/freedreno/perfcntrs/freedreno_dt.h
+ src/freedreno/vulkan/tu_perfetto.h
+Copyright: 2021 Google, Inc.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_autotune.cc
+ src/freedreno/vulkan/tu_autotune.h
+ src/freedreno/vulkan/tu_tracepoints.py
+Copyright: 2021 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/common/freedreno_common.h
+Copyright: 2022 Google, Inc.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_cs_breadcrumbs.cc
+ src/freedreno/vulkan/tu_lrz.cc
+Copyright: 2022 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_dynamic_rendering.cc
+Copyright: 2022 Valve Corporation
+License: MIT
+
+Files: src/freedreno/ir3/ir3_lower_shared_phi.c
+ src/freedreno/ir3/ir3_shared_folding.c
+Copyright: 2023 Valve Corporation.
+License: MIT
+
+Files: src/freedreno/common/freedreno_lrz.h
+ src/freedreno/common/freedreno_rd_output.c
+ src/freedreno/common/freedreno_rd_output.h
+ src/freedreno/ir3/ir3_alias.c
+ src/freedreno/ir3/ir3_nir_branch_and_or_not.py
+ src/freedreno/ir3/ir3_nir_lower_shading_rate.c
+ src/freedreno/ir3/ir3_nir_triop_bitwise.py
+ src/freedreno/ir3/ir3_opt_predicates.c
+ src/freedreno/ir3/ir3_ra_predicates.c
+ src/freedreno/ir3/ir3_rpt.c
+ src/freedreno/perfcntrs/fd7_perfcntr.c
+ src/freedreno/perfcntrs/fd8_perfcntr.c
+ src/freedreno/vulkan/layers/tu_rmv_layer.cc
+ src/freedreno/vulkan/tu_rmv.cc
+ src/freedreno/vulkan/tu_rmv.h
+Copyright: 2024 Igalia S.L.
+License: MIT
+
+Files: src/freedreno/vulkan/tu_buffer_view.cc
+ src/freedreno/vulkan/tu_buffer_view.h
+Copyright: 2024 Valentine Burley
+License: MIT
+
+Files: src/freedreno/vulkan/tu_subsampled_image.cc
+ src/freedreno/vulkan/tu_subsampled_image.h
+Copyright: 2026 Valve Corporation.
+License: MIT
+
+Files: src/freedreno/common/freedreno_ubwc.h
+Copyright: Google, Inc.
+License: MIT
+
+Files: src/freedreno/common/fd6_gmem_cache.h
+ src/freedreno/common/fd6_hw.h
+ src/freedreno/vulkan/tu_scratch_ram.h
+Copyright: Qualcomm Technologies, Inc. and/or its susidiaries.
+License: MIT
+
+Files: include/drm-uapi/msm_drm.h
+Copyright: 2013 Red Hat
+License: MIT-Next-Paragraph
+
+Files: src/freedreno/ir3/ir3_lexer.l
+ src/freedreno/ir3/ir3_parser.y
+Copyright: 2013 Rob Clark <robclark@freedesktop.org>
+License: MIT-Next-Paragraph
+
+Files: src/freedreno/registers/adreno.xml
+ src/freedreno/registers/adreno/a2xx.xml
+ src/freedreno/registers/adreno/a3xx.xml
+ src/freedreno/registers/adreno/a4xx.xml
+ src/freedreno/registers/adreno/a5xx.xml
+ src/freedreno/registers/adreno/a6xx.xml
+ src/freedreno/registers/adreno/a6xx_descriptors.xml
+ src/freedreno/registers/adreno/a6xx_enums.xml
+ src/freedreno/registers/adreno/a6xx_gmu.xml
+ src/freedreno/registers/adreno/a6xx_perfcntrs.xml
+ src/freedreno/registers/adreno/a7xx_enums.xml
+ src/freedreno/registers/adreno/a7xx_perfcntrs.xml
+ src/freedreno/registers/adreno/a8xx_descriptors.xml
+ src/freedreno/registers/adreno/a8xx_enums.xml
+ src/freedreno/registers/adreno/a8xx_perfcntrs.xml
+ src/freedreno/registers/adreno/adreno_common.xml
+ src/freedreno/registers/adreno/adreno_control_regs.xml
+ src/freedreno/registers/adreno/adreno_pipe_regs.xml
+ src/freedreno/registers/adreno/adreno_pm4.xml
+ src/freedreno/registers/adreno/ocmem.xml
+ src/freedreno/registers/freedreno_copyright.xml
+Copyright: 2013 Ilia Mirkin <imirkin@alum.mit.edu>
+ 2013 Rob Clark <robdclark@gmail.com>
+License: MIT-Owners-Suppliers
+
 Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
  debian/src/broadcom/v3d_nir_viewport_order.c
  debian/src/panfrost/jm_feedback.cl
@@ -3977,6 +4630,7 @@ Files: debian/src/broadcom/v3d_nir_lower_tess_io.c
  debian/src/pie/pie_gpu.h
  debian/src/pie/pie_gpu_import.h
  debian/src/pie/pie_iosurface.h
+ debian/src/pie/pie_msm.h
  debian/src/pie/pie_protocol.h
  debian/src/pie/pie_sync.c
  debian/src/pie/pie_sync.h
@@ -4290,6 +4944,94 @@ Copyright: 2024 Collabora
  2017 Intel Corporation
  2024 Arm Ltd.
  2019-2026 Google LLC
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0029-panvk-valhall-jm.patch
+Copyright: 2025 Collabora Ltd.
+ 2021 Collabora Ltd.
+ 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2024 Collabora Ltd.
+ 2026 NXP
+ 2017 Intel Corporation
+ 2026 Arm Ltd.
+ 2026 Google LLC
+ 2024 Arm Ltd.
+ 2025 Arm Ltd.
+ 2019 Google LLC
+ 2019-2026 Google LLC
+ 2026 Noswad
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0030-panvk-g57.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2021 Collabora Ltd.
+ 2024 Collabora Ltd.
+ 2026 NXP
+ 2017 Intel Corporation
+ 2026 Arm Ltd.
+ 2026 Google LLC
+ 2024 Arm Ltd.
+ 2024 Collabora Ltd. and Red Hat Inc.
+ 2025 Arm Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0031-turnip.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat
+ 2016 Red Hat.
+ 2018 Google, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0032-turnip-features.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
+ 2018 Google, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0033-turnip-errors.patch
+ debian/patches/0038-turnip-submit-buffers.patch
+ debian/patches/0039-turnip-submit-errors.patch
+ debian/patches/0040-turnip-sync-probe.patch
+ debian/patches/0042-turnip-faults.patch
+ debian/patches/0043-turnip-import-wait.patch
+Copyright: 2015 Intel Corporation
+ 2018 Google, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0034-turnip-build.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat Inc.
+ 2016 Red Hat.
+ 2017 Intel Corporation
+ 2017-2020 Intel Corporation
+ 2018 Rob Clark
+ 2019 Google LLC
+ 2020 Google, Inc
+ 2024 Igalia S.L.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0035-turnip-split.patch
+ debian/patches/0036-turnip-submit-allocation.patch
+ debian/patches/0037-turnip-linear.patch
+ debian/patches/0041-turnip-pitch.patch
+ debian/patches/0044-turnip-job-size.patch
+Copyright: 2015 Intel Corporation
+ 2016 Bas Nieuwenhuizen
+ 2016 Red Hat.
  2026 The Blueberry Pie OS Authors
 License: MIT
 

@@ -104,7 +104,8 @@ pie_validate_import(struct vk_device *device, const VkMemoryAllocateInfo *alloc,
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
    const VkIOSurfacePlaneInfoPIE *plane_info = NULL;
-   for (const VkBaseInStructure *ext = alloc->pNext; ext; ext = ext->pNext) {
+   for (const VkBaseInStructure *ext = (const VkBaseInStructure *)alloc->pNext; ext;
+        ext = ext->pNext) {
       switch ((unsigned)ext->sType) {
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE:
          if ((const void *)ext != info)
@@ -219,7 +220,8 @@ pie_validate_import(struct vk_device *device, const VkMemoryAllocateInfo *alloc,
 static inline const VkImportMemoryIOSurfaceInfoPIE *
 pie_find_import_memory(const void *next)
 {
-   return __vk_find_struct((void *)next, VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE);
+   return (const VkImportMemoryIOSurfaceInfoPIE *)
+      __vk_find_struct((void *)next, VK_STRUCTURE_TYPE_IMPORT_MEMORY_IOSURFACE_INFO_PIE);
 }
 
 #endif
